@@ -3,6 +3,9 @@ use crate::invocation::AssignmentCommand;
 mod connection;
 mod plugin;
 mod profile;
+mod result;
+
+pub(crate) use result::saved_result;
 
 use connection::Connection;
 use plugin::Plugin;

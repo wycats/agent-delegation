@@ -4,6 +4,9 @@ use std::path::PathBuf;
 #[derive(Debug, PartialEq)]
 pub enum Invocation {
     Help(HelpTopic),
+    SavedResult {
+        receipt: PathBuf,
+    },
     Chat {
         editor: Editor,
         session: String,

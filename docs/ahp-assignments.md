@@ -64,3 +64,11 @@ agent-delegation ahp watch   "$config" "$receipt"
 `inspect` returns the editor's current snapshot in `<receipt>.inspect.json`. It can settle an unresolved receipt when the exact turn is present. The last confirmed `submit` or `watch` snapshot stays in `<receipt>.chat.json`, and an inspection preserves the recorded terminal outcome even if the editor's history changes. Each path holds the latest snapshot of its kind.
 
 `watch` retrieves an already completed turn, recognizes a replayed rejection of the exact start dispatch, or resumes observation and skill serving for the recorded active turn. It never resends a prompt. An operational failure exits with code 2 and a diagnostic on stderr. If a process crashed and left a receipt lock, establish that the original operator has stopped before removing its lock.
+
+## Read a saved result offline
+
+`agent-delegation ahp result "$receipt"` and `agent-delegation --target work-neon result` read private files on disk. The JSON output contains the recorded `turnId`, the `receiptOutcome`, the source file path in `transcript`, and the full saved `turn`. Its `id` and `state` are the values in that transcript. An editor can reconstruct a turn with a different ID or state after reloading. Keep the original receipt and its terminal transcript when the state at completion matters.
+
+For an ordinary receipt, the command finds the unique terminal turn with that ID in `<receipt>.chat.json` and checks the chat and prompt digest. During a migration you can preserve an individual entry in `results/<sha256-of-receipt-turn-id>.json` beside the receipt. This archive takes precedence over the rolling transcript. Keep the `results` directory with archived receipts.
+
+The archive has `session`, `chat`, `turnId`, and `promptSha256` from the receipt and a `turn` copied from the saved transcript. If the editor assigned a different ID to the stored turn, include `eventId` from the original session database's turn-to-event mapping. Match this ID to the transcript when creating the archive. Repeated prompts can belong to different assignments. The reader checks both identities and the prompt digest, including the case where the editor removed the final newline when it restored the message.

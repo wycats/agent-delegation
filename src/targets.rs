@@ -110,6 +110,21 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
         };
         return Ok(Invocation::Help(topic));
     }
+    if verb == "result" {
+        let receipt = match (target, operands) {
+            (None, [receipt]) => PathBuf::from(receipt),
+            (Some((AhpTarget::Saved { assignment }, directory)), []) => {
+                directory.join(&assignment.receipt)
+            }
+            _ => {
+                return Err(
+                    "use ahp result <receipt> or --target NAME result with a saved AHP target"
+                        .into(),
+                );
+            }
+        };
+        return Ok(Invocation::SavedResult { receipt });
+    }
     if matches!(verb.as_str(), "check" | "inspect" | "watch" | "submit") {
         return assignment_call(verb, operands, target);
     }

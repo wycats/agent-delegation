@@ -20,7 +20,7 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-const USAGE: &str = "agent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>";
+const USAGE: &str = "agent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>\nagent-delegation ahp result <receipt>";
 
 fn matches_ack(value: &Value, chat: &str, id: &str, client_seq: i64) -> bool {
     value["action"]["id"] == id
@@ -412,6 +412,10 @@ async fn main() {
     };
     match call {
         Invocation::Help(topic) => print_help(topic),
+        Invocation::SavedResult { receipt } => match assignment::saved_result(&receipt) {
+            Ok(result) => println!("{result}"),
+            Err(error) => assignment_error(error),
+        },
         Invocation::Claude(call) => {
             run_provider(include_bytes!("../providers/claude/runner.mjs"), call)
         }
@@ -455,7 +459,9 @@ fn print_help(topic: HelpTopic) {
                 "Named AHP commands: models, chats, status, send <prompt-file>, steer <prompt-file>"
             );
             if assignments {
-                println!("Assignment commands: check, submit <prompt-file>, watch, inspect");
+                println!(
+                    "Assignment commands: check, submit <prompt-file>, watch, inspect, result"
+                );
             }
         }
     }

@@ -12,7 +12,7 @@ ahp-types = "=1.0.0"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = { version = "1.2.2", default-features = false, features = ["parse", "serde", "std"] }
