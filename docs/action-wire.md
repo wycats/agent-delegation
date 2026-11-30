@@ -60,6 +60,20 @@ Recover (offline; returns every expected key):
 {"original":{}}
 ```
 
+If a caller lost a start child's outcome, it can also require that the saved
+action matches the exact attempted request:
+
+```json
+{"original":{},"expectedStart":{"key":"neon","request":{"kind":"start","target":"work-neon","prompt":"Review Neon"}}}
+```
+
+The original input, manifest membership, request validity, and any retained
+action or rejection digest are checked under one journal lock before returning
+outcomes. A conflicting request fails even if the native child died before it
+could report that conflict. An unrecorded key remains `not-recorded`; recovery
+does not claim it. Config paths are excluded because existing actions retain
+their original route. The ordinary recovery form remains valid.
+
 Response:
 
 ```json
@@ -112,6 +126,8 @@ Response when terminal:
 Otherwise: `{"status":"unknown","reason":"No retained terminal result."}`.
 The server's exact turn is checked with the existing saved-result verifier;
 result does not discover an editor or consult a mutable target/configuration.
+An accepted active turn may have no retained terminal result yet. Call reconcile
+to observe its captured route, then result again; neither command sends a prompt.
 
 ## Scripted AHP host requirements
 

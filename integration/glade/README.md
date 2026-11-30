@@ -11,6 +11,28 @@ unavailable/corrupt journal storage remain fatal rather than being reported as
 ordinary rejection. Changing a rejected route does not retry that action; a new
 submission needs a new call or action key.
 
+If a native start child closes after a signal or fails to spawn, the host bridge
+reads that same action back from the journal. It validates the exact attempted
+request as well as the original Glade input, so a conflicting request cannot be
+mistaken for an earlier acceptance. Native nonzero exits, malformed replies, and
+journal errors still propagate. The bridge waits for the child's `close` event
+before this fallback; it never retries the start.
+Here, a fatal journal or protocol error becomes a Glade tool error; it does not
+block the entire conversation. This slice preserves partial references for
+confirmed start interruption and ordinary rejection. It does not hide arbitrary
+journal or protocol failures. A deliberate new `start_reviews` call has a new
+identity and can send new prompts; no error authorizes automatic retry.
+
+The bridge validates each verb's response shape before returning it. It preserves
+the terminal turn's fields and response-part variants. Only an explicit `unknown`
+result permits collection to reconcile; an exit-zero `{}` reply is a protocol
+error, not evidence that the delegate is still working.
+
+Collection reads a retained result first. When the delegate is still working,
+it observes the captured route and reads again. A still-unknown result can be
+collected later. Interrupted collection uses the original recorded assignment in
+its recovery callback, which repeats only observation and local result reads.
+
 ```ts
 const reviews = delegation.forCall(call)
 await reviews.prepare(['fable', 'neon'])
@@ -71,6 +93,29 @@ Two additional ordinary-execution cases reject Neon (unsupported plugin route or
 unconfigured target) after Fable accepts. The actual Glade model receives both
 outcomes and collects Fable immediately, without relying on interruption recovery.
 Reopening preserves the completed result and sends no additional prompt.
+
+The `partial-later` trace starts with Fable accepted as an active turn. The peer
+holds Neon's connection after recording its prompt and checking the committed
+send intent; the runner kills only that real native child. Glade receives Fable's
+accepted reference and Neon uncertainty in the original tool result. Two Glade
+collections, separated by reopening, remain unknown while Fable works. After the
+peer finishes Fable, a later collection is interrupted before Glade commits its
+result. Reopening recovers that collection from its original input; further
+reopening and collection preserve the exact result without resending either
+prompt. Every collection reference comes from Glade's actual model context.
+Fable's distinctive reply is supplied only at completion. A fresh repeated
+collection runs with the peer stopped and performs only an offline result read.
+Neon's hidden turn is reconciled and then revealed without another send.
+
+The `start-corrupt` trace damages the journal before Neon's native start. The
+native error reaches Glade without fallback recovery or collection, and reopening
+does not send another prompt. Bridge tests also exercise real failed spawns and
+signal termination, domain/protocol failure propagation, and request conflicts
+during interruption recovery.
+The `malformed-result` trace returns exit zero with `{}` from the result process.
+Glade receives a collection tool error before reconciliation; reopening preserves
+that outcome without another send. The bridge tests reject malformed responses
+for every native verb and preserve structured non-markdown terminal parts.
 
 Unexpected mutations—including session adoption—and protocol assertion failures
 terminate the controlled host and fail the runner. Every ordinary execution is

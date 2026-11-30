@@ -26,6 +26,10 @@ export type Submission =
     }
   | { status: 'not-recorded' }
 export type Recoveries = Record<string, Submission>
+interface ExpectedStart {
+  key: string
+  request: { kind: 'start'; target: string; prompt: string }
+}
 export interface TerminalResult {
   status: 'terminal'
   assignment: ActionRef
@@ -39,7 +43,153 @@ export interface TerminalResult {
       text: string
       model: { id: string; config?: Record<string, unknown> }
     }
-    responseParts: { kind: string; content?: string }[]
+    responseParts?: { kind: string; [field: string]: unknown }[]
+  }
+}
+
+/** Validate the wire contract without stripping fields from retained turn data. */
+function validateResponse(verb: string, value: unknown): void {
+  const invalid = (detail: string): never => {
+    throw new Error(
+      `Delegation ${verb} returned an invalid response: ${detail}`,
+    )
+  }
+  const object = (value: unknown, field: string): Record<string, unknown> => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+      invalid(`${field} must be an object`)
+    return value as Record<string, unknown>
+  }
+  const text = (value: unknown, field: string, nonempty = true): string => {
+    if (typeof value !== 'string' || (nonempty && value.length === 0))
+      invalid(`${field} must be ${nonempty ? 'a nonempty' : 'a'} string`)
+    return value as string
+  }
+  const reference = (value: unknown, field: string): ActionRef => {
+    const ref = object(value, field)
+    if (ref.version !== 1 || ref.kind !== 'start')
+      invalid(`${field} has an unsupported version or kind`)
+    text(ref.operation, `${field}.operation`)
+    text(ref.key, `${field}.key`)
+    return ref as unknown as ActionRef
+  }
+  const sameReference = (a: ActionRef, b: ActionRef): boolean =>
+    a.version === b.version &&
+    a.kind === b.kind &&
+    a.operation === b.operation &&
+    a.key === b.key
+  const submission = (value: unknown, field: string): void => {
+    const saved = object(value, field)
+    switch (saved.status) {
+      case 'not-recorded':
+        return
+      case 'accepted': {
+        const action = reference(saved.action, `${field}.action`)
+        const assignment = reference(saved.assignment, `${field}.assignment`)
+        if (!sameReference(action, assignment))
+          invalid(`${field} action and assignment differ`)
+        return
+      }
+      case 'uncertain':
+      case 'not-dispatched':
+      case 'rejected':
+        reference(saved.action, `${field}.action`)
+        text(saved.reason, `${field}.reason`)
+        if (
+          saved.status === 'rejected' &&
+          saved.code !== 'unsupported-capability' &&
+          saved.code !== 'invalid-route'
+        )
+          invalid(`${field}.code is unsupported`)
+        return
+      default:
+        invalid(`${field}.status is unsupported`)
+    }
+  }
+  const response = object(value, 'response')
+  switch (verb) {
+    case 'prepare': {
+      text(response.operation, 'response.operation')
+      if (!Array.isArray(response.keys) || response.keys.length === 0)
+        invalid('response.keys must be a nonempty array')
+      const keys = response.keys as unknown[]
+      keys.forEach((key) => text(key, 'response.keys entry'))
+      if (new Set(keys).size !== keys.length)
+        invalid('response.keys contains duplicates')
+      return
+    }
+    case 'start':
+    case 'reconcile':
+      submission(response, 'response')
+      return
+    case 'recover': {
+      const entries = Object.entries(response)
+      if (entries.length === 0)
+        invalid('response must contain expected actions')
+      for (const [key, value] of entries) {
+        text(key, 'recovery key')
+        submission(value, `response.${key}`)
+        const saved = value as Record<string, unknown>
+        if (
+          saved.status !== 'not-recorded' &&
+          (saved.action as ActionRef).key !== key
+        )
+          invalid(`response.${key}.action has a different key`)
+      }
+      return
+    }
+    case 'result': {
+      if (response.status === 'unknown') {
+        text(response.reason, 'response.reason')
+        return
+      }
+      if (response.status !== 'terminal')
+        invalid('response.status must be terminal or unknown')
+      reference(response.assignment, 'response.assignment')
+      text(response.session, 'response.session')
+      text(response.chat, 'response.chat')
+      const turnId = text(response.turnId, 'response.turnId')
+      const turn = object(response.turn, 'response.turn')
+      if (text(turn.id, 'response.turn.id') !== turnId)
+        invalid('response.turn.id differs from turnId')
+      if (!['complete', 'error', 'cancelled'].includes(turn.state as string))
+        invalid('response.turn.state is not terminal')
+      const message = object(turn.message, 'response.turn.message')
+      text(message.text, 'response.turn.message.text', false)
+      const model = object(message.model, 'response.turn.message.model')
+      text(model.id, 'response.turn.message.model.id')
+      if (model.config !== undefined)
+        object(model.config, 'response.turn.message.model.config')
+      if (
+        turn.responseParts !== undefined &&
+        !Array.isArray(turn.responseParts)
+      )
+        invalid('response.turn.responseParts must be an array')
+      for (const part of (turn.responseParts ?? []) as unknown[]) {
+        const content = object(part, 'response part')
+        text(content.kind, 'response part.kind')
+        if (content.kind === 'markdown')
+          text(content.content, 'markdown part.content', false)
+      }
+      return
+    }
+    default:
+      invalid('unknown native verb')
+  }
+}
+
+/** No native outcome was available; the child has closed and cannot still send. */
+export class NativeProcessInterrupted extends Error {
+  readonly verb: string
+  readonly interruption: { signal: NodeJS.Signals } | { spawnError: Error }
+  constructor(
+    verb: string,
+    interruption: { signal: NodeJS.Signals } | { spawnError: Error },
+  ) {
+    super(
+      `Delegation ${verb} interrupted: ${'signal' in interruption ? interruption.signal : interruption.spawnError.message}`,
+    )
+    this.verb = verb
+    this.interruption = interruption
   }
 }
 
@@ -82,13 +232,29 @@ export class NativeDelegation {
       child.stderr.on('data', (text: string) => {
         stderr += text
       })
-      const code = await new Promise<number | null>((resolve, reject) => {
-        child.once('error', reject)
-        child.once('close', resolve)
+      let spawnError: Error | undefined
+      const { code, signal } = await new Promise<{
+        code: number | null
+        signal: NodeJS.Signals | null
+      }>((resolve) => {
+        // Node emits close after a failed spawn too. Wait for it before recovery
+        // or removing the request file; an error alone does not prove exit.
+        child.once('error', (error) => {
+          spawnError = error
+        })
+        child.once('close', (code, signal) => resolve({ code, signal }))
       })
+      if (spawnError) {
+        if (child.pid === undefined)
+          throw new NativeProcessInterrupted(verb, { spawnError })
+        throw spawnError
+      }
+      if (signal) throw new NativeProcessInterrupted(verb, { signal })
       if (code !== 0)
         throw new Error(`Delegation ${verb} failed: ${stderr.trim()}`)
-      return JSON.parse(stdout) as T
+      const response: unknown = JSON.parse(stdout)
+      validateResponse(verb, response)
+      return response as T
     } finally {
       await fs.rm(directory, { recursive: true, force: true })
     }
@@ -99,21 +265,48 @@ export class NativeDelegation {
     return {
       prepare: (keys: readonly string[]) =>
         this.invoke('prepare', { original, keys }),
-      start: (key: string, request: { target: string; prompt: string }) => {
-        const config = this.targets[request.target] ?? null
-        return this.invoke<Submission>('start', {
-          original,
+      start: async (
+        key: string,
+        request: { target: string; prompt: string },
+      ) => {
+        const expectedStart: ExpectedStart = {
           key,
-          kind: 'start',
-          ...request,
-          config,
-        })
+          request: {
+            kind: 'start',
+            target: request.target,
+            prompt: request.prompt,
+          },
+        }
+        const config = this.targets[expectedStart.request.target] ?? null
+        try {
+          return await this.invoke<Submission>('start', {
+            original,
+            key,
+            ...expectedStart.request,
+            config,
+          })
+        } catch (error) {
+          // Only a lost process outcome permits reading this action back.
+          // Domain/protocol failures (including exit 2) remain fatal.
+          if (!(error instanceof NativeProcessInterrupted)) throw error
+          const recovered = await this.recover(original, expectedStart)
+          const saved = recovered[key]
+          if (!saved)
+            throw new Error(`Recovery omitted action ${key}`, { cause: error })
+          return saved
+        }
       },
     }
   }
 
-  recover(original: Original): Promise<Recoveries> {
-    return this.invoke('recover', { original })
+  recover(
+    original: Original,
+    expectedStart?: ExpectedStart,
+  ): Promise<Recoveries> {
+    return this.invoke('recover', {
+      original,
+      ...(expectedStart ? { expectedStart } : {}),
+    })
   }
 
   reconcile(action: ActionRef): Promise<Submission> {

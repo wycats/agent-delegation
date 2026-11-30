@@ -3,7 +3,13 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { NativeDelegation, encodeRequest } from './native.ts'
+import type { ProductToolInvocation } from '@vercel/glade/products'
+import {
+  NativeDelegation,
+  NativeProcessInterrupted,
+  encodeRequest,
+  originalCall,
+} from './native.ts'
 
 test('bridge rejects lossy values before invoking the executable', async () => {
   const native = new NativeDelegation('/must/not/be/executed', '/unused', {})
@@ -54,6 +60,95 @@ test('bridge rejects lossy values before invoking the executable', async () => {
   assert.deepEqual(JSON.parse(encodeRequest(input)), input)
 })
 
+test('failed spawn is an interruption only after the child closes', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'delegation-spawn-'))
+  try {
+    const native = new NativeDelegation(path.join(root, 'missing'), root, {})
+    await assert.rejects(
+      native.invoke('start', {}),
+      (error) =>
+        error instanceof NativeProcessInterrupted &&
+        'spawnError' in error.interruption &&
+        (error.interruption.spawnError as NodeJS.ErrnoException).code ===
+          'ENOENT',
+    )
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+for (const mode of ['signal', 'domain', 'protocol', 'shape'] as const) {
+  test(`start ${mode}: only process interruption recovers the same action`, async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'delegation-boundary-'),
+    )
+    try {
+      const executable = path.join(root, 'fixture.cjs')
+      await fs.writeFile(
+        executable,
+        `#!/usr/bin/env node
+const fs = require('node:fs')
+const [verb, store, file] = process.argv.slice(3)
+const request = JSON.parse(fs.readFileSync(file, 'utf8'))
+fs.appendFileSync(store + '/calls.jsonl', JSON.stringify({ verb, request }) + '\\n')
+if (verb === 'recover') {
+  process.stdout.write(JSON.stringify({ neon: { status: 'uncertain', reason: 'saved', action: { version: 1, operation: 'saved', key: 'neon', kind: 'start' } } }))
+} else if (${JSON.stringify(mode)} === 'signal') {
+  process.kill(process.pid, 'SIGKILL')
+} else if (${JSON.stringify(mode)} === 'domain') {
+  process.stderr.write('operation identity or recorded input differs from journal')
+  process.exit(2)
+} else if (${JSON.stringify(mode)} === 'shape') {
+  process.stdout.write('{}')
+} else {
+  process.stdout.write('invalid protocol output')
+}
+`,
+        { mode: 0o700 },
+      )
+      const native = new NativeDelegation(executable, root, {})
+      const call = {
+        reference: { runId: 'original-run', stepId: 'original-step' },
+        submissionId: 'original-submission',
+        callId: 'original-call',
+        recordedInput: { fable: 'ownership', neon: 'recovery' },
+      } as ProductToolInvocation
+      const start = native
+        .forCall(call)
+        .start('neon', { target: 'work-neon', prompt: 'recovery' })
+      if (mode === 'signal') assert.equal((await start).status, 'uncertain')
+      else
+        await assert.rejects(
+          start,
+          mode === 'domain'
+            ? /identity or recorded input differs/
+            : mode === 'shape'
+              ? /returned an invalid response/
+              : SyntaxError,
+        )
+      const calls = (await fs.readFile(path.join(root, 'calls.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      assert.deepEqual(
+        calls.map((call) => call.verb),
+        mode === 'signal' ? ['start', 'recover'] : ['start'],
+      )
+      assert.deepEqual(calls[0].request.original, originalCall(call))
+      if (mode === 'signal')
+        assert.deepEqual(calls[1].request, {
+          original: originalCall(call),
+          expectedStart: {
+            key: 'neon',
+            request: { kind: 'start', target: 'work-neon', prompt: 'recovery' },
+          },
+        })
+    } finally {
+      await fs.rm(root, { recursive: true, force: true })
+    }
+  })
+}
+
 test('bridge preserves a multibyte review split between stdout chunks', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'delegation-unicode-'))
   try {
@@ -61,7 +156,7 @@ test('bridge preserves a multibyte review split between stdout chunks', async ()
     await fs.writeFile(
       executable,
       `#!/usr/bin/env node
-const value = { status: 'terminal', turn: { responseParts: [{ kind: 'markdown', content: 'Fable: café 🦊 — 東京' }] } }
+const value = { status: 'terminal', assignment: { version: 1, operation: 'saved', key: 'fable', kind: 'start' }, session: 'ahp-session:/saved', chat: 'ahp-chat:/saved', turnId: 'turn', turn: { id: 'turn', state: 'complete', message: { text: 'review', model: { id: 'fixture-fable' } }, responseParts: [{ kind: 'markdown', content: 'Fable: café 🦊 — 東京' }] } }
 const bytes = Buffer.from(JSON.stringify(value))
 const split = bytes.indexOf(Buffer.from('🦊')) + 1
 process.stdout.write(bytes.subarray(0, split))
@@ -74,6 +169,204 @@ setTimeout(() => process.stdout.write(bytes.subarray(split)), 50)
       turn: { responseParts: { content: string }[] }
     }>('result', {})
     assert.equal(result.turn.responseParts[0]!.content, 'Fable: café 🦊 — 東京')
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+for (const interruption of ['signal', 'spawn'] as const) {
+  test(
+    `${interruption} fallback validates the attempted request against real native evidence`,
+    {
+      skip: !process.env.AGENT_DELEGATION_BINARY,
+    },
+    async () => {
+      const root = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'delegation-request-'),
+      )
+      try {
+        const binary = process.env.AGENT_DELEGATION_BINARY!
+        const interrupted = path.join(
+          root,
+          interruption === 'signal' ? 'signal.sh' : 'missing',
+        )
+        if (interruption === 'signal')
+          await fs.writeFile(interrupted, '#!/bin/sh\nkill -KILL $$\n', {
+            mode: 0o700,
+          })
+        const call = {
+          reference: { runId: 'run', stepId: 'step' },
+          submissionId: 'submission',
+          callId: 'call',
+          recordedInput: { prompt: 'saved prompt' },
+        } as ProductToolInvocation
+        const native = new NativeDelegation(
+          binary,
+          path.join(root, 'store'),
+          {},
+        )
+        const actions = native.forCall(call)
+        await actions.prepare(['neon'])
+        const saved = await actions.start('neon', {
+          target: 'work-neon',
+          prompt: 'saved prompt',
+        })
+        assert.equal(saved.status, 'rejected')
+        class InterruptedStart extends NativeDelegation {
+          override invoke<T>(verb: string, request: unknown): Promise<T> {
+            if (verb === 'start')
+              return new NativeDelegation(interrupted, this.store, {}).invoke(
+                verb,
+                request,
+              )
+            return super.invoke(verb, request)
+          }
+        }
+        const closed = new InterruptedStart(binary, native.store, {}).forCall(
+          call,
+        )
+        const mutable = { target: 'work-neon', prompt: 'saved prompt' }
+        const reading = closed.start('neon', mutable)
+        mutable.prompt = 'mutated after invocation'
+        mutable.target = 'mutated target'
+        assert.deepEqual(
+          await reading,
+          saved,
+          'Fallback must use the exact snapshotted request',
+        )
+        for (const request of [
+          { target: 'work-neon', prompt: 'different prompt' },
+          { target: 'different target', prompt: 'saved prompt' },
+        ])
+          await assert.rejects(
+            closed.start('neon', request),
+            /action request differs at this address/,
+          )
+        assert.deepEqual(await native.recover(originalCall(call)), {
+          neon: saved,
+        })
+      } finally {
+        await fs.rm(root, { recursive: true, force: true })
+      }
+    },
+  )
+}
+
+test('bridge validates every response shape and preserves valid turn fields', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'delegation-shape-'))
+  try {
+    const executable = path.join(root, 'fixture.cjs')
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env node
+const fs = require('node:fs')
+process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
+`,
+      { mode: 0o700 },
+    )
+    const native = new NativeDelegation(executable, root, {})
+    const reference = {
+      version: 1,
+      operation: 'saved',
+      key: 'fable',
+      kind: 'start',
+    }
+    const valid = {
+      status: 'terminal',
+      assignment: reference,
+      session: 'ahp-session:/saved',
+      chat: 'ahp-chat:/saved',
+      turnId: 'turn',
+      turn: {
+        id: 'turn',
+        state: 'complete',
+        message: {
+          text: 'review',
+          model: { id: 'fixture-fable', config: { thinkingLevel: 'high' } },
+          origin: { kind: 'user' },
+        },
+        responseParts: [
+          {
+            kind: 'markdown',
+            content: 'review',
+            annotations: [{ note: 'preserved' }],
+          },
+          {
+            kind: 'toolCall',
+            content: {
+              name: 'example',
+              result: ['preserved', { structured: true }],
+            },
+          },
+        ],
+        providerData: { extension: ['kept', 1.5] },
+      },
+    }
+    const cases = [
+      ...['prepare', 'start', 'recover', 'reconcile', 'result'].map((verb) => ({
+        verb,
+        value: {},
+      })),
+      {
+        verb: 'prepare',
+        value: { operation: 'saved', keys: ['fable', 'fable'] },
+      },
+      { verb: 'start', value: { status: 'accepted', action: reference } },
+      {
+        verb: 'start',
+        value: {
+          status: 'accepted',
+          action: reference,
+          assignment: { ...reference, key: 'neon' },
+        },
+      },
+      {
+        verb: 'recover',
+        value: {
+          neon: { status: 'uncertain', action: reference, reason: 'waiting' },
+        },
+      },
+      {
+        verb: 'reconcile',
+        value: {
+          status: 'rejected',
+          action: reference,
+          reason: 'bad',
+          code: 'unknown-code',
+        },
+      },
+      { verb: 'result', value: { status: 'unknown' } },
+      {
+        verb: 'result',
+        value: { ...valid, turn: { ...valid.turn, id: 'another-turn' } },
+      },
+      {
+        verb: 'result',
+        value: { ...valid, turn: { ...valid.turn, state: 'active' } },
+      },
+      {
+        verb: 'result',
+        value: { ...valid, turn: { ...valid.turn, responseParts: [{}] } },
+      },
+    ]
+    for (const { verb, value } of cases) {
+      await fs.writeFile(path.join(root, 'reply.json'), JSON.stringify(value))
+      await assert.rejects(
+        native.invoke(verb, {}),
+        new RegExp(`Delegation ${verb} returned an invalid response`),
+      )
+    }
+    await fs.writeFile(path.join(root, 'reply.json'), JSON.stringify(valid))
+    assert.deepEqual(await native.invoke('result', {}), valid)
+    for (const state of ['cancelled', 'error']) {
+      const { responseParts: _parts, ...turn } = valid.turn
+      const withoutParts = { ...valid, turn: { ...turn, state } }
+      await fs.writeFile(
+        path.join(root, 'reply.json'),
+        JSON.stringify(withoutParts),
+      )
+      assert.deepEqual(await native.invoke('result', {}), withoutParts)
+    }
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }

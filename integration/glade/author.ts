@@ -23,6 +23,18 @@ function outcome(value: unknown): ProductToolOutcome {
 export function reviewTools(
   delegation: NativeDelegation,
 ): [ProductTool, ProductTool] {
+  async function collect(input: unknown) {
+    const { assignment } = z.object({ assignment: reference }).parse(input)
+    const saved = await delegation.result(assignment)
+    if (saved.status === 'terminal') return outcome(saved)
+    if (saved.status !== 'unknown')
+      throw new Error(
+        'Collection requires an explicit terminal or unknown result',
+      )
+    // Observation may retain a newly completed turn; it never starts one.
+    await delegation.reconcile(assignment)
+    return outcome(await delegation.result(assignment))
+  }
   return [
     {
       declaration: {
@@ -75,8 +87,10 @@ export function reviewTools(
       },
       executionMode: 'parallel',
       async execute({ input }) {
-        const { assignment } = z.object({ assignment: reference }).parse(input)
-        return outcome(await delegation.result(assignment))
+        return collect(input)
+      },
+      async recover({ original }) {
+        return collect(original.recordedInput)
       },
     },
   ]

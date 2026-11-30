@@ -79,11 +79,23 @@ mod fixture {
             let turn = &session["turn"];
             let hidden = turn["message"]["model"]["id"] == "fixture-neon"
                 && !self.root.join("reveal-neon").exists();
-            Some(
-                json!({"resource":channel,"status":1,"activeTurn":null,"queuedMessages":[],
+            let delayed = turn["message"]["model"]["id"] == "fixture-fable"
+                && self.root.join("delay-fable").exists();
+            let completion = if delayed {
+                fs::read_to_string(self.root.join("finish-fable")).ok()
+            } else {
+                None
+            };
+            let active = delayed && completion.is_none();
+            let mut observed = turn.clone();
+            if let Some(reply) = completion {
+                observed["state"] = json!("complete");
+                observed["responseParts"] = json!([{"kind":"markdown","content":reply}]);
+            }
+            Some(json!({"resource":channel,"status":if active {2} else {1},
+                "activeTurn":if active {observed.clone()} else {Value::Null},"queuedMessages":[],
                 "workingDirectories":session["workingDirectories"],
-                "turns":if turn.is_null() || hidden {json!([])} else {json!([turn])}}),
-            )
+                "turns":if turn.is_null() || hidden || active {json!([])} else {json!([observed])}}))
         }
     }
 
@@ -133,6 +145,7 @@ mod fixture {
                     let method = request["method"].as_str().unwrap_or("");
                     let mut h = host.lock().await;
                     let mut drop_connection = false;
+                    let mut hold_connection = false;
                     let mut notification = None;
                     let response = match method {
                         "initialize" => {
@@ -155,6 +168,17 @@ mod fixture {
                         "subscribe" => {
                             let channel = p["channel"].as_str().unwrap();
                             if let Some(state) = h.snapshot(channel) {
+                                let mut observations = fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(h.root.join("observations.jsonl"))
+                                    .unwrap();
+                                writeln!(
+                                    observations,
+                                    "{}",
+                                    json!({"channel":channel,"state":state})
+                                )
+                                .unwrap();
                                 json!({"snapshot":{"resource":channel,"state":state},"serverSeq":h.seq})
                             } else {
                                 drop(h);
@@ -174,6 +198,8 @@ mod fixture {
                                     assert_eq!(checkpoint["turnId"], action["turnId"]);
                                     assert_eq!(checkpoint["clientId"], client_id);
                                     assert_eq!(checkpoint["clientSeq"], p["clientSeq"]);
+                                    let delayed_fable = h.root.join("delay-fable").exists()
+                                        && action["message"]["model"]["id"] == "fixture-fable";
                                     let session = h
                                         .sessions
                                         .values_mut()
@@ -190,11 +216,16 @@ mod fixture {
                                     } else {
                                         "Fable: an accepted review survives the coordinator stopping."
                                     };
-                                    session["turn"] = json!({"id":action["turnId"],"state":"complete","message":action["message"],
-                                        "responseParts":[{"kind":"markdown","content":reply}]});
+                                    session["turn"] = if delayed_fable {
+                                        json!({"id":action["turnId"],"message":action["message"],"responseParts":[]})
+                                    } else {
+                                        json!({"id":action["turnId"],"state":"complete","message":action["message"],
+                                        "responseParts":[{"kind":"markdown","content":reply}]})
+                                    };
                                     h.record(json!({"kind":"turnStarted","chat":p["channel"],"turnId":action["turnId"],
                                         "model":action["message"]["model"],"prompt":action["message"]["text"],"clientId":client_id,"clientSeq":p["clientSeq"],"checkpoint":checkpoint}));
                                     drop_connection = is_neon;
+                                    hold_connection = is_neon && h.root.join("hold-neon").exists();
                                     notification = Some(
                                         json!({"jsonrpc":"2.0","method":"action","params":{"channel":p["channel"],"serverSeq":h.seq,
                                         "origin":{"clientId":client_id,"clientSeq":p["clientSeq"]},"action":action}}),
@@ -207,6 +238,11 @@ mod fixture {
                         other => panic!("unexpected fixture RPC: {other}"),
                     };
                     drop(h);
+                    if hold_connection {
+                        // The runner kills this exact native caller only after
+                        // the wire log proves Sending intent and prompt receipt.
+                        std::future::pending::<()>().await;
+                    }
                     if drop_connection {
                         let _ = ws.close(None).await;
                         break;

@@ -104,6 +104,106 @@ fn identity_conflicts_in_place_and_json_has_one_supported_representation() {
     }
 }
 
+#[tokio::test]
+async fn interrupted_start_recovery_validates_the_exact_request_without_changing_the_journal() {
+    for state in ["not-recorded", "claimed", "accepted", "rejected"] {
+        let (root, store, mut req) = setup();
+        let expected = ExpectedStart {
+            key: req.key.clone(),
+            request: Request {
+                kind: req.kind.clone(),
+                target: req.target.clone(),
+                prompt: req.prompt.clone(),
+            },
+        };
+        if state == "rejected" {
+            req.config = None;
+            claim(&store, &req).unwrap();
+        } else if state != "not-recorded" {
+            let (_, owner) = claim(&store, &req).unwrap();
+            if state == "accepted" {
+                execute_owner(&store, &owner.unwrap().0, &mut Remote::default())
+                    .await
+                    .unwrap();
+            }
+        }
+        let journal = root
+            .path()
+            .join("store")
+            .join(req.original.id().unwrap())
+            .join("record.json");
+        let before = std::fs::read(&journal).unwrap();
+        let saved = recover(&store, &req.original).unwrap();
+        assert_eq!(
+            recover_expected(&store, &req.original, Some(&expected)).unwrap(),
+            saved
+        );
+        // Reading the captured request must not depend on the mutable route file.
+        if let Some(config) = req.config {
+            std::fs::remove_file(config).unwrap();
+        }
+        assert_eq!(
+            recover_expected(&store, &req.original, Some(&expected)).unwrap(),
+            saved
+        );
+        for (field, value) in [("kind", "follow-up"), ("target", ""), ("prompt", " ")] {
+            let mut request = expected.request.clone();
+            match field {
+                "kind" => request.kind = value.into(),
+                "target" => request.target = value.into(),
+                _ => request.prompt = value.into(),
+            }
+            assert!(
+                recover_expected(
+                    &store,
+                    &req.original,
+                    Some(&ExpectedStart {
+                        key: req.key.clone(),
+                        request
+                    })
+                )
+                .is_err()
+            );
+        }
+        for field in ["target", "prompt"] {
+            let mut request = expected.request.clone();
+            if field == "target" {
+                request.target = "another-target".into();
+            } else {
+                request.prompt = "different prompt".into();
+            }
+            let changed = recover_expected(
+                &store,
+                &req.original,
+                Some(&ExpectedStart {
+                    key: req.key.clone(),
+                    request,
+                }),
+            );
+            if state == "not-recorded" {
+                assert_eq!(changed.unwrap()[&req.key]["status"], "not-recorded");
+            } else {
+                assert_eq!(
+                    changed.unwrap_err(),
+                    "action request differs at this address"
+                );
+            }
+        }
+        assert!(
+            recover_expected(
+                &store,
+                &req.original,
+                Some(&ExpectedStart {
+                    key: "absent".into(),
+                    request: expected.request
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+    }
+}
+
 #[test]
 fn manifest_is_authoritative_and_missing_or_corrupt_storage_fails_closed() {
     let (root, store, req) = setup();

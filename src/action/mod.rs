@@ -33,9 +33,16 @@ struct Start {
     prompt: String,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Recover {
     original: Original,
+    expected_start: Option<ExpectedStart>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedStart {
+    key: String,
+    request: Request,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +147,7 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
         ActionCommand::Start => start(&store, read(request)?).await,
         ActionCommand::Recover => {
             let req: Recover = read(request)?;
-            recover(&store, &req.original)
+            recover_expected(&store, &req.original, req.expected_start.as_ref())
         }
         ActionCommand::Reconcile => {
             let req: Reconcile = read(request)?;
@@ -153,8 +160,38 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
     }
 }
 
+#[cfg(test)]
 fn recover(store: &Store, original: &Original) -> Result<Value> {
+    recover_expected(store, original, None)
+}
+
+fn recover_expected(
+    store: &Store,
+    original: &Original,
+    expected: Option<&ExpectedStart>,
+) -> Result<Value> {
     let locked = store.lock(original)?;
+    if let Some(expected) = expected {
+        let digest = expected.request.digest()?;
+        if !locked.record.keys.contains(&expected.key) {
+            return Err("action key absent from operation manifest".into());
+        }
+        let retained = locked
+            .record
+            .actions
+            .get(&expected.key)
+            .map(|a| &a.request_digest)
+            .or_else(|| {
+                locked
+                    .record
+                    .rejections
+                    .get(&expected.key)
+                    .map(|a| &a.request_digest)
+            });
+        if retained.is_some_and(|retained| retained != &digest) {
+            return Err("action request differs at this address".into());
+        }
+    }
     Ok(Value::Object(
         locked
             .record
