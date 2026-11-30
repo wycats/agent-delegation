@@ -52,7 +52,14 @@ impl Connection {
             if !output.status.success() {
                 return Err("editor discovery failed");
             }
-            serde_json::from_slice(&output.stdout).map_err(|_| "invalid editor inventory")
+            crate::parse_editor_inventory(
+                &output.stdout,
+                if args.first() == Some(&"ps") {
+                    crate::InventoryKind::Sessions
+                } else {
+                    crate::InventoryKind::Endpoints
+                },
+            )
         };
         let session = receipt["session"].as_str().ok_or("missing session")?;
         let hosts = discover(&["ps", "--all", "--json"]).await?;
@@ -119,7 +126,7 @@ impl Connection {
         };
         let frame = frame
             .ok_or("host disconnected")?
-            .map_err(|_| "host disconnected")?;
+            .map_err(crate::websocket_receive_error)?;
         let msg: Value = match frame {
             Message::Text(text) => serde_json::from_slice(text.as_bytes()),
             Message::Binary(bytes) => serde_json::from_slice(&bytes),

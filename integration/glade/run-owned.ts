@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -11,11 +11,17 @@ assert.ok(
   [
     'concurrent',
     'caller-killed',
+    'caller-killed-mid-launch',
     'owner-killed',
     'host-disconnected',
     'missing-required-skill',
     'create-session-refused',
     'approval-policy-unavailable',
+    'uncertain-reconcile',
+    'uncertain-observer',
+    'bad-evidence',
+    'health-write-failure',
+    'reconnect',
   ].includes(scenario),
 )
 assert.ok(
@@ -38,6 +44,21 @@ const read = async (file: string) =>
   JSON.parse(await fs.readFile(file, 'utf8'))
 const save = (file: string, value: unknown) =>
   fs.writeFile(file, JSON.stringify(value, null, 2))
+async function treeDigest(directory: string): Promise<string> {
+  const hash = createHash('sha256')
+  async function visit(dir: string) {
+    for (const entry of (await fs.readdir(dir, { withFileTypes: true })).sort(
+      (a, b) => a.name.localeCompare(b.name),
+    )) {
+      const file = path.join(dir, entry.name)
+      hash.update(path.relative(directory, file))
+      if (entry.isDirectory()) await visit(file)
+      else if (entry.isFile()) hash.update(await fs.readFile(file))
+    }
+  }
+  await visit(directory)
+  return hash.digest('hex')
+}
 async function rows(file: string, live = false): Promise<any[]> {
   try {
     const body = await fs.readFile(file, 'utf8')
@@ -139,7 +160,7 @@ await save(path.join(root, 'route.json'), {
   profile: root,
   instanceId: 'fixture',
   workspace: path.join(root, 'workspace'),
-  provider: 'fixture',
+  provider: 'copilotcli',
   model: { id: 'fixture-fable', thinkingLevel: 'high' },
   sessionPolicy: {
     isolation: 'folder',
@@ -154,6 +175,7 @@ await save(path.join(root, 'route.json'), {
 })
 let host: ChildProcess | undefined,
   hostOutput = ''
+let restoreHealth: (() => Promise<void>) | undefined
 const native = new NativeDelegation(binary, path.join(root, 'store'), {
   'work-fable': path.join(root, 'route.json'),
 })
@@ -171,15 +193,11 @@ async function child(phase: string) {
     },
   )
 }
-async function killCallerGroup() {
+async function killCallerGroup(midLaunch = false) {
+  const phase = midLaunch ? 'first-mid-launch' : 'first-suspend'
   const proc = spawn(
     process.execPath,
-    [
-      path.join(moduleRoot, 'owned-fixture.ts'),
-      'first-suspend',
-      root,
-      binary,
-    ],
+    [path.join(moduleRoot, 'owned-fixture.ts'), phase, root, binary],
     {
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -199,10 +217,19 @@ async function killCallerGroup() {
     proc.once('close', () => resolve())
   })
   const ready = await wait<{ pid: number } | null>(
-    'first Glade caller accepted before group exit',
+    midLaunch
+      ? 'first Glade caller still launching at group exit'
+      : 'first Glade caller accepted before group exit',
     async () => {
       assert.equal(proc.exitCode, null, output)
       try {
+        if (midLaunch) {
+          const held = await rows(
+            path.join(ahp, 'held-create-sessions.jsonl'),
+            true,
+          )
+          return held.length ? { pid: proc.pid! } : null
+        }
         return await read(path.join(root, 'first-suspend-ready.json'))
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
@@ -217,7 +244,7 @@ async function killCallerGroup() {
   process.kill(-proc.pid, 'SIGKILL')
   await closed
   assert.equal(proc.signalCode, 'SIGKILL')
-  await fs.writeFile(path.join(root, 'first-suspend.log'), output)
+  await fs.writeFile(path.join(root, `${phase}.log`), output)
   const lock = path.join(root, 'caller-first/.writer.lock')
   assert.equal((await read(lock)).pid, proc.pid)
   await fs.rename(lock, path.join(root, 'verified-exited-glade-writer.lock'))
@@ -240,7 +267,11 @@ async function acceptance() {
   )
   await command(
     process.execPath,
-    ['--test', path.join(moduleRoot, 'native.test.ts')],
+    [
+      '--test',
+      path.join(moduleRoot, 'native.test.ts'),
+      path.join(moduleRoot, 'managed-author.test.ts'),
+    ],
     'bridge-tests',
     { ...process.env, AGENT_DELEGATION_BINARY: binary },
   )
@@ -299,10 +330,59 @@ async function acceptance() {
       expectedStartReason,
     })
   }
+  const freshObserver = scenario === 'uncertain-observer'
+  if (scenario === 'uncertain-reconcile' || freshObserver)
+    await fs.writeFile(path.join(ahp, 'hide-review-1'), '')
+  if (freshObserver)
+    await save(path.join(root, 'caller-input.json'), {
+      target: 'work-fable',
+      prompts: {
+        first: 'Apply late-rule to the first example.',
+        second: 'Apply late-rule to the second example.',
+      },
+      legacyTools: true,
+    })
+  const midLaunch = scenario === 'caller-killed-mid-launch'
+  if (midLaunch) await fs.writeFile(path.join(ahp, 'hold-create-session'), '')
   const caller1 =
-    scenario === 'caller-killed'
-      ? await killCallerGroup()
+    scenario === 'caller-killed' || midLaunch
+      ? await killCallerGroup(midLaunch)
       : await child('first')
+  if (midLaunch) {
+    assert.equal(
+      (await rows(path.join(root, 'tool-results.jsonl'))).length,
+      0,
+    )
+    const calls = await rows(path.join(root, 'native-calls.jsonl'))
+    const launch = calls.filter((call) => call.verb === 'launch')
+    assert.equal(launch.length, 1)
+    const expected = (await native.recover(launch[0].request.original))
+      .review!
+    const status = await native.status(expected.action)
+    assert.ok(status.owner.pid)
+    owners.set(status.owner.pid, expected.action)
+    await fs.unlink(path.join(ahp, 'hold-create-session'))
+    await wait(
+      'same detached owner accepts after the launching caller is killed',
+      () => native.status(expected.action),
+      (status) => status.submission.status === 'accepted',
+    )
+    await child('resume-first')
+    const recoveries = await rows(path.join(root, 'recoveries.jsonl'))
+    assert.equal(recoveries.length, 1)
+    assert.equal(recoveries[0].name, 'start_review')
+    assert.deepEqual(recoveries[0].original, launch[0].request.original)
+    const recovered = await rows(path.join(root, 'recovery-results.jsonl'))
+    assert.equal(recovered.length, 1)
+    assert.equal(recovered[0].result.output.value.status, 'accepted')
+    assert.deepEqual(recovered[0].result.output.value.action, expected.action)
+    assert.deepEqual(
+      (await rows(path.join(root, 'native-calls.jsonl')))
+        .filter((call) => call.phase === 'resume-first')
+        .map((call) => call.verb),
+      ['recover'],
+    )
+  }
   const first = await read(path.join(root, 'first-reference.json'))
   if (expectedSetupFailure) {
     assert.equal(first.status, 'not-dispatched')
@@ -353,6 +433,130 @@ async function acceptance() {
       creates,
       createAttempts: 1,
       reopenedWithoutResend: true,
+    }
+    await save(path.join(root, 'acceptance.json'), report)
+    console.log(JSON.stringify(report))
+    return
+  }
+  if (scenario === 'uncertain-reconcile' || freshObserver) {
+    assert.equal(first.status, 'uncertain')
+    const status = await native.status(first.action)
+    assert.equal(status.owner.state, 'running')
+    assert.equal(status.owner.skills, 'serving')
+    assert.equal(status.observation.state, 'unknown')
+    assert.ok(status.owner.pid)
+    owners.set(status.owner.pid, first.action)
+    const skill = `---\nname: late-rule\ndescription: Apply the current late rule.\n---\nUse the uncertain review token ${randomUUID()}.\n`
+    await fs.writeFile(
+      path.join(root, 'plugin/skills/late-rule/SKILL.md'),
+      skill,
+    )
+    await fs.writeFile(path.join(ahp, 'read-review-1'), skill)
+    const resources = await wait(
+      'uncertain owner still serves after caller exit',
+      () => rows(path.join(ahp, 'resources.jsonl'), true),
+      (events) =>
+        events.some((e) => e.kind === 'response' && e.phase === 'late'),
+    )
+    assert.equal(
+      resources.find((e) => e.kind === 'response' && e.phase === 'late').body,
+      skill,
+    )
+    const wire = await rows(path.join(ahp, 'wire.jsonl'))
+    const start = wire.find((e) => e.kind === 'turnStarted')
+    assert.equal(wire.filter((e) => e.kind === 'createSession').length, 1)
+    assert.equal(wire.filter((e) => e.kind === 'turnStarted').length, 1)
+    process.kill(status.owner.pid, 'SIGKILL')
+    await wait(
+      'uncertain owner has exited',
+      () => native.status(first.action),
+      (s) => s.owner.state === 'needs-recovery',
+    )
+    const calls = await rows(path.join(root, 'native-calls.jsonl'))
+    await child('reopen-first')
+    assert.deepEqual(await rows(path.join(root, 'native-calls.jsonl')), calls)
+    const originalCallerDigest = await treeDigest(
+      path.join(root, 'caller-first'),
+    )
+    if (!freshObserver)
+      await fs.writeFile(path.join(ahp, 'finish-review-1'), '')
+    await fs.unlink(path.join(ahp, 'hide-review-1'))
+    await child(freshObserver ? 'recover-first' : 'reconcile-first')
+    const recovered = await read(
+      path.join(
+        root,
+        freshObserver ? 'observer-reconciled.json' : 'first-reconciled.json',
+      ),
+    )
+    assert.equal(recovered.status, 'accepted')
+    assert.deepEqual(recovered.action, first.action)
+    assert.deepEqual(recovered.assignment, first.action)
+    if (freshObserver) {
+      const early = (await rows(path.join(root, 'tool-results.jsonl'))).find(
+        (r) => r.name === 'collect_review',
+      )
+      assert.equal(early.result.output.value.status, 'unknown')
+      await fs.writeFile(path.join(ahp, 'finish-review-1'), '')
+      await child('collect-recovered')
+    }
+    const retained = await native.result(recovered.assignment)
+    assert.equal(retained.status, 'terminal')
+    assert.ok(retained.status === 'terminal')
+    assert.equal(retained.turnId, start.turnId)
+    assert.deepEqual(retained.turn.message.model, {
+      id: 'fixture-fable',
+      config: { reasoningEffort: 'high' },
+    })
+    assert.equal(
+      retained.turn.responseParts?.[0]?.content,
+      `review-1 used the late skill: ${skill}`,
+    )
+    await stopHost()
+    await fs.unlink(path.join(root, 'route.json'))
+    await child(freshObserver ? 'collect-recovered-again' : 'offline-first')
+    const collected = (
+      await rows(path.join(root, 'tool-results.jsonl'))
+    ).filter((r) => r.name === 'collect_review')
+    assert.equal(collected.length, freshObserver ? 3 : 1)
+    for (const result of freshObserver ? collected.slice(1) : collected)
+      assert.deepEqual(result.result.output.value, retained)
+    const settledCalls = await rows(path.join(root, 'native-calls.jsonl'))
+    await child(freshObserver ? 'reopen-observer' : 'reopen-first')
+    assert.deepEqual(
+      await rows(path.join(root, 'native-calls.jsonl')),
+      settledCalls,
+    )
+    assert.equal(settledCalls.filter((c) => c.verb === 'launch').length, 1)
+    assert.equal(
+      settledCalls.filter((c) => c.verb === 'reconcile').length,
+      freshObserver ? 3 : 1,
+    )
+    if (freshObserver)
+      assert.equal(
+        await treeDigest(path.join(root, 'caller-first')),
+        originalCallerDigest,
+      )
+    assert.deepEqual(await rows(path.join(ahp, 'wire.jsonl')), wire)
+    const report = {
+      passed: true,
+      scenario,
+      initialOutcome: first.status,
+      uncertaintyVisibleThroughGlade: true,
+      callerExited: true,
+      skillsReadAfterCallerExit: true,
+      ownerExitedBeforeReconciliation: true,
+      acceptedReferenceRecoveredThroughGlade: true,
+      normalizedReasoningRetained: true,
+      exactTurnId: retained.turnId,
+      creates: 1,
+      promptsSent: 1,
+      ordinaryLaunchCalls: 1,
+      reconciliationCalls: freshObserver ? 3 : 1,
+      freshObserver,
+      originalCallerUnchanged: freshObserver ? true : null,
+      collectedAfterPending: freshObserver ? true : null,
+      offlineCollection: true,
+      reopenResends: 0,
     }
     await save(path.join(root, 'acceptance.json'), report)
     console.log(JSON.stringify(report))
@@ -443,6 +647,101 @@ async function acceptance() {
     console.log(JSON.stringify(report))
     return
   }
+  const firstCreate = (await rows(path.join(ahp, 'wire.jsonl'))).find(
+    (e) => e.kind === 'createSession',
+  )
+  if (scenario === 'bad-evidence') {
+    await fs.writeFile(path.join(ahp, 'bad-model-review-1'), '')
+    const degraded = await wait(
+      'mismatched evidence degrades observation without stopping service',
+      () => native.status(first.action),
+      (state) =>
+        state.owner.state === 'running' &&
+        state.owner.skills === 'serving' &&
+        state.observation.state === 'unknown',
+    )
+    assert.equal(degraded.owner.pid, status1.owner.pid)
+    assert.equal(degraded.submission.status, 'accepted')
+    assert.equal(degraded.owner.connected, true)
+    assert.equal(degraded.observation.pendingApprovals, null)
+    assert.equal(degraded.observation.inputNeeded, null)
+    await save(path.join(root, 'fault-probe.json'), { scenario, degraded })
+    await child('inspect-degraded')
+  }
+  if (scenario === 'health-write-failure') {
+    const hold = path.join(ahp, 'hold-observation-review-1')
+    await fs.writeFile(hold, '')
+    await wait(
+      'owner is paused before health publication',
+      () => rows(path.join(ahp, 'held-observations.jsonl'), true),
+      (events) => events.some((e) => e.clientId === firstCreate.clientId),
+    )
+    const health = path.join(
+      root,
+      'store',
+      first.action.operation,
+      `owner-${createHash('sha256').update(first.action.key).digest('hex')}.json`,
+    )
+    const backup = path.join(root, 'owner-health-before-fault.json')
+    await fs.rename(health, backup)
+    restoreHealth = async () => {
+      try {
+        if ((await fs.lstat(health)).isDirectory()) await fs.rmdir(health)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      await fs.rename(backup, health)
+      restoreHealth = undefined
+    }
+    await fs.mkdir(health)
+    const before = (await rows(path.join(ahp, 'observations.jsonl'))).filter(
+      (e) =>
+        e.clientId === firstCreate.clientId && e.channel === firstCreate.chat,
+    ).length
+    await fs.unlink(hold)
+    await wait(
+      'owner continues observations after health writes fail',
+      () => rows(path.join(ahp, 'observations.jsonl'), true),
+      (events) =>
+        events.filter(
+          (e) =>
+            e.clientId === firstCreate.clientId &&
+            e.channel === firstCreate.chat,
+        ).length >=
+        before + 2,
+    )
+    await save(path.join(root, 'fault-probe.json'), {
+      scenario,
+      ownerPid: status1.owner.pid,
+      healthPathBlocked: (await fs.lstat(health)).isDirectory(),
+    })
+  }
+  if (scenario === 'reconnect') {
+    await fs.writeFile(path.join(ahp, 'disconnect-review-1'), '')
+    const events = await wait(
+      'same owner reconnects after transport loss',
+      () => rows(path.join(ahp, 'connections.jsonl'), true),
+      (events) => events.some((e) => e.kind === 'reconnect'),
+    )
+    const reconnected = events.filter((e) => e.kind === 'reconnect')
+    assert.equal(reconnected.length, 1)
+    assert.ok(reconnected.every((e) => e.clientId === firstCreate.clientId))
+    assert.deepEqual(reconnected[0].subscriptions, [
+      firstCreate.session,
+      firstCreate.chat,
+    ])
+    const healthy = await wait(
+      'reconnected owner reports skill service',
+      () => native.status(first.action),
+      (state) => state.owner.connected && state.owner.skills === 'serving',
+    )
+    assert.equal(healthy.owner.pid, status1.owner.pid)
+    await save(path.join(root, 'fault-probe.json'), {
+      scenario,
+      healthy,
+      reconnected,
+    })
+  }
   const skill1 = `---\nname: late-rule\ndescription: Apply the current late rule.\n---\nUse the completion token ${randomUUID()} for the first example.\n`
   await fs.writeFile(
     path.join(root, 'plugin/skills/late-rule/SKILL.md'),
@@ -459,6 +758,39 @@ async function acceptance() {
     firstRead.find((e) => e.kind === 'response' && e.phase === 'late').body,
     skill1,
   )
+  if (scenario === 'bad-evidence')
+    await fs.unlink(path.join(ahp, 'bad-model-review-1'))
+  if (scenario === 'health-write-failure') {
+    const log = await fs.readFile(
+      path.join(
+        root,
+        'store',
+        first.action.operation,
+        `owner-${createHash('sha256').update(first.action.key).digest('hex')}.log`,
+      ),
+      'utf8',
+    )
+    assert.equal(
+      log.split(
+        'Owner status could not be saved; continuing the original skill service.',
+      ).length - 1,
+      1,
+    )
+  }
+  if (restoreHealth) await restoreHealth()
+  if (scenario === 'bad-evidence' || scenario === 'health-write-failure') {
+    const recovered = await wait(
+      'original service and exact observation recover',
+      () => native.status(first.action),
+      (state) =>
+        state.owner.state === 'running' &&
+        state.owner.skills === 'serving' &&
+        state.observation.state === 'active' &&
+        state.owner.updatedAt !== status1.owner.updatedAt,
+    )
+    assert.equal(recovered.owner.pid, status1.owner.pid)
+    await save(path.join(root, 'fault-recovered.json'), recovered)
+  }
   await save(path.join(root, 'caller-departure.json'), {
     caller: caller1,
     owner: status1.owner,
@@ -581,6 +913,11 @@ async function acceptance() {
     (r) => r.status === 'terminal',
   )
   assert.ok(result1.status === 'terminal' && result2.status === 'terminal')
+  for (const result of [result1, result2])
+    assert.deepEqual(result.turn.message.model, {
+      id: 'fixture-fable',
+      config: { reasoningEffort: 'high' },
+    })
   assert.equal(result1.turnId, starts[0].turnId)
   assert.equal(result2.turnId, starts[1].turnId)
   assert.equal(
@@ -625,7 +962,8 @@ async function acceptance() {
     passed: true,
     scenario,
     callersExited: true,
-    callerProcessGroupKilled: scenario === 'caller-killed',
+    callerProcessGroupKilled: scenario === 'caller-killed' || midLaunch,
+    startRecoveredThroughGlade: midLaunch,
     pendingApprovalVisibleThroughGlade: true,
     pendingApprovalSource:
       'Explicitly injected host-restriction case despite requested full approval',
@@ -636,6 +974,13 @@ async function acceptance() {
     },
     skillsReadAfterCallerExit: true,
     sameDelegateConcurrentSessions: true,
+    serviceFailureExercised: [
+      'bad-evidence',
+      'health-write-failure',
+      'reconnect',
+    ].includes(scenario)
+      ? scenario
+      : null,
     firstOwnerUnchangedDuringSecond: true,
     observersDidNotAdopt: true,
     creates: 2,
@@ -648,7 +993,7 @@ async function acceptance() {
     reopenResends: 0,
     limits: [
       'Real Glade with scripted model and controlled Unix AHP peer; not live-provider qualification',
-      scenario === 'caller-killed'
+      scenario === 'caller-killed' || midLaunch
         ? 'Known exited fixture Glade writer lock moved after process-group SIGKILL; automatic production writer recovery is not claimed'
         : 'Callers close normally; no writer-lock cleanup is needed',
     ],
@@ -665,6 +1010,9 @@ try {
   )
   throw error
 } finally {
+  await fs.rm(path.join(ahp, 'hold-create-session'), { force: true })
+  await fs.rm(path.join(ahp, 'hold-observation-review-1'), { force: true })
+  if (restoreHealth) await restoreHealth()
   await stopHost()
   await fs.writeFile(path.join(root, 'host.log'), hostOutput)
   // Cleanup only owned fixture processes whose current native status matches the

@@ -48,7 +48,10 @@ no action yet):
 ```
 
 The route config uses the existing AHP fields `cli`, `profile`, `instanceId`,
-`workspace`, `provider`, `model` and optional `sessionPolicy`. For `start`,
+`workspace`, `provider`, `model` and optional `sessionPolicy`. A supplied
+`sessionPolicy` must be an object; its optional `autoApprove` value must be
+exactly `default`, `assisted`, or `autoApprove`. Invalid policies are rejected
+before setup. For `start`,
 `pluginRoot` must be absent/null and `requiredSkills` empty. For `launch`,
 `pluginRoot` may name a local directory, with nonempty `pluginRevision` and an
 optional list of `requiredSkills`. The owner sends customizations inline in
@@ -77,6 +80,12 @@ Only that detached child acquires a dispatch claim. The launcher returns the
 saved single-key outcome once acceptance/refusal is known, the child exits, or
 40 seconds elapse. An uncertain launch is recovered by its original reference;
 repeating launch for a recorded action never sends again or replaces its owner.
+The 40-second wait bounds the caller's handoff, not completion of owner setup.
+The owner allows 45 seconds for a `createSession` reply so it can retain the
+editor's managed-settings refusal after the editor's own 30-second deadline;
+other RPC replies have a 30-second deadline. Discovery and subsequent setup
+checks can also outlast the launcher's wait. An uncertain return leaves the
+original owner running and does not authorize another send.
 The child holds a separate OS lifetime lock, detaches its process group and
 stdio, and continues serving and observing until an exact terminal result is
 retained. There is no `ensure`, owner restart, cancellation or adoption command.
@@ -97,9 +106,13 @@ action matches the exact attempted request:
 The original input, manifest membership, request validity, and any retained
 action or rejection digest are checked under one journal lock before returning
 outcomes. A conflicting request fails even if the native child died before it
-could report that conflict. An unrecorded key remains `not-recorded`; recovery
-does not claim it. Config paths are excluded because existing actions retain
-their original route. The ordinary recovery form remains valid.
+could report that conflict. An unrecorded key remains `not-recorded` and carries
+its action reference; recovery does not claim it. That reference is usable by
+status, reconcile, and result even before a detached owner has recorded its
+claim. These reads return `not-recorded`/unknown until the owner advances; they
+never send, claim, or recreate its authority. Config paths are excluded because
+existing actions retain their original route. The ordinary recovery form remains
+valid.
 
 Response:
 
@@ -108,7 +121,7 @@ Response:
 ```
 
 Start and launch return the corresponding single-key outcome. A valid manifest with a key
-never started returns `{"status":"not-recorded"}`. If the original owner closes
+never started returns `{"status":"not-recorded","action":<reference>}`. If the original owner closes
 its claim after failed preflight, before either mutation, the outcome is
 `{"status":"not-dispatched","action":<reference>,"reason":"The original owner closed before dispatch after preflight failed."}`.
 This is a closed action, not authorization to reuse that address. A rejected
@@ -205,9 +218,10 @@ The client opens the local authenticated WebSocket and sends initialize with
 protocolVersions `["1.1.0"]`, subscribes `ahp-root://` to validate the selected
 provider/model/reasoning, and sends createSession with a client-selected session
 URI, provider, workingDirectories, config and activeClient. It subscribes the
-session for defaultChat and verifies workingDirectories/provider. It then sends
+session for defaultChat and verifies workingDirectories/provider, then subscribes
+the verified chat before dispatch so an immediate refusal is observable. It sends
 `dispatchAction` with `chat/turnStarted`, a pre-recorded turnId/clientSeq and exact
-prompt/model, then subscribes the chat. The fixture can return the exact turn in
+prompt/model. The fixture can return the exact turn in
 `turns` with terminal state and message (including model), or activeTurn with the
 same id/message (active turns have no terminal `state`). Acceptance requires that
 exact turn, prompt, model and reasoning configuration; an empty chat
@@ -215,12 +229,26 @@ is uncertain. To exercise lost acknowledgement, close the socket after recording
 the turnStarted action. Reconcile initializes a fresh observer and only subscribes
 the recorded session/chat; it never creates a session or sends an action.
 
+For `copilotcli`, VS Code projects the requested `model.config.thinkingLevel`
+as `model.config.reasoningEffort` to non-editor clients. Evidence comparison
+accepts that documented spelling with the exact same value; it still requires
+the same model ID and every other selection field. Missing/different effort,
+malformed values and contradictory dual keys are rejected. The captured request
+and observed turn are retained unchanged, so read-only reconciliation can
+recover a previously uncertain action without resending or rewriting its turn.
+
 For managed routes, the peer may issue reverse `resourceRead`, `resourceList`
 and `resourceResolve` requests during any RPC or while the owner waits. Request
 methods are handled before response-ID matching. Read replies include
 `encoding:"base64"`; omitted encoding means UTF-8 in the host protocol. The
 service is restricted to its selected plugin directory, with an 8 MiB read cap.
 Resource writes and paths escaping that directory are rejected.
+AHP chat snapshots may arrive as one large WebSocket frame. Both the frame and
+whole-message receive limits are 64 MiB; the message budget has not increased.
+An oversized snapshot reports that bound without payload data or endpoint
+tokens. Editor discovery parse failures report only whether session or endpoint
+stdout was empty, incomplete JSON, or malformed JSON; they are not silently
+retried or treated as a different editor.
 The same format-version nonce is used by saved-receipt assignments on restore,
 so upgrading invalidates incorrectly materialized caches from older resource
 replies without editing existing configs or receipts. Restoring skills checks

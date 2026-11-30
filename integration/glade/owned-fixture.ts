@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { appendFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   createProduct,
   defineProduct,
@@ -29,6 +30,7 @@ import {
   NativeDelegation,
   originalCall,
   type SetupFailure,
+  type Submission,
 } from './native.ts'
 
 const [phase, rootArg, binary] = process.argv.slice(2)
@@ -39,9 +41,19 @@ const first = [
   'reopen-first',
   'offline-first',
   'inspect-unavailable',
+  'inspect-degraded',
   'first-suspend',
+  'first-mid-launch',
+  'resume-first',
+  'reconcile-first',
 ].includes(phase)
-const caller = first ? 'first' : 'second'
+const observer = [
+  'recover-first',
+  'collect-recovered',
+  'collect-recovered-again',
+  'reopen-observer',
+].includes(phase)
+const caller = observer ? 'observer' : first ? 'first' : 'second'
 const directory = path.join(root, `caller-${caller}`)
 const append = (name: string, value: unknown) =>
   fs.appendFile(path.join(root, name), JSON.stringify(value) + '\n')
@@ -69,9 +81,10 @@ let callerInput: {
   prompts: { first: string; second: string }
   expectedPendingApprovals?: number
   expectedUnavailableState?: 'running' | 'needs-recovery'
-  expectedStartOutcome?: 'accepted' | 'not-dispatched'
+  expectedStartOutcome?: Submission['status']
   expectedSetupFailure?: SetupFailure
   expectedStartReason?: string
+  legacyTools?: boolean
 } = {
   target: 'work-fable',
   prompts: {
@@ -89,42 +102,58 @@ try {
 const native = new RecordedNative(binary, path.join(root, 'store'), {
   [callerInput.target]: path.join(root, 'route.json'),
 })
-const tools = managedReviewTools(native).map(
-  (tool) =>
-    ({
-      ...tool,
-      async execute(call, context) {
-        if (tool.declaration.name === 'start_review')
-          assert.ok(
-            phase === 'first' ||
-              phase === 'first-suspend' ||
-              phase === 'second',
-            'Reopening/collection must never issue another start',
-          )
-        await append('tool-calls.jsonl', {
-          phase,
-          name: tool.declaration.name,
-          original: originalCall(call),
-        })
-        const result = await tool.execute(call, context)
-        await append('tool-results.jsonl', {
-          phase,
-          name: tool.declaration.name,
-          original: originalCall(call),
-          result,
-        })
-        return result
-      },
-      async recover(call) {
-        await append('recoveries.jsonl', {
-          phase,
-          name: tool.declaration.name,
-          original: call.original,
-        })
-        return tool.recover!(call)
-      },
-    }) satisfies ProductTool,
-)
+const tools = managedReviewTools(native)
+  .filter(
+    (tool) =>
+      (!observer || tool.declaration.name !== 'start_review') &&
+      (observer ||
+        !callerInput.legacyTools ||
+        tool.declaration.name !== 'reconcile_review'),
+  )
+  .map(
+    (tool) =>
+      ({
+        ...tool,
+        async execute(call, context) {
+          if (tool.declaration.name === 'start_review')
+            assert.ok(
+              phase === 'first' ||
+                phase === 'first-suspend' ||
+                phase === 'first-mid-launch' ||
+                phase === 'second',
+              'Reopening/collection must never issue another start',
+            )
+          await append('tool-calls.jsonl', {
+            phase,
+            name: tool.declaration.name,
+            original: originalCall(call),
+          })
+          const result = await tool.execute(call, context)
+          await append('tool-results.jsonl', {
+            phase,
+            name: tool.declaration.name,
+            original: originalCall(call),
+            result,
+          })
+          return result
+        },
+        async recover(call) {
+          await append('recoveries.jsonl', {
+            phase,
+            name: tool.declaration.name,
+            original: call.original,
+          })
+          const result = await tool.recover!(call)
+          await append('recovery-results.jsonl', {
+            phase,
+            name: tool.declaration.name,
+            original: call.original,
+            result,
+          })
+          return result
+        },
+      }) satisfies ProductTool,
+  )
 const definition = defineProduct()(
   { id: 'owned-delegation-review', label: 'Independent managed reviews' },
   () => ({
@@ -151,6 +180,7 @@ const stream: PiStreamFunction = (model, context, options) => {
   const started = results.find((m) => m.toolName === 'start_review')
   const inspections = results.filter((m) => m.toolName === 'inspect_review')
   const collected = results.filter((m) => m.toolName === 'collect_review')
+  const reconciled = results.filter((m) => m.toolName === 'reconcile_review')
   const userTexts = context.messages
     .filter((m) => m.role === 'user')
     .map((m) =>
@@ -168,30 +198,102 @@ const stream: PiStreamFunction = (model, context, options) => {
     ? JSON.parse(originalMessage.slice('Review handoff: '.length))
     : null
   let step: PiScriptStep
-  if (phase === 'inspect-unavailable' && inspections.length === 0) {
+  if (observer) {
+    assert.ok(
+      original?.action,
+      'The observer needs the explicitly handed-off original action',
+    )
+    const confirmed = reconciled.length ? value(reconciled.at(-1)!) : null
+    const collectedNow = collected.find(
+      (m) => m.toolCallId === `collect-observer-${phase}`,
+    )
+    if (!confirmed) {
+      step = {
+        type: 'tools',
+        calls: [
+          {
+            id: 'reconcile-observer',
+            name: 'reconcile_review',
+            arguments: { action: original.action },
+          },
+        ],
+      }
+    } else {
+      writeFileSync(
+        path.join(root, 'observer-reconciled.json'),
+        JSON.stringify(confirmed, null, 2),
+      )
+      if (confirmed.status === 'accepted' && !collectedNow) {
+        step = {
+          type: 'tools',
+          calls: [
+            {
+              id: `collect-observer-${phase}`,
+              name: 'collect_review',
+              arguments: { assignment: confirmed.assignment },
+            },
+          ],
+        }
+      } else {
+        const result = collectedNow ? value(collectedNow) : null
+        if (result?.status === 'terminal')
+          assert.equal(result.turn.id, result.turnId)
+        step = {
+          type: 'text',
+          text:
+            result?.status === 'terminal'
+              ? 'The original review is collected without resending.'
+              : confirmed.status === 'accepted'
+                ? 'The original review is accepted; its result is still pending.'
+                : 'The original action remains unresolved; no new review was sent.',
+        }
+      }
+    }
+    return createScriptedPiStream([step], () => {})(model, context, options)
+  }
+  if (
+    (phase === 'inspect-unavailable' || phase === 'inspect-degraded') &&
+    inspections.length === 0
+  ) {
     assert.ok(started)
     step = {
       type: 'tools',
       calls: [
         {
-          id: 'inspect-unavailable',
+          id: phase,
           name: 'inspect_review',
           arguments: { action: value(started).action },
         },
       ],
     }
-  } else if (phase === 'inspect-unavailable') {
+  } else if (
+    phase === 'inspect-unavailable' ||
+    phase === 'inspect-degraded'
+  ) {
     const status = value(inspections.at(-1)!)
     assert.equal(status.submission.status, 'accepted')
     assert.equal(
       status.owner.state,
-      callerInput.expectedUnavailableState ?? 'needs-recovery',
+      phase === 'inspect-degraded'
+        ? 'running'
+        : (callerInput.expectedUnavailableState ?? 'needs-recovery'),
     )
-    assert.equal(status.owner.connected, false)
-    assert.equal(status.owner.skills, 'unavailable')
+    assert.equal(status.owner.connected, phase === 'inspect-degraded')
+    assert.equal(
+      status.owner.skills,
+      phase === 'inspect-degraded' ? 'serving' : 'unavailable',
+    )
+    if (phase === 'inspect-degraded') {
+      assert.equal(status.observation.state, 'unknown')
+      assert.equal(status.observation.pendingApprovals, null)
+      assert.equal(status.observation.inputNeeded, null)
+    }
     step = {
       type: 'text',
-      text: 'The assignment remains accepted; its skill service needs recovery.',
+      text:
+        phase === 'inspect-degraded'
+          ? 'The assignment remains accepted and skills are serving; its latest turn evidence is unverified.'
+          : 'The assignment remains accepted; its skill service needs recovery.',
     }
   } else if (!first && inspections.length === 0) {
     assert.ok(
@@ -208,13 +310,14 @@ const stream: PiStreamFunction = (model, context, options) => {
         },
       ],
     }
+  } else if (phase === 'reconcile-first' && !started) {
+    step = {
+      type: 'text',
+      text: 'The original start result is not in this context. No new review was sent.',
+    }
   } else if (!started) {
     if (!first) {
       const status = value(inspections[0]!)
-      assert.equal(status.submission.status, 'accepted')
-      assert.equal(status.owner.state, 'running')
-      assert.equal(status.owner.skills, 'serving')
-      assert.equal(status.observation.state, 'active')
       if (callerInput.expectedPendingApprovals !== undefined)
         assert.equal(
           status.observation.pendingApprovals,
@@ -229,14 +332,15 @@ const stream: PiStreamFunction = (model, context, options) => {
           name: 'start_review',
           arguments: {
             target: callerInput.target,
-            prompt: callerInput.prompts[caller],
+            prompt: callerInput.prompts[first ? 'first' : 'second'],
           },
         },
       ],
     }
   } else {
     const own = value(started)
-    assert.equal(own.status, callerInput.expectedStartOutcome ?? 'accepted')
+    if (callerInput.expectedStartOutcome)
+      assert.equal(own.status, callerInput.expectedStartOutcome)
     if (callerInput.expectedStartReason)
       assert.equal(own.reason, callerInput.expectedStartReason)
     writeFileSync(
@@ -255,7 +359,28 @@ const stream: PiStreamFunction = (model, context, options) => {
     )
     const requested =
       phase === 'collect' ? 2 : phase === 'offline-first' ? 1 : 0
-    if (callerInput.expectedSetupFailure && inspections.length === 0) {
+    const confirmed =
+      reconciled
+        .map(value)
+        .findLast((saved) => saved.status === 'accepted') ??
+      (own.status === 'accepted' ? own : null)
+    if (phase === 'reconcile-first' && reconciled.length === 0) {
+      step = own.action
+        ? {
+            type: 'tools',
+            calls: [
+              {
+                id: 'reconcile-first',
+                name: 'reconcile_review',
+                arguments: { action: own.action },
+              },
+            ],
+          }
+        : {
+            type: 'text',
+            text: 'No action reference was returned. Recover the original call before attempting reconciliation.',
+          }
+    } else if (callerInput.expectedSetupFailure && inspections.length === 0) {
       step = {
         type: 'tools',
         calls: [
@@ -268,21 +393,31 @@ const stream: PiStreamFunction = (model, context, options) => {
       }
     } else if (collected.length < requested) {
       const assignment = first
-        ? own.assignment
+        ? confirmed?.assignment
         : collected.length === 0
           ? original.assignment
-          : own.assignment
-      step = {
-        type: 'tools',
-        calls: [
-          {
-            id: `collect-${collected.length + 1}-${phase}`,
-            name: 'collect_review',
-            arguments: { assignment },
-          },
-        ],
-      }
+          : confirmed?.assignment
+      step = assignment
+        ? {
+            type: 'tools',
+            calls: [
+              {
+                id: `collect-${collected.length + 1}-${phase}`,
+                name: 'collect_review',
+                arguments: { assignment },
+              },
+            ],
+          }
+        : {
+            type: 'text',
+            text: 'Acceptance remains uncertain. Reconcile the original action without resending before collecting.',
+          }
     } else {
+      if (phase === 'reconcile-first')
+        writeFileSync(
+          path.join(root, `${caller}-reconciled.json`),
+          JSON.stringify(value(reconciled.at(-1)!), null, 2),
+        )
       if (callerInput.expectedSetupFailure) {
         const inspected = value(inspections.at(-1)!)
         assert.equal(inspected.submission.status, 'not-dispatched')
@@ -305,9 +440,14 @@ const stream: PiStreamFunction = (model, context, options) => {
         type: 'text',
         text: requested
           ? 'The exact reviews are collected.'
-          : own.status === 'accepted'
+          : confirmed
             ? 'The review is accepted; this caller can move on.'
-            : 'The review was not dispatched; no acceptance is claimed.',
+            : own.status === 'uncertain'
+              ? 'Acceptance is uncertain. The original action is retained; reconcile it without resending.'
+              : own.status === 'not-recorded'
+                ? 'The original action is retained but is not recorded yet. Reconcile that action without resending.'
+                : (own.reason ??
+                  'The review was not dispatched; no acceptance is claimed.'),
       }
     }
   }
@@ -332,7 +472,11 @@ const options: SessionOptions = {
     maxRetries: 0,
   },
   resume:
-    phase !== 'first' && phase !== 'first-suspend' && phase !== 'second',
+    phase !== 'first' &&
+    phase !== 'first-suspend' &&
+    phase !== 'first-mid-launch' &&
+    phase !== 'second' &&
+    phase !== 'recover-first',
   importFile: null,
   leafId: null,
   importMode: null,
@@ -368,24 +512,69 @@ const session = await openComposedSession(
     connect: async () => null,
   },
 )
+async function reviewHandoff(): Promise<string> {
+  for (const name of ['first-reconciled.json', 'first-reference.json']) {
+    try {
+      const body = await fs.readFile(path.join(root, name), 'utf8')
+      if (
+        name === 'first-reference.json' ||
+        JSON.parse(body).status === 'accepted'
+      )
+        return body
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  throw new Error('The original review reference is unavailable')
+}
+async function recoveryHandoff(): Promise<string> {
+  try {
+    return await fs.readFile(path.join(root, 'recovery-handoff.json'), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  const recorded = (
+    await fs.readFile(path.join(root, 'tool-results.jsonl'), 'utf8')
+  )
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .find((entry) => entry.phase === 'first' && entry.name === 'start_review')
+  assert.ok(
+    recorded?.result?.output?.value?.action,
+    'The original Glade start outcome must supply the handoff action',
+  )
+  return JSON.stringify(recorded.result.output.value)
+}
 try {
   if (
     [
       'first',
       'first-suspend',
+      'first-mid-launch',
       'second',
       'collect',
       'offline-first',
       'inspect-unavailable',
+      'inspect-degraded',
+      'reconcile-first',
+      'recover-first',
+      'collect-recovered',
+      'collect-recovered-again',
     ].includes(phase)
   ) {
     const text =
-      phase === 'second'
-        ? 'Review handoff: ' +
-          (await fs.readFile(path.join(root, 'first-reference.json'), 'utf8'))
-        : phase === 'first' || phase === 'first-suspend'
-          ? 'Start a review and let its host continue.'
-          : 'Collect the saved reviews.'
+      phase === 'recover-first'
+        ? 'Review handoff: ' + (await recoveryHandoff())
+        : phase === 'second'
+          ? 'Review handoff: ' + (await reviewHandoff())
+          : phase === 'first' ||
+              phase === 'first-suspend' ||
+              phase === 'first-mid-launch'
+            ? 'Start a review and let its host continue.'
+            : phase === 'reconcile-first'
+              ? 'Reconcile the original action without resending.'
+              : 'Collect the saved reviews.'
     const submitted = await session.submitIdentified({ id: phase, text })
     assert.equal(submitted.outcome, 'completed', JSON.stringify(submitted))
   }
@@ -393,8 +582,22 @@ try {
     await save('first-suspend-ready.json', { pid: process.pid })
     await new Promise(() => setInterval(() => {}, 1000))
   }
-  const resumed = await session.resume()
+  let resumed = await session.resume()
+  // A killed caller's work lease can remain live briefly. Observe its normal
+  // expiry rather than rewriting the durable work record to force recovery.
+  const recoveryDeadline = Date.now() + 45_000
+  while (
+    phase === 'resume-first' &&
+    resumed.ok &&
+    resumed.value.kind === 'unfinished' &&
+    Date.now() < recoveryDeadline
+  ) {
+    await delay(1000)
+    resumed = await session.resume()
+  }
   assert.equal(resumed.ok, true, JSON.stringify(resumed))
+  if (phase === 'resume-first' && resumed.ok)
+    assert.notEqual(resumed.value.kind, 'unfinished', JSON.stringify(resumed))
   const storage = await ConversationHosting.local({
     directory,
     harnesses: [],

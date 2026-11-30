@@ -106,6 +106,32 @@ agent-delegation ahp watch   "$config" "$receipt"
 
 `watch` retrieves an already completed turn, recognizes a replayed rejection of the exact start dispatch, or resumes observation and skill serving for the recorded active turn. It never resends a prompt. An operational failure exits with code 2 and a diagnostic on stderr. If a process crashed and left a receipt lock, establish that the original operator has stopped before removing its lock.
 
+### Distinct work after an unresolved attempt
+
+If the old operator has stopped and the editor reports the saved chat idle, a
+missing historical turn need not prevent distinct, deliberately requested work.
+Keep the old receipt and create a separate one:
+
+```sh
+agent-delegation ahp new-receipt "$config" "$old_receipt" "$new_receipt"
+agent-delegation ahp check "$config" "$new_receipt"
+agent-delegation ahp submit "$config" "$new_receipt" "$new_assignment"
+```
+
+`new-receipt` takes the original operator lock and uses a fresh observer to
+verify the same session/chat, workspace, provider, model and reasoning settings.
+It refuses active or queued work and existing destinations. It does not send a
+prompt, take over the chat, or change the predecessor's outcome. The original
+receipt, connection sidecar, transcripts and results remain unchanged.
+
+The new private receipt has a fresh client identity and no attempt. Its
+`previousAssignment` records the predecessor's absolute receipt path, SHA-256
+and original attempt. Its separate connection sidecar records the newly verified
+editor. The target registry is unchanged; use the explicit new receipt for the
+next assignment. This is not recovery or permission to repeat an uncertain
+prompt. Recover the original result through its original receipt if exact
+evidence becomes available later.
+
 ## Read a saved result offline
 
 `agent-delegation ahp result "$receipt"` and `agent-delegation --target work-neon result` read private files on disk. The JSON output contains the recorded `turnId`, the `receiptOutcome`, the source file path in `transcript`, and the full saved `turn`. Its `id` and `state` are the values in that transcript. An editor can reconstruct a turn with a different ID or state after reloading. Keep the original receipt and its terminal transcript when the state at completion matters.

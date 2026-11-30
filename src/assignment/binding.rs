@@ -2,7 +2,7 @@
 //! It cannot change the saved target or move an assignment to a different chat.
 use super::{
     Result,
-    profile::{read_json, save, sidecar},
+    profile::{read_json, save, save_new, sidecar},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +66,12 @@ impl Binding {
     }
     pub fn publish(&self, receipt_path: &Path) -> Result<()> {
         save(
+            &Self::path(receipt_path),
+            &serde_json::to_value(self).map_err(|_| "invalid connection binding")?,
+        )
+    }
+    pub fn publish_new(&self, receipt_path: &Path) -> Result<()> {
+        save_new(
             &Self::path(receipt_path),
             &serde_json::to_value(self).map_err(|_| "invalid connection binding")?,
         )

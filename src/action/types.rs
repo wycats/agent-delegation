@@ -269,7 +269,7 @@ impl Record {
                 "code":rejected.rejection.code, "reason":rejected.rejection.reason});
         }
         match self.actions.get(key) {
-            None => serde_json::json!({"status":"not-recorded"}),
+            None => serde_json::json!({"status":"not-recorded","action":reference}),
             Some(a) => match &a.progress {
                 Stage::Accepted { .. } => {
                     serde_json::json!({"status":"accepted","action":reference,"assignment":reference})

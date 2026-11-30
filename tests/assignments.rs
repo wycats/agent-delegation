@@ -140,6 +140,9 @@ esac
         if mode == "submit" {
             cmd.arg(self.dir.join("prompt"));
         }
+        if mode == "new-receipt" {
+            cmd.arg(self.dir.join("next-receipt"));
+        }
         cmd
     }
 
@@ -176,7 +179,7 @@ esac
             let response = match m["method"].as_str() {
                 Some("reconnect") => {
                     assert!(
-                        !matches!(mode, "check" | "reconnect"),
+                        !matches!(mode, "check" | "reconnect" | "new-receipt"),
                         "fresh observers must not resume the saved client"
                     );
                     assert_eq!(p["clientId"], "saved-client");
@@ -205,7 +208,7 @@ esac
                     assert_eq!(p["protocolVersions"], json!(["1.1.0"]));
                     assert_eq!(
                         p["clientId"] == "saved-client",
-                        !matches!(mode, "check" | "reconnect")
+                        !matches!(mode, "check" | "reconnect" | "new-receipt")
                     );
                     json!({"protocolVersion":"1.1.0","serverSeq":9})
                 }
@@ -788,6 +791,86 @@ impl Fixture {
             .unwrap()
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn new_receipt_preserves_an_unresolved_predecessor_without_remote_mutation() {
+    let f = Fixture::named();
+    f.seed_preserved_outputs();
+    let mut prior = f.receipt();
+    prior["attempt"] =
+        json!({"turnId":"missing-old-turn","outcome":"uncertain","promptSha256":"old-prompt"});
+    write(f.dir.join("receipt"), &prior);
+    let before = f.preserved_bytes();
+    f.restart("restarted-editor");
+    let (code, records) = f.invoke("new-receipt", End::Check, None).await;
+    assert_eq!(code, 0);
+    assert_eq!(records[0]["promptSent"], false);
+    assert_eq!(records[0]["previousOutcomeChanged"], false);
+    assert_eq!(f.preserved_bytes(), before);
+    assert!(!f.dir.join("receipt.connection.json").exists());
+    let next: Value =
+        serde_json::from_slice(&fs::read(f.dir.join("next-receipt")).unwrap()).unwrap();
+    assert_eq!(next["target"], prior["target"]);
+    assert_eq!(next["session"], prior["session"]);
+    assert_eq!(next["chat"], prior["chat"]);
+    assert_ne!(next["clientId"], prior["clientId"]);
+    assert!(next["attempt"].is_null());
+    assert_eq!(next["previousAssignment"]["attempt"], prior["attempt"]);
+    assert_eq!(
+        next["previousAssignment"]["receipt"],
+        json!(f.dir.join("receipt"))
+    );
+    assert_eq!(
+        next["previousAssignment"]["receiptSha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let binding: Value =
+        serde_json::from_slice(&fs::read(f.dir.join("next-receipt.connection.json")).unwrap())
+            .unwrap();
+    assert_eq!(binding["instanceId"], "restarted-editor");
+    assert_eq!(
+        fs::metadata(f.dir.join("next-receipt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let next_before = fs::read(f.dir.join("next-receipt")).unwrap();
+    assert_eq!(f.no_connection("new-receipt").await.status.code(), Some(2));
+    assert_eq!(fs::read(f.dir.join("next-receipt")).unwrap(), next_before);
+    assert_eq!(f.preserved_bytes(), before);
+}
+
+#[tokio::test]
+async fn new_receipt_refuses_active_or_mismatched_chats_and_a_live_prior_operator() {
+    for fault in [
+        None,
+        Some(ObserverFault::Provider),
+        Some(ObserverFault::Model),
+    ] {
+        let mut f = Fixture::new();
+        f.seed_preserved_outputs();
+        f.fault = fault;
+        let before = f.preserved_bytes();
+        let active = fault.is_none().then_some("active-old-turn");
+        assert_eq!(f.invoke("new-receipt", End::Check, active).await.0, 2);
+        assert!(!f.dir.join("next-receipt").exists());
+        assert!(!f.dir.join("next-receipt.connection.json").exists());
+        assert_eq!(f.preserved_bytes(), before);
+    }
+    let f = Fixture::new();
+    fs::write(f.dir.join("receipt.lock"), "existing operator").unwrap();
+    assert_eq!(f.no_connection("new-receipt").await.status.code(), Some(2));
+    assert!(!f.dir.join("next-receipt").exists());
+    assert_eq!(
+        fs::read_to_string(f.dir.join("receipt.lock")).unwrap(),
+        "existing operator"
+    );
 }
 
 #[tokio::test]

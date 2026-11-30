@@ -32,7 +32,7 @@ const reviewProduct = defineProduct()(
 ```
 
 The model can call `start_review({ target, prompt })`, retain the returned
-assignment reference, and use `inspect_review({ action })` or
+outcome, and use `inspect_review({ action })`, `reconcile_review({ action })`, or
 `collect_review({ assignment })` from this or another authorized caller. Each
 start creates an independent conversation; the target supplies execution settings,
 not a shared saved chat. A native owner serves the captured plugin route while
@@ -45,16 +45,33 @@ that needs recovery. Inspection does not adopt the conversation or restart its
 owner. Collection retains the offline-first exact-turn behavior. Neither a lost
 caller response nor service failure authorizes another start.
 
-The author supplies instructions describing the three calls:
+The author supplies instructions describing the four calls:
 
 ```text
 Call start_review({ target: "work-fable", prompt: "Review the proposed API." }).
-Keep its returned assignment reference, then continue the surrounding work.
+Keep the returned outcome, then continue the surrounding work.
+For accepted work, keep its assignment reference.
+For uncertain work, keep its action; do not assume acceptance or resend.
+For not-recorded work, keep its action too; its detached owner may still start.
 Call inspect_review({ action: theReturnedAction }) when checking progress.
+Call reconcile_review({ action: theReturnedAction }) to resolve uncertainty.
+If reconciliation returns accepted, use that returned assignment reference.
 Call collect_review({ assignment: theReturnedAssignment }) for the exact result.
-If collection is still unknown, collect that same assignment later.
+If collection is still unknown, inspect its submission before deciding to wait.
+If that submission is rejected or not-dispatched, report the refusal.
+Otherwise collect the same reference later; never resend to resolve uncertainty.
 Start an independent Neon review with target "work-neon" and its own prompt.
 ```
+
+Uncertainty is an ordinary product outcome. The caller can finish with the action
+retained, then use `reconcile_review` in a later turn. This reads the original
+remote turn and may retain acceptance or a terminal result; it neither starts
+another review nor replaces the service owner. Its recovery callback repeats only
+that observation. A still-uncertain outcome remains available for another check.
+`not-recorded` also retains the original action: the owner may not have claimed
+it yet. Inspection and reconciliation can read that address without launching
+anything. Collection returns any unresolved or refused submission learned while
+checking an unavailable result, instead of reducing it to a generic wait.
 
 `inspect_review` reads the owner's saved observation; `owner.updatedAt` says when
 the owner last wrote it. Inspection itself does not query the editor. Collection
@@ -63,6 +80,9 @@ An owner reconnecting to the editor reports `state: "running"`,
 `connected: false`, and `skills: "unavailable"`; a dead owner reports
 `state: "needs-recovery"`. Neither result is remote cancellation or permission to
 resubmit. Pending approvals remain visible without moving the original ownership.
+These tools can observe and collect work after an owner dies, but they do not
+restart its skill service. `needs-recovery` must remain visible to the host;
+collecting a result or reconciling a reference does not repair that service.
 
 Fresh review routes explicitly capture the requested session policy:
 
@@ -97,7 +117,8 @@ cp integration/glade/{index.ts,native.ts,managed-author.ts,package.json} /absolu
 ```
 
 Use Node 24 or a TypeScript-aware bundler. This is a local source integration, not
-a published npm package. It requires a built Glade checkout with the product-tool
+a published npm package. Hosts typechecking the copied `.ts` imports need
+`allowImportingTsExtensions` in their TypeScript configuration. It requires a built Glade checkout with the product-tool
 recovery API (PR #27, qualified at `44064baad17c6c370dfaee8255c8138929df42be`);
 that dependency is not claimed to be in the published Glade release. The host
 supplies private absolute paths; none belong in published product instructions.
@@ -112,11 +133,17 @@ scenarios:
 cargo build --locked --bin agent-delegation --example managed_host
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence caller-killed
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence caller-killed-mid-launch
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence owner-killed
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence host-disconnected
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence missing-required-skill
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence create-session-refused
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence approval-policy-unavailable
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence uncertain-reconcile
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence uncertain-observer
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence bad-evidence
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence health-write-failure
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence reconnect
 ```
 
 Two real Glade caller processes use the same model in distinct remote
@@ -129,7 +156,11 @@ an unavailable owner, with no late skill response or invented terminal result.
 Killing the first caller's whole process group also leaves its native owner
 serving. That crash fixture moves only the confirmed exited caller's Glade writer
 marker before reopening; automatic Glade writer recovery is not claimed. A
-disconnected owner stays alive and reports unavailable skills while reconnecting;
+separate mid-launch crash holds the session-creation reply, kills the caller
+while `start_review` is pending, and resumes through Glade's actual recovery
+callback. Recovery reads the same action while its detached owner continues;
+it never launches again. A disconnected owner stays alive and reports unavailable
+skills while reconnecting;
 a killed owner reports that recovery is needed. A pending remote approval is
 visible to the second caller without transferring ownership. This pending-approval
 case is deliberately injected to test visibility under possible host restrictions,
@@ -140,17 +171,49 @@ A refused `createSession` exposes its typed setup diagnostic to the actual Glade
 caller, with zero sessions created and zero prompts; reopening does not retry it.
 A host that returns a lower effective approval policy also produces a typed
 `not-dispatched` outcome before any prompt, even though it created the session.
+The peer also applies VS Code's Copilot model projection: a sent
+`thinkingLevel: "high"` is saved as `reasoningEffort: "high"`. The original send
+and normalized exact result are checked independently. In `uncertain-reconcile`,
+the first caller records uncertainty and exits normally, its owner still serves a
+late skill, then that owner is killed. A later Glade turn reconciles the revealed
+original result, obtains its accepted reference, and collects it offline. There
+is one creation and one prompt throughout, with no adoption or owner replacement.
+`uncertain-observer` hands that original outcome to a fresh observer, preserves
+the original caller byte-for-byte, collects a still-pending result, and later
+collects the exact terminal result online and offline.
+
+The service-recovery cases keep the same owner through mismatched active model
+evidence, a blocked health-file publication path, and a dropped connection.
+Each requires a reverse skill read after the fault and caller exit, then exact
+terminal retention without another prompt. Bad evidence produces an unknown
+observation with unknown approval fields while the service stays available.
+Health publication failure emits a bounded diagnostic and continues serving.
+Reconnect keeps the original client identity and subscriptions; it does not
+create another session or adopt one.
+
+Exact-turn identity remains required during reconciliation. A replay that
+replaces the original turn ID remains uncertain even when its prompt matches;
+the model-configuration alias does not relax turn identity.
 These are controlled AHP checks; live skill consumption and real editor behavior
 need their own evidence.
 
 `owned-fixture.ts` also supports a private live caller setup. Invoke it with
 `PHASE ROOT BINARY`, where `ROOT/route.json` is the private fresh-session route and
 optional `ROOT/caller-input.json` supplies `{ target, prompts: { first, second } }`.
-Phases `first`, `second`, `collect`, `reopen-first`, `reopen-second`, and
+Phases `first`, `second`, `reconcile-first`, `collect`, `reopen-first`, `reopen-second`, and
 `offline-first` exercise the same product tools. The second caller receives the
 first reference in a recorded user-message handoff. The runner's scripted model
 controls the test sequence; it does not stand in for the delegated model's actual
 skill use.
+
+For a caller created with the older three-tool catalog, `recover-first` opens a
+fresh local `caller-observer` with only inspection, reconciliation, and collection
+tools. It hands off the original recorded start outcome from `tool-results.jsonl`
+(or an explicit `recovery-handoff.json`) and reconciles then attempts collection.
+`collect-recovered` checks the retained assignment later; `reopen-observer`
+reopens without submitting work. The original caller stays unchanged. Glade
+records a conversation's tool declarations, so adding the fourth tool is not
+silently treated as a migration of an existing caller in this slice.
 
 ## Retained start/recovery baseline
 
@@ -190,8 +253,14 @@ its recovery callback, which repeats only observation and local result reads.
 ```ts
 const reviews = delegation.forCall(call)
 await reviews.prepare(['fable', 'neon'])
-const fable = await reviews.start('fable', { target: 'work-fable', prompt: input.fable })
-const neon = await reviews.start('neon', { target: 'work-neon', prompt: input.neon })
+const fable = await reviews.start('fable', {
+  target: 'work-fable',
+  prompt: input.fable,
+})
+const neon = await reviews.start('neon', {
+  target: 'work-neon',
+  prompt: input.neon,
+})
 // Return both outcomes. On interrupted execution:
 await delegation.recover(original)
 // A later tool call needs only the accepted assignment:

@@ -11,7 +11,7 @@ pub(crate) use result::{saved_result, verify_terminal_turn};
 use binding::Binding;
 use connection::{Connection, InstanceBinding};
 use plugin::Plugin;
-use profile::{Config, ReceiptLock, read_json, save, sidecar};
+use profile::{Config, ReceiptLock, read_json, save, save_new, sidecar};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -121,6 +121,83 @@ async fn reconnect(
         "session":receipt["session"],"chat":receipt["chat"],"connection":Binding::path(path),
         "preserved":{"config":true,"receipt":true,"status":true,"transcripts":true,"results":true},
         "check":summary})
+    );
+    Ok(())
+}
+
+/// Prepare distinct future work in the same idle conversation without turning
+/// an unresolved predecessor into a fabricated terminal result. This operation
+/// observes only; a separate, deliberate submit supplies the new assignment.
+async fn new_receipt(
+    config: &Config,
+    receipt: &Value,
+    path: &Path,
+    previous: Option<&Binding>,
+    destination: &Path,
+) -> Result<()> {
+    let absolute = if destination.is_absolute() {
+        destination.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "current directory unavailable")?
+            .join(destination)
+    };
+    let parent = absolute
+        .parent()
+        .ok_or("new receipt needs a parent directory")?
+        .canonicalize()
+        .map_err(|_| "new receipt directory unavailable")?;
+    let destination = parent.join(absolute.file_name().ok_or("invalid new receipt path")?);
+    if destination.exists()
+        || [
+            ".connection.json",
+            ".status.json",
+            ".chat.json",
+            ".inspect.json",
+        ]
+        .iter()
+        .any(|suffix| sidecar(&destination, suffix).exists())
+    {
+        return Err("new receipt and its sidecar destinations must not exist");
+    }
+    let _destination_lock = ReceiptLock::acquire(&destination)?;
+    let prior_bytes = fs::read(path).map_err(|_| "prior receipt unavailable")?;
+    let mut conn = timeout(
+        Duration::from_secs(30),
+        Connection::open(config, receipt, InstanceBinding::Rediscover),
+    )
+    .await
+    .map_err(|_| "editor connection timed out")??;
+    let (summary, provider) =
+        observe_fresh(config, &mut conn, previous.map(|b| b.provider.as_str())).await?;
+    if summary["turnActive"] != false || summary["queuedMessages"].as_u64().unwrap_or(0) > 0 {
+        return Err("the saved chat has active or queued work; no new receipt was created");
+    }
+    let next = json!({
+        "target":receipt["target"], "session":receipt["session"], "chat":receipt["chat"],
+        "clientId":Uuid::new_v4().to_string(), "clientSeq":0, "serverSeq":0,
+        "attempt":null, "createdAt":now(),
+        "previousAssignment":{
+            "receipt":path, "receiptSha256":format!("{:x}",Sha256::digest(&prior_bytes)),
+            "attempt":receipt["attempt"], "outcomePreserved":true
+        }
+    });
+    let binding = Binding::verified(&next, conn.instance_id.clone(), provider)?;
+    // Publish without replacing either destination. The original receipt,
+    // connection, transcripts and result artifacts are never written here.
+    binding.publish_new(&destination)?;
+    if let Err(error) = save_new(&destination, &next) {
+        let _ = fs::remove_file(Binding::path(&destination));
+        return Err(error);
+    }
+    println!(
+        "{}",
+        json!({
+            "outcome":"new-receipt", "receipt":destination, "previousReceipt":path,
+            "previousAttempt":receipt["attempt"], "session":next["session"], "chat":next["chat"],
+            "clientId":next["clientId"], "promptSent":false, "previousOutcomeChanged":false,
+            "check":summary
+        })
     );
     Ok(())
 }
@@ -449,6 +526,9 @@ pub(super) async fn run(
     let binding = Binding::read(&path, &receipt)?;
     if matches!(mode, AssignmentCommand::Reconnect) {
         return reconnect(&config, &receipt, &path, binding.as_ref()).await;
+    }
+    if let AssignmentCommand::NewReceipt(destination) = &mode {
+        return new_receipt(&config, &receipt, &path, binding.as_ref(), destination).await;
     }
     let previous_turn = receipt["attempt"]["turnId"].clone();
     if matches!(mode, AssignmentCommand::Watch) && receipt["attempt"]["outcome"] == "rejected" {

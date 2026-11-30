@@ -97,7 +97,11 @@ const typed = await command(
 assert.equal(typed.code, 0, typed.output)
 const bridgeTests = await command(
   process.execPath,
-  ['--test', path.join(moduleRoot, 'native.test.ts')],
+  [
+    '--test',
+    path.join(moduleRoot, 'native.test.ts'),
+    path.join(moduleRoot, 'managed-author.test.ts'),
+  ],
   path.join(parent, 'bridge-tests.log'),
   { ...process.env, AGENT_DELEGATION_BINARY: binary },
 )

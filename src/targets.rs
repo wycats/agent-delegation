@@ -127,7 +127,7 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
     }
     if matches!(
         verb.as_str(),
-        "check" | "reconnect" | "inspect" | "watch" | "submit"
+        "check" | "reconnect" | "new-receipt" | "inspect" | "watch" | "submit"
     ) {
         return assignment_call(verb, operands, target);
     }
@@ -167,12 +167,13 @@ fn assignment_call(
     let command = match (verb, remaining) {
         ("check", []) => AssignmentCommand::Check,
         ("reconnect", []) => AssignmentCommand::Reconnect,
+        ("new-receipt", [destination]) => AssignmentCommand::NewReceipt(destination.into()),
         ("inspect", []) => AssignmentCommand::Inspect,
         ("watch", []) => AssignmentCommand::Watch,
         ("submit", [prompt]) => AssignmentCommand::Submit(prompt.into()),
         _ if target.is_some() => {
             return Err(
-                "submit takes one prompt file; check, reconnect, watch and inspect take no arguments".into(),
+                "submit takes one prompt file; new-receipt takes a new receipt path; check, reconnect, watch and inspect take no arguments".into(),
             );
         }
         _ => return Err(UsageError::Assignment),

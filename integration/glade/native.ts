@@ -24,7 +24,7 @@ export type Submission =
       code: 'unsupported-capability' | 'invalid-route' | 'host-rejected'
       reason: string
     }
-  | { status: 'not-recorded' }
+  | { status: 'not-recorded'; action: ActionRef }
 export type Recoveries = Record<string, Submission>
 export interface SetupFailure {
   phase: 'create-session' | 'verify-session' | 'load-skills'
@@ -115,6 +115,7 @@ function validateResponse(verb: string, value: unknown): void {
     const saved = object(value, field)
     switch (saved.status) {
       case 'not-recorded':
+        reference(saved.action, `${field}.action`)
         return
       case 'accepted': {
         const action = reference(saved.action, `${field}.action`)
@@ -259,10 +260,7 @@ function validateResponse(verb: string, value: unknown): void {
         text(key, 'recovery key')
         submission(value, `response.${key}`)
         const saved = value as Record<string, unknown>
-        if (
-          saved.status !== 'not-recorded' &&
-          (saved.action as ActionRef).key !== key
-        )
+        if ((saved.action as ActionRef).key !== key)
           invalid(`response.${key}.action has a different key`)
       }
       return
@@ -405,7 +403,9 @@ export class NativeDelegation {
           prompt: request.prompt,
         },
       }
-      const config = this.targets[expectedStart.request.target] ?? null
+      const config = Object.hasOwn(this.targets, expectedStart.request.target)
+        ? this.targets[expectedStart.request.target]!
+        : null
       try {
         return await this.invoke<Submission>(verb, {
           original,

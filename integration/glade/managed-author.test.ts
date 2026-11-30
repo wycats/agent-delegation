@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { ProductToolInvocation } from '@vercel/glade/products'
+import { ZodError } from 'zod'
+import { managedReviewTools } from './managed-author.ts'
+import { NativeDelegation } from './native.ts'
+
+test('model declarations give closed, complete reference schemas', () => {
+  const tools = managedReviewTools(
+    new NativeDelegation('/must/not/be/executed', '/unused', {}),
+  )
+  function closedObject(schema: any) {
+    assert.equal(schema.type, 'object')
+    assert.ok(schema.properties, 'Provider must see named object fields')
+    assert.deepEqual(
+      [...schema.required].sort(),
+      Object.keys(schema.properties).sort(),
+    )
+    assert.equal(schema.additionalProperties, false)
+    for (const child of Object.values(schema.properties) as any[])
+      if (child.type === 'object') closedObject(child)
+  }
+  for (const tool of tools) {
+    const schema = tool.declaration.inputSchema as any
+    closedObject(schema)
+    if (tool.declaration.name === 'start_review') continue
+    const field =
+      tool.declaration.name === 'collect_review' ? 'assignment' : 'action'
+    const reference = schema.properties[field]
+    assert.deepEqual(reference.required, [
+      'version',
+      'operation',
+      'key',
+      'kind',
+    ])
+    assert.deepEqual(reference.properties.version, {
+      type: 'number',
+      enum: [1],
+    })
+    assert.deepEqual(reference.properties.operation, { type: 'string' })
+    assert.deepEqual(reference.properties.key, { type: 'string' })
+    assert.deepEqual(reference.properties.kind, {
+      type: 'string',
+      enum: ['start'],
+    })
+  }
+})
+
+test('collection preserves submission refusals and uncertainty learned by reconciliation', async () => {
+  const reference = {
+    version: 1 as const,
+    operation: 'saved',
+    key: 'review',
+    kind: 'start' as const,
+  }
+  for (const submission of [
+    { status: 'not-dispatched', action: reference, reason: 'Setup refused' },
+    {
+      status: 'rejected',
+      action: reference,
+      code: 'host-rejected',
+      reason: 'Turn refused',
+    },
+    { status: 'not-recorded', action: reference },
+    { status: 'uncertain', action: reference, reason: 'Not observed yet' },
+  ]) {
+    const calls: string[] = []
+    const unknown = {
+      status: 'unknown',
+      reason: 'No retained terminal result',
+    }
+    class ReconciledDelegation extends NativeDelegation {
+      override async invoke<T>(verb: string): Promise<T> {
+        calls.push(verb)
+        return (verb === 'result' ? unknown : submission) as T
+      }
+    }
+    const collect = managedReviewTools(
+      new ReconciledDelegation('/unused', '/unused', {}),
+    ).find((tool) => tool.declaration.name === 'collect_review')!
+    const result = await collect.execute(
+      { input: { assignment: reference } } as ProductToolInvocation,
+      undefined as never,
+    )
+    assert.deepEqual(result.output, {
+      type: 'json',
+      value: { ...unknown, submission },
+    })
+    assert.deepEqual(calls, ['result', 'reconcile'])
+  }
+})
+
+test('reference tools preserve exact references and reject malformed input before native calls', async () => {
+  const calls: { verb: string; request: unknown }[] = []
+  const reachedNative = new Error('Reached native boundary')
+  class RecordingDelegation extends NativeDelegation {
+    override async invoke<T>(verb: string, request: unknown): Promise<T> {
+      calls.push({ verb, request })
+      throw reachedNative
+    }
+  }
+  const tools = managedReviewTools(
+    new RecordingDelegation('/must/not/be/executed', '/unused', {}),
+  )
+  const reference = {
+    version: 1,
+    operation: 'original-operation',
+    key: 'review',
+    kind: 'start',
+  }
+  const call = (input: unknown) =>
+    ({ input, recordedInput: input }) as ProductToolInvocation
+  for (const tool of tools.filter(
+    (tool) => tool.declaration.name !== 'start_review',
+  )) {
+    const collect = tool.declaration.name === 'collect_review'
+    const field = collect ? 'assignment' : 'action'
+    const verb = collect
+      ? 'result'
+      : tool.declaration.name === 'inspect_review'
+        ? 'status'
+        : 'reconcile'
+    for (const invalid of [
+      {},
+      null,
+      { ...reference, version: 2 },
+      { ...reference, kind: 'follow-up' },
+      { ...reference, operation: 123 },
+      { ...reference, key: null },
+      { ...reference, unexpected: true },
+      ...Object.keys(reference).map((missing) =>
+        Object.fromEntries(
+          Object.entries(reference).filter(([key]) => key !== missing),
+        ),
+      ),
+    ]) {
+      await assert.rejects(
+        tool.execute(call({ [field]: invalid }), undefined as never),
+        ZodError,
+      )
+      assert.equal(calls.length, 0)
+    }
+    await assert.rejects(
+      tool.execute(
+        call({ [field]: reference, unexpected: true }),
+        undefined as never,
+      ),
+      ZodError,
+    )
+    assert.equal(calls.length, 0)
+    for (const execute of [
+      () => tool.execute(call({ [field]: reference }), undefined as never),
+      () =>
+        tool.recover!({
+          original: call({ [field]: reference }),
+          reference: { runId: 'observer', stepId: 'recovery' },
+          startedAt: 0,
+          signal: new AbortController().signal,
+        }),
+    ]) {
+      await assert.rejects(execute(), (error) => error === reachedNative)
+      assert.deepEqual(calls.splice(0), [
+        { verb, request: { [field]: reference } },
+      ])
+    }
+  }
+})

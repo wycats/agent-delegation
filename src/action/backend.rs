@@ -124,6 +124,7 @@ impl SetupDiagnostic {
 
 pub(super) struct Ahp {
     socket: WebSocketStream<LocalStream>,
+    connected: bool,
     config: Config,
     route: Value,
     sequence: u64,
@@ -157,6 +158,21 @@ impl Ahp {
         if config.target.provider.as_deref().unwrap_or("").is_empty() {
             return Err(RouteRejection::invalid("action route requires a provider"));
         }
+        if let Some(policy) = route.get("sessionPolicy") {
+            let policy = policy.as_object().ok_or_else(|| {
+                RouteRejection::invalid("action route sessionPolicy must be an object")
+            })?;
+            if let Some(approval) = policy.get("autoApprove") {
+                if !matches!(
+                    approval.as_str(),
+                    Some("default" | "assisted" | "autoApprove")
+                ) {
+                    return Err(RouteRejection::invalid(
+                        "action route sessionPolicy.autoApprove must be default, assisted, or autoApprove",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
     async fn socket(config: &Config) -> Result<WebSocketStream<LocalStream>> {
@@ -175,8 +191,8 @@ impl Ahp {
         if !output.status.success() {
             return Err("editor discovery failed".into());
         }
-        let endpoints: Value =
-            serde_json::from_slice(&output.stdout).map_err(|_| "invalid editor inventory")?;
+        let endpoints =
+            crate::parse_editor_inventory(&output.stdout, crate::InventoryKind::Endpoints)?;
         let mut matched = endpoints["endpoints"]
             .as_array()
             .ok_or("missing endpoints")?
@@ -214,6 +230,7 @@ impl Ahp {
         };
         let mut ahp = Self {
             socket,
+            connected: true,
             config,
             route: action.route.clone(),
             sequence: 0,
@@ -250,7 +267,9 @@ impl Ahp {
     }
     pub async fn reconnect(&mut self, action: &ActionRecord) -> Result<()> {
         self.skills_ready = false;
+        self.connected = false;
         self.socket = Self::socket(&self.config).await?;
+        self.connected = true;
         let reply = self.rpc_envelope("reconnect", json!({"channel":"ahp-root://","clientId":self.client_id,"lastSeenServerSeq":self.server_seq,"subscriptions":[action.session,action.progress.chat()]})).await?;
         if reply["error"]["code"] == -32008 {
             self.initialize().await?;
@@ -263,12 +282,22 @@ impl Ahp {
         }
         let session = self.snapshot(&action.session).await?;
         self.config
-            .verify_workspace(&session["workingDirectories"])
+            .verify_session(
+                &session,
+                action.progress.chat().ok_or("recorded chat unavailable")?,
+                self.config.target.provider.as_deref(),
+            )
             .map_err(str::to_owned)?;
-        if session["provider"] != self.config.target.provider.as_deref().unwrap() {
-            return Err("reconnected session provider differs".into());
-        }
-        self.wait_skills(&action.session).await
+        // Missing customizations do not make the exact turn unreadable. Keep
+        // its result collectible while reporting the service as unavailable.
+        self.skills_ready = self.skills_loaded(&session);
+        Ok(())
+    }
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+    pub fn skill_readiness_detail(&self) -> Option<&'static str> {
+        (self.plugin.is_some() && !self.skills_ready).then_some("Required skills are not verified on the original session; exact-turn observation continues.")
     }
     pub fn has_skills(&self) -> bool {
         self.plugin.is_some() && self.skills_ready
@@ -345,13 +374,16 @@ impl Ahp {
         .map_err(|_| "required owner plugin skills did not load")?
     }
     async fn send(&mut self, value: Value) -> Result<()> {
-        timeout(
+        let sent = timeout(
             Duration::from_secs(30),
             self.socket.send(Message::text(value.to_string())),
         )
         .await
-        .map_err(|_| "host send timed out")?
-        .map_err(|_| "host disconnected".into())
+        .map_err(|_| "host send timed out")?;
+        sent.map_err(|_| {
+            self.connected = false;
+            "host disconnected".into()
+        })
     }
     fn action(&mut self, envelope: &Value) {
         self.server_seq = self
@@ -370,13 +402,24 @@ impl Ahp {
         let Ok(frame) = timeout_at(deadline, self.socket.next()).await else {
             return Ok(None);
         };
-        let frame = frame
-            .ok_or("host disconnected")?
-            .map_err(|_| "host disconnected")?;
+        let frame = match frame {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => {
+                self.connected = false;
+                return Err(crate::websocket_receive_error(error).into());
+            }
+            None => {
+                self.connected = false;
+                return Err("host disconnected".into());
+            }
+        };
         let message: Value = match frame {
             Message::Text(text) => serde_json::from_slice(text.as_bytes()),
             Message::Binary(bytes) => serde_json::from_slice(&bytes),
-            Message::Close(_) => return Err("host disconnected".into()),
+            Message::Close(_) => {
+                self.connected = false;
+                return Err("host disconnected".into());
+            }
             _ => return Ok(None),
         }
         .map_err(|_| "invalid host response")?;
@@ -419,12 +462,14 @@ impl Ahp {
         let id = self.sequence;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
-        timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(value) = self
-                    .receive_until(Instant::now() + Duration::from_secs(30))
-                    .await?
-                {
+        // The editor reports a managed-settings refusal only after its own
+        // 30-second timer. Leave headroom to receive that exact setup outcome;
+        // the launcher's shorter wait bounds handoff, not owner setup.
+        let response_timeout = Duration::from_secs(if method == "createSession" { 45 } else { 30 });
+        let deadline = Instant::now() + response_timeout;
+        timeout_at(deadline, async {
+            while Instant::now() < deadline {
+                if let Some(value) = self.receive_until(deadline).await? {
                     if value["id"] == id {
                         self.server_seq = self
                             .server_seq
@@ -433,6 +478,7 @@ impl Ahp {
                     }
                 }
             }
+            Err("host request timed out".into())
         })
         .await
         .map_err(|_| "host request timed out")?
@@ -506,6 +552,7 @@ mod tests {
         let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
         let ahp = Ahp {
             socket: left,
+            connected: true,
             config: Config::from_route(route.clone()).unwrap(),
             route,
             sequence: 0,
@@ -665,6 +712,10 @@ mod tests {
                 peer.send(Message::text(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":message,"data":{"private":"fixture-secret"}}}).to_string())).await.unwrap();
             });
             assert!(ahp.rpc("createSession", json!({})).await.is_err());
+            assert!(
+                ahp.is_connected(),
+                "a host RPC refusal is not a closed socket"
+            );
             let reason = ahp.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse);
             let diagnostic = serde_json::to_value(&ahp.setup_failure).unwrap();
             assert_eq!(diagnostic["phase"], "create-session");
@@ -692,6 +743,70 @@ mod tests {
         assert!(diagnostic["rpcCode"].is_null());
         assert!(reason.contains("local client timed out"));
         assert!(!reason.contains("organization settings"));
+        assert!(
+            ahp.is_connected(),
+            "a reply deadline is not proof of socket failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_session_retains_a_managed_settings_refusal_after_thirty_seconds() {
+        let (_root, mut ahp, mut peer) = pair(false).await;
+        let server = tokio::spawn(async move {
+            let request: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(request["method"], "createSession");
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            peer.send(Message::text(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"Loading your organization's managed settings took longer than 30 seconds. Please try again."}}).to_string())).await.unwrap();
+        });
+        assert_eq!(
+            ahp.rpc("createSession", json!({})).await.unwrap_err(),
+            "host rejected request"
+        );
+        ahp.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse);
+        let diagnostic = serde_json::to_value(&ahp.setup_failure).unwrap();
+        assert_eq!(diagnostic["phase"], "create-session");
+        assert_eq!(diagnostic["code"], "managed-settings-timeout");
+        assert_eq!(diagnostic["rpcCode"], -32603);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_approval_policy_is_rejected_before_managed_dispatch() {
+        let (_root, ahp, _peer) = pair(false).await;
+        assert!(Ahp::validate_managed_route(&ahp.route).is_ok());
+        for policy in [
+            json!({}),
+            json!({"autoApprove":"default"}),
+            json!({"autoApprove":"assisted"}),
+            json!({"autoApprove":"autoApprove"}),
+        ] {
+            let mut route = ahp.route.clone();
+            route["sessionPolicy"] = policy;
+            assert!(Ahp::validate_managed_route(&route).is_ok());
+        }
+        for policy in [
+            json!(null),
+            json!([]),
+            json!("autoApprove"),
+            json!(true),
+            json!({"autoApprove":"autoapprove"}),
+            json!({"autoApprove":"AutoApprove"}),
+            json!({"autoApprove":"autoApprove "}),
+            json!({"autoApprove":"unknown"}),
+            json!({"autoApprove":null}),
+            json!({"autoApprove":true}),
+            json!({"autoApprove":1}),
+        ] {
+            let mut route = ahp.route.clone();
+            route["sessionPolicy"] = policy.clone();
+            let error = Ahp::validate_managed_route(&route).err().unwrap();
+            assert_eq!(
+                serde_json::to_value(error.code).unwrap(),
+                "invalid-route",
+                "{policy}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -717,6 +832,31 @@ mod tests {
         assert!(ahp.verify_requested_approval(&json!({"config":{"values":{"autoApprove":"autoApprove","effectiveApprovalMode":"autoApprove"}}})).is_ok());
         ahp.route["sessionPolicy"] = json!({"autoApprove":"default"});
         assert!(ahp.verify_requested_approval(&json!({})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn observation_validation_keeps_the_socket_while_a_close_marks_it_disconnected() {
+        let (_root, mut ahp, mut peer) = pair(true).await;
+        let server = tokio::spawn(async move {
+            let request: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            peer.send(Message::text(json!({"jsonrpc":"2.0","id":request["id"],"result":{"snapshot":{"resource":"different-chat","state":{}}}}).to_string())).await.unwrap();
+            peer.send(Message::Close(None)).await.unwrap();
+        });
+        assert_eq!(
+            ahp.snapshot("ahp-chat:/original").await.unwrap_err(),
+            "unexpected channel snapshot"
+        );
+        assert!(ahp.is_connected());
+        assert!(ahp.skill_readiness_detail().is_some());
+        assert_eq!(
+            ahp.receive_until(Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap_err(),
+            "host disconnected"
+        );
+        assert!(!ahp.is_connected());
+        server.await.unwrap();
     }
 }
 impl AssignmentBackend for Ahp {
@@ -760,11 +900,19 @@ impl AssignmentBackend for Ahp {
         self.wait_skills(&a.session).await.map_err(|_| {
             self.setup_error(SetupPhase::LoadSkills, SetupCode::RequiredSkillsUnavailable)
         })?;
-        state["defaultChat"]
+        let chat = state["defaultChat"]
             .as_str()
             .filter(|s| s.starts_with("ahp-chat:/"))
             .map(str::to_owned)
-            .ok_or_else(|| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding))
+            .ok_or_else(|| {
+                self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding)
+            })?;
+        // Subscribe before turn start so completion/rejection notifications
+        // cannot fall between dispatch and the first chat observation.
+        self.snapshot(&chat)
+            .await
+            .map_err(|_| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidResponse))?;
+        Ok(chat)
     }
     async fn start(&mut self, a: &ActionRecord, chat: &String, permit: SendPermit) -> Result<()> {
         permit.check(a, "turn")?;

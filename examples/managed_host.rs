@@ -9,7 +9,7 @@ mod fixture {
     use tokio::{
         net::UnixListener,
         sync::Mutex,
-        time::{Duration, interval},
+        time::{Duration, interval, sleep},
     };
     use tokio_tungstenite::tungstenite::Message;
 
@@ -70,7 +70,7 @@ mod fixture {
         fn snapshot(&self, channel: &str) -> Option<Value> {
             if channel == "ahp-root://" {
                 return Some(
-                    json!({"agents":[{"provider":"fixture","models":[{"id":"fixture-fable","provider":"fixture","configSchema":{"properties":{"thinkingLevel":{"enum":["high"]}}}}]}]}),
+                    json!({"agents":[{"provider":"copilotcli","models":[{"id":"fixture-fable","provider":"copilotcli","configSchema":{"properties":{"thinkingLevel":{"enum":["high"]}}}}]}]}),
                 );
             }
             if let Some(s) = self.sessions.get(channel) {
@@ -94,17 +94,33 @@ mod fixture {
                     json!([])
                 };
                 return Some(
-                    json!({"resource":channel,"provider":"fixture","config":{"values":s["configValues"]},"workingDirectories":s["workingDirectories"],"defaultChat":s["chat"],"chats":[{"resource":s["chat"]}],"activeClient":{"clientId":s["owner"]},"customizations":customizations,"inputNeeded":input_needed}),
+                    json!({"resource":channel,"provider":"copilotcli","config":{"values":s["configValues"]},"workingDirectories":s["workingDirectories"],"defaultChat":s["chat"],"chats":[{"resource":s["chat"]}],"activeClient":{"clientId":s["owner"]},"customizations":customizations,"inputNeeded":input_needed}),
                 );
             }
             let s = self.sessions.values().find(|s| s["chat"] == channel)?;
-            let mut turn = s["turn"].clone();
+            let mut turn = if self
+                .root
+                .join(format!("hide-{}", s["tag"].as_str().unwrap()))
+                .exists()
+            {
+                Value::Null
+            } else {
+                s["turn"].clone()
+            };
             let active = !turn.is_null()
                 && !(s["lateSkill"].is_string()
                     && self
                         .root
                         .join(format!("finish-{}", s["tag"].as_str().unwrap()))
                         .exists());
+            if !turn.is_null()
+                && self
+                    .root
+                    .join(format!("bad-model-{}", s["tag"].as_str().unwrap()))
+                    .exists()
+            {
+                turn["message"]["model"]["config"]["reasoningEffort"] = json!("low");
+            }
             if !turn.is_null() && !active {
                 turn["state"] = json!("complete");
                 turn["responseParts"] = json!([{"kind":"markdown","content":format!("{} used the late skill: {}",s["tag"].as_str().unwrap(),s["lateSkill"].as_str().unwrap())}]);
@@ -146,6 +162,18 @@ mod fixture {
                         frame=ws.next()=>frame,
                         _=tick.tick()=>{
                             let mut h=host.lock().await;
+                            let disconnect=h.sessions.values().find_map(|s| {
+                                let tag=s["tag"].as_str().unwrap();
+                                let marker=h.root.join(format!("disconnect-{tag}"));
+                                (s["owner"]==client && marker.exists()).then_some(marker)
+                            });
+                            if let Some(marker)=disconnect {
+                                fs::remove_file(marker).unwrap();
+                                h.log("connections.jsonl",json!({"kind":"forcedDisconnect","clientId":client}));
+                                drop(h);
+                                let _=ws.close(None).await;
+                                break;
+                            }
                             let next=h.sessions.iter().find_map(|(id,s)|{
                                 let tag=s["tag"].as_str().unwrap();
                                 (s["owner"]==client && s["manifestLoaded"]==true && s["lateRequested"]!=true && !s["turn"].is_null() && h.root.join(format!("read-{tag}")).exists()).then(||(id.clone(),s["pluginUri"].as_str().unwrap().to_owned(),tag.to_owned()))
@@ -219,10 +247,19 @@ mod fixture {
                             );
                             json!({"protocolVersion":"1.1.0","serverSeq":h.seq})
                         }
+                        "reconnect" => {
+                            client = p["clientId"].as_str().unwrap().into();
+                            assert!(
+                                h.sessions.values().any(|s| s["owner"] == client),
+                                "reconnect must keep the original owner identity"
+                            );
+                            h.log("connections.jsonl", json!({"kind":"reconnect","clientId":client,"subscriptions":p["subscriptions"]}));
+                            json!({"type":"replay","serverSeq":h.seq,"actions":[],"missing":[]})
+                        }
                         "createSession" => {
                             let id = p["channel"].as_str().unwrap().to_owned();
                             assert!(!h.sessions.contains_key(&id));
-                            assert_eq!(p["provider"], "fixture");
+                            assert_eq!(p["provider"], "copilotcli");
                             assert_eq!(
                                 p["config"],
                                 json!({"isolation":"folder","mode":"interactive","autoApprove":"autoApprove"})
@@ -259,10 +296,41 @@ mod fixture {
                             if let Some(uri) = uri {
                                 reverse = Some((id, tag, uri));
                             }
+                            let held = h.root.join("hold-create-session");
+                            if held.exists() {
+                                h.log(
+                                    "held-create-sessions.jsonl",
+                                    json!({"clientId":client,"session":p["channel"]}),
+                                );
+                                drop(h);
+                                while held.exists() {
+                                    sleep(Duration::from_millis(20)).await;
+                                }
+                                h = host.lock().await;
+                            }
                             Value::Null
                         }
                         "subscribe" => {
                             let channel = p["channel"].as_str().unwrap();
+                            let held = h.sessions.values().find_map(|s| {
+                                let marker = h.root.join(format!(
+                                    "hold-observation-{}",
+                                    s["tag"].as_str().unwrap()
+                                ));
+                                (s["chat"] == channel && s["owner"] == client && marker.exists())
+                                    .then_some(marker)
+                            });
+                            if let Some(marker) = held {
+                                h.log(
+                                    "held-observations.jsonl",
+                                    json!({"clientId":client,"channel":channel}),
+                                );
+                                drop(h);
+                                while marker.exists() {
+                                    sleep(Duration::from_millis(20)).await;
+                                }
+                                h = host.lock().await;
+                            }
                             let state = h.snapshot(channel).expect("known channel");
                             h.log(
                                 "observations.jsonl",
@@ -313,7 +381,16 @@ mod fixture {
                                         "skills loaded before send"
                                     );
                                     assert!(s["turn"].is_null(), "no duplicate prompt");
-                                    s["turn"] = json!({"id":action["turnId"],"message":action["message"],"responseParts":[]});
+                                    // The real host projects Copilot thinkingLevel to
+                                    // reasoningEffort for clients without its marker.
+                                    let mut message = action["message"].clone();
+                                    if let Some(config) = message["model"]["config"].as_object_mut()
+                                    {
+                                        if let Some(level) = config.remove("thinkingLevel") {
+                                            config.insert("reasoningEffort".into(), level);
+                                        }
+                                    }
+                                    s["turn"] = json!({"id":action["turnId"],"message":message,"responseParts":[]});
                                     h.record(json!({"kind":"turnStarted","chat":p["channel"],"clientId":client,"turnId":action["turnId"],"model":action["message"]["model"],"prompt":action["message"]["text"],"checkpoint":checkpoint}));
                                 }
                                 other => panic!("unexpected mutation: {other}"),

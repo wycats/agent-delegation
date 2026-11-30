@@ -361,6 +361,11 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
         value: { operation: 'saved', keys: ['fable', 'fable'] },
       },
       { verb: 'start', value: { status: 'accepted', action: reference } },
+      { verb: 'launch', value: { status: 'not-recorded' } },
+      {
+        verb: 'recover',
+        value: { neon: { status: 'not-recorded', action: reference } },
+      },
       {
         verb: 'start',
         value: {
@@ -445,6 +450,17 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
       JSON.stringify(rejected),
     )
     assert.deepEqual(await native.invoke('launch', {}), rejected)
+    const expected = { status: 'not-recorded', action: reference }
+    await fs.writeFile(
+      path.join(root, 'reply.json'),
+      JSON.stringify(expected),
+    )
+    assert.deepEqual(await native.invoke('launch', {}), expected)
+    await fs.writeFile(
+      path.join(root, 'reply.json'),
+      JSON.stringify({ fable: expected }),
+    )
+    assert.deepEqual(await native.invoke('recover', {}), { fable: expected })
     for (const state of ['cancelled', 'error']) {
       const { responseParts: _parts, ...turn } = valid.turn
       const withoutParts = { ...valid, turn: { ...turn, state } }
@@ -457,4 +473,33 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
+})
+
+test('target routing ignores inherited property names', async () => {
+  const configs: unknown[] = []
+  class RecordedRoute extends NativeDelegation {
+    override async invoke<T>(_verb: string, request: unknown): Promise<T> {
+      configs.push((request as { config: unknown }).config)
+      return {} as T
+    }
+  }
+  const routes = Object.assign(Object.create({ inherited: '/unwanted' }), {
+    saved: '/intended-route',
+  })
+  const native = new RecordedRoute('/unused', '/unused', routes)
+  const call = {
+    reference: { runId: 'run', stepId: 'step' },
+    submissionId: 'submission',
+    callId: 'call',
+    recordedInput: {},
+  } as ProductToolInvocation
+  for (const target of [
+    'constructor',
+    'toString',
+    '__proto__',
+    'inherited',
+    'saved',
+  ])
+    await native.forCall(call).launch('review', { target, prompt: 'review' })
+  assert.deepEqual(configs, [null, null, null, null, '/intended-route'])
 })

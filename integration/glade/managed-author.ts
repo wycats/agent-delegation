@@ -2,15 +2,21 @@ import { z } from 'zod'
 import type { ProductTool, ProductToolOutcome } from '@vercel/glade/products'
 import { NativeDelegation } from './native.ts'
 
-const reference = z.object({
+const reference = z.strictObject({
   version: z.literal(1),
   operation: z.string(),
   key: z.string(),
   kind: z.literal('start'),
 })
-const startInput = z.object({ target: z.string(), prompt: z.string() })
-const actionInput = z.object({ action: reference })
-const collectionInput = z.object({ assignment: reference })
+const startInput = z.strictObject({ target: z.string(), prompt: z.string() })
+const actionInput = z.strictObject({ action: reference })
+const collectionInput = z.strictObject({ assignment: reference })
+// The model and runtime receive the same closed shape. This target uses enum
+// for literals and no schema dialect marker, including for nested references.
+const inputSchema = (schema: z.ZodType) =>
+  z.toJSONSchema(schema, {
+    target: 'openapi-3.0',
+  }) as ProductTool['declaration']['inputSchema']
 const outcome = (value: unknown): ProductToolOutcome => ({
   output: { type: 'json', value: JSON.parse(JSON.stringify(value)) },
   isError: false,
@@ -33,8 +39,15 @@ export function managedReviewTools(
     if (saved.status === 'terminal') return outcome(saved)
     if (saved.status !== 'unknown')
       throw new Error('Invalid collection response')
-    await delegation.reconcile(assignment)
+    const submission = await delegation.reconcile(assignment)
+    if (submission.status !== 'accepted')
+      return outcome({ ...saved, submission })
     return outcome(await delegation.result(assignment))
+  }
+  async function reconcile(input: unknown) {
+    return outcome(
+      await delegation.reconcile(actionInput.parse(input).action),
+    )
   }
   return [
     {
@@ -43,15 +56,7 @@ export function managedReviewTools(
         name: 'start_review',
         description:
           'Start an independent review. Its host keeps skills available after this caller moves on.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            target: { type: 'string' },
-            prompt: { type: 'string' },
-          },
-          required: ['target', 'prompt'],
-          additionalProperties: false,
-        },
+        inputSchema: inputSchema(startInput),
       },
       executionMode: 'parallel',
       async execute(call) {
@@ -73,12 +78,7 @@ export function managedReviewTools(
         name: 'inspect_review',
         description:
           'Read the review owner’s latest saved observation, timestamped by owner.updatedAt, without taking over its conversation or skill service. This does not make a fresh remote query.',
-        inputSchema: {
-          type: 'object',
-          properties: { action: { type: 'object' } },
-          required: ['action'],
-          additionalProperties: false,
-        },
+        inputSchema: inputSchema(actionInput),
       },
       executionMode: 'parallel',
       execute: ({ input }) => inspect(input),
@@ -87,15 +87,22 @@ export function managedReviewTools(
     {
       declaration: {
         type: 'function',
+        name: 'reconcile_review',
+        description:
+          'Read the original remote turn to resolve uncertain acceptance. Returns the same action and an assignment reference if accepted; never starts, adopts, or resends work.',
+        inputSchema: inputSchema(actionInput),
+      },
+      executionMode: 'parallel',
+      execute: ({ input }) => reconcile(input),
+      recover: ({ original }) => reconcile(original.recordedInput),
+    },
+    {
+      declaration: {
+        type: 'function',
         name: 'collect_review',
         description:
-          'Collect one exact review, including a result retained after its owner exits.',
-        inputSchema: {
-          type: 'object',
-          properties: { assignment: { type: 'object' } },
-          required: ['assignment'],
-          additionalProperties: false,
-        },
+          'Collect one exact review, including a result retained after its owner exits. If no result is available, includes any unresolved or refused submission learned during reconciliation.',
+        inputSchema: inputSchema(collectionInput),
       },
       executionMode: 'parallel',
       execute: ({ input }) => collect(input),

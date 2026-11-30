@@ -75,6 +75,8 @@ fn rejected(store: &Store, owner: &Owner, health: &mut Health) -> Result<Value> 
         .chat()
         .ok_or("rejected turn has no recorded chat")?
         .to_owned();
+    health.disconnected(detail);
+    health.save(store, &owner.reference)?;
     owner.advance(
         store,
         Stage::Rejected {
@@ -82,8 +84,6 @@ fn rejected(store: &Store, owner: &Owner, health: &mut Health) -> Result<Value> 
             reason: detail.into(),
         },
     )?;
-    health.disconnected(detail);
-    health.save(store, &owner.reference)?;
     outcome(store, &owner.reference)
 }
 
@@ -95,7 +95,16 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
     }
     let executable =
         std::env::current_exe().map_err(|_| "cannot locate native owner executable")?;
-    let log = store::open_lock(&store.owner_path(&reference, "log"))?;
+    let mut log_options = fs::OpenOptions::new();
+    log_options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_options.mode(0o600);
+    }
+    let log = log_options
+        .open(store.owner_path(&reference, "log"))
+        .map_err(|_| "cannot open owner log")?;
     let mut command = Command::new(executable);
     command
         .args(["action", "owner"])
@@ -150,7 +159,10 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
             .is_some()
             || Instant::now() >= deadline
         {
-            return Ok(outcome);
+            // The child may have committed between our read and its exit.
+            return Ok(
+                recover_expected(store, &req.original, Some(&expected(&req)))?[&req.key].clone(),
+            );
         }
         sleep(Duration::from_millis(50)).await;
     }
@@ -163,14 +175,21 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         return Ok(recovered[&req.key].clone());
     }
     let lifetime = store::open_lock(&store.owner_path(&reference, "lock"))?;
-    match lifetime.try_lock() {
-        Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Ok(
-                recover_expected(store, &req.original, Some(&expected(&req)))?[&req.key].clone(),
-            );
+    for attempt in 0..4 {
+        match lifetime.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 3 => {
+                // A short shared status probe is not another dispatch owner.
+                sleep(Duration::from_millis(10)).await;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Ok(
+                    recover_expected(store, &req.original, Some(&expected(&req)))?[&req.key]
+                        .clone(),
+                );
+            }
+            Err(_) => return Err("cannot acquire owner lifetime lock".into()),
         }
-        Err(_) => return Err("cannot acquire owner lifetime lock".into()),
     }
     // Competing launch children cannot reconstruct a claim after the original
     // owner has exited. Check again while holding the independent lifetime lock.
@@ -182,14 +201,16 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         pid: std::process::id(),
         ..Default::default()
     };
-    health.save(store, &reference)?;
     let (outcome, claimed) = claim_with_runtime(store, &req, true)?;
     let Some((owner, a)) = claimed else {
         return Ok(outcome);
     };
+    health.save(store, &reference)?;
     let mut backend = match Ahp::connect(&a, false).await {
         Ok(backend) => backend,
         Err(_) => {
+            health.disconnected("Preflight failed before any remote mutation.");
+            health.save(store, &reference)?;
             owner.advance(
                 store,
                 Stage::Closed {
@@ -197,8 +218,6 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
                         .into(),
                 },
             )?;
-            health.disconnected("Preflight failed before any remote mutation.");
-            health.save(store, &reference)?;
             return super::outcome(store, &reference);
         }
     };
@@ -219,16 +238,16 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
                     .unwrap_or_else(|| {
                         "Session setup could not be verified; no prompt was sent.".into()
                     });
+                health.sample(&backend);
+                health.setup_failure = backend.setup_failure.clone();
+                health.disconnected(&reason);
+                health.save(store, &reference)?;
                 owner.advance(
                     store,
                     Stage::Closed {
                         reason: reason.clone(),
                     },
                 )?;
-                health.sample(&backend);
-                health.setup_failure = backend.setup_failure.clone();
-                health.disconnected(&reason);
-                health.save(store, &reference)?;
                 return super::outcome(store, &reference);
             }
         };
@@ -237,83 +256,108 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         // Once sending begins, a lost acknowledgement is uncertainty. Never
         // invoke start again, even if the transport reports an error.
         let _ = backend.start(&sending, &chat, permit).await;
+        let mut action = sending;
+        let mut retry_delay = Duration::from_secs(1);
+        let mut persistence_failed = false;
         loop {
-            let a = store.lock_ref(&reference)?.record.actions[&reference.key].clone();
+            // After dispatch, local bookkeeping and evidence errors must not
+            // destroy the service on which the accepted remote work depends.
+            // Keep the immutable original identity in memory while retrying
+            // persistence; no branch can mint another send permit.
+            let journal_read = match store.lock_ref(&reference) {
+                Ok(locked) => {
+                    action = locked.record.actions[&reference.key].clone();
+                    true
+                }
+                Err(_) => false,
+            };
             health.sample(&backend);
-            if a.terminal.is_some() {
+            if action.terminal.is_some() {
                 health.disconnected("Exact terminal result retained.");
-                health.save(store, &reference)?;
+                let _ = health.save(store, &reference);
                 return super::outcome(store, &reference);
             }
-            if backend.rejected {
-                return rejected(store, &owner, &mut health);
+            if matches!(action.progress, Stage::Rejected { .. }) {
+                health.disconnected("Exact original rejection retained; no prompt was resent.");
+                let _ = health.save(store, &reference);
+                return super::outcome(store, &reference);
             }
-            let Some(chat) = a
-                .progress
-                .chat()
-                .filter(|_| matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. }))
-                .map(str::to_owned)
-            else {
-                return Err(
-                    "Dispatch could not be established; the original action requires recovery."
-                        .into(),
-                );
-            };
-            match backend.observe(&a, &chat).await {
-                Ok(turn) => {
-                    health.connected = true;
-                    health.skills = backend.has_skills();
-                    health.observed = turn.is_some();
-                    health.detail = None;
-                    health.sample(&backend);
-                    if let Some(turn) = turn {
-                        commit_evidence(store, &reference, &turn)?;
-                        if matches!(
-                            turn["state"].as_str(),
-                            Some("complete" | "error" | "cancelled")
-                        ) {
-                            continue;
-                        }
+            if matches!(action.progress, Stage::Accepted { .. }) {
+                // A delayed refusal cannot undo previously verified acceptance.
+                backend.rejected = false;
+            } else if backend.rejected {
+                match rejected(store, &owner, &mut health) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(_) => {
+                        health.detail = Some("Exact rejection could not yet be retained.".into());
                     }
-                    health.save(store, &reference)?;
-                    if backend
-                        .serve_until(Instant::now() + Duration::from_millis(250))
-                        .await
-                        .is_ok()
-                    {
+                }
+            }
+            if !backend.is_connected() {
+                health.disconnected("Connection lost; observing the original turn only.");
+                let _ = health.save(store, &reference);
+                sleep(retry_delay).await;
+                // This process retains its original client and skill service.
+                // An observer cannot restart it or acquire dispatch authority.
+                match backend.reconnect(&action).await {
+                    Ok(()) => retry_delay = Duration::from_secs(1),
+                    Err(error) => {
+                        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                        health.sample(&backend);
+                        health.connected = backend.is_connected();
+                        health.detail = Some(if error == "host message exceeds the 64 MiB receive limit" {
+                            "Original host message exceeds the 64 MiB receive limit; no prompt was resent."
+                        } else if health.connected {
+                            "Connected to the original host; observation could not be verified."
+                        } else {
+                            "Original host unavailable; no prompt was resent."
+                        }.into());
+                        let _ = health.save(store, &reference);
                         continue;
                     }
                 }
-                Err(_) => (),
             }
-            health.disconnected("Connection lost; observing the original turn only.");
-            health.save(store, &reference)?;
-            // Reconnect uses this process's existing client and service. Neither
-            // reconnect nor an observer can mint a create/start permit.
-            loop {
-                // An independent read-only observer may have retained the exact
-                // terminal result while this connection was unavailable.
-                if store.lock_ref(&reference)?.record.actions[&reference.key]
-                    .terminal
-                    .is_some()
-                {
-                    health.disconnected("Exact terminal result retained.");
-                    health.save(store, &reference)?;
-                    return super::outcome(store, &reference);
-                }
-                if backend.rejected {
-                    return rejected(store, &owner, &mut health);
-                }
-                match backend.reconnect(&a).await {
-                    Ok(()) => break,
-                    Err(_) => {
-                        health.sample(&backend);
-                        health.disconnected("Original host unavailable; no prompt was resent.");
-                        health.save(store, &reference)?;
-                        sleep(Duration::from_secs(1)).await;
+            match backend.observe(&action, &chat).await {
+                Ok(turn) => {
+                    health.connected = backend.is_connected();
+                    health.skills = backend.has_skills();
+                    health.observed = turn.is_some();
+                    health.detail = backend.skill_readiness_detail().map(str::to_owned);
+                    if let Some(turn) = turn {
+                        match commit_evidence(store, &reference, &turn) {
+                            Ok(()) if matches!(turn["state"].as_str(), Some("complete" | "error" | "cancelled")) => continue,
+                            Ok(()) => (),
+                            Err(_) => {
+                                health.observed = false;
+                                health.detail = Some("Original turn evidence could not be verified or retained; the skill service remains available.".into());
+                            }
+                        }
                     }
                 }
+                Err(error) => {
+                    health.connected = backend.is_connected();
+                    health.skills = health.connected && backend.has_skills();
+                    health.observed = false;
+                    health.detail = Some(if error == "host message exceeds the 64 MiB receive limit" {
+                        "Original host message exceeds the 64 MiB receive limit; no prompt was resent."
+                    } else {
+                        "Original turn observation is unavailable; no prompt was resent."
+                    }.into());
+                }
             }
+            health.sample(&backend);
+            if !journal_read {
+                health.observed = false;
+                health.detail = Some("The action journal is temporarily unavailable; the original skill service continues.".into());
+            }
+            let failed = health.save(store, &reference).is_err();
+            if failed && !persistence_failed {
+                eprintln!("Owner status could not be saved; continuing the original skill service.");
+            }
+            persistence_failed = failed;
+            // A failed read/validation/persistence does not replace a healthy
+            // socket. Reverse resource requests remain serviced between polls.
+            let _ = backend.serve_until(Instant::now() + Duration::from_millis(250)).await;
         }
     }
     .await;
@@ -330,17 +374,21 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
 }
 
 pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
-    let record = store.lock_manifest_ref(reference)?.record.clone();
-    let a = record.actions.get(&reference.key);
+    // Validate the external address before deriving any owner file path. The
+    // later reread still establishes status after the lifetime probe.
+    drop(store.lock_manifest_ref(reference)?);
     let path = store.owner_path(reference, "json");
     let health: Option<Health> = match fs::File::open(&path) {
         Ok(file) => Some(serde_json::from_reader(file).map_err(|_| "invalid owner status")?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("owner status unavailable".into()),
     };
-    let running = if health.is_some() {
-        let lifetime = store::open_lock(&store.owner_path(reference, "lock"))?;
-        match lifetime.try_lock() {
+    let lifetime = health
+        .as_ref()
+        .map(|_| store::open_lock(&store.owner_path(reference, "lock")))
+        .transpose()?;
+    let running = if let Some(lifetime) = &lifetime {
+        match lifetime.try_lock_shared() {
             Ok(()) => false,
             Err(std::fs::TryLockError::WouldBlock) => true,
             Err(_) => return Err("cannot inspect owner lifetime".into()),
@@ -348,11 +396,16 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
     } else {
         false
     };
+    // Shared probes cannot masquerade as live owners to one another. Read the
+    // journal after probing, so an owner that just retained its result appears
+    // terminal rather than dead with a stale active record.
+    let record = store.lock_manifest_ref(reference)?.record.clone();
+    let a = record.actions.get(&reference.key);
     let terminal = a.and_then(|a| a.terminal.as_ref());
     let closed = a
         .is_some_and(|a| matches!(a.progress, Stage::Closed { .. } | Stage::Rejected { .. }))
         || record.rejections.contains_key(&reference.key);
-    let connected = running && health.as_ref().is_some_and(|h| h.connected);
+    let connected = running && !closed && health.as_ref().is_some_and(|h| h.connected);
     let skill_required = a.is_some_and(|a| a.route.get("pluginRoot").is_some_and(|p| !p.is_null()));
     let state = if health.is_none() {
         "not-managed"
@@ -364,6 +417,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
         "needs-recovery"
     };
     let live = health.as_ref().filter(|_| connected && terminal.is_none());
+    let observed = live.filter(|h| h.observed);
     let stale_detail = "Owner service is no longer running; the recorded assignment is unchanged.";
     Ok(json!({
         "submission":record.outcome(&reference.key),
@@ -379,8 +433,8 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
         "observation":{
             "state":if terminal.is_some() { "terminal" } else if live.is_some_and(|h|h.observed) { "active" } else { "unknown" },
             "turnId":a.map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
-            "pendingApprovals":if terminal.is_some() { Some(0) } else { live.and_then(|h|h.pending_approvals) },
-            "inputNeeded":if terminal.is_some() { Some(false) } else { live.and_then(|h|h.input_needed) },
+            "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
+            "inputNeeded":if terminal.is_some() { Some(false) } else { observed.and_then(|h|h.input_needed) },
         }
     }))
 }
@@ -433,13 +487,24 @@ mod tests {
             ..Default::default()
         };
         health.save(&store, &owner.reference).unwrap();
-        let before = fs::read(store.owner_path(&owner.reference, "json")).unwrap();
         let live = status(&store, &owner.reference).unwrap();
         assert_eq!(live["submission"]["status"], "accepted");
         assert_eq!(live["owner"]["state"], "running");
         assert_eq!(live["owner"]["skills"], "serving");
         assert_eq!(live["observation"]["pendingApprovals"], 1);
+        health.observed = false;
+        health.save(&store, &owner.reference).unwrap();
+        let unknown = status(&store, &owner.reference).unwrap();
+        assert_eq!(unknown["owner"]["skills"], "serving");
+        assert_eq!(unknown["observation"]["state"], "unknown");
+        assert!(unknown["observation"]["pendingApprovals"].is_null());
+        assert!(unknown["observation"]["inputNeeded"].is_null());
+        health.observed = true;
+        health.save(&store, &owner.reference).unwrap();
+        let before = fs::read(store.owner_path(&owner.reference, "json")).unwrap();
         drop(lifetime);
+        let inspector = store::open_lock(&store.owner_path(&owner.reference, "lock")).unwrap();
+        inspector.try_lock_shared().unwrap();
         let stopped = status(&store, &owner.reference).unwrap();
         assert_eq!(stopped["submission"]["status"], "accepted");
         assert_eq!(stopped["owner"]["state"], "needs-recovery");
@@ -448,6 +513,7 @@ mod tests {
         assert_eq!(stopped["observation"]["state"], "unknown");
         assert!(stopped["observation"]["pendingApprovals"].is_null());
         assert_eq!(stopped["owner"]["resourceReads"], 2);
+        drop(inspector);
         assert_eq!(
             launch(
                 &store,
@@ -503,10 +569,15 @@ mod tests {
         assert_eq!(refused["code"], "host-rejected");
         assert!(claim_with_runtime(&store, &req, true).unwrap().1.is_none());
         assert_eq!(own(&store, req).await.unwrap(), refused);
-        assert_eq!(
-            status(&store, &owner.reference).unwrap()["owner"]["state"],
-            "stopped"
-        );
+        let lifetime = store::open_lock(&store.owner_path(&owner.reference, "lock")).unwrap();
+        lifetime.lock().unwrap();
+        health.connected = true;
+        health.skills = true;
+        health.save(&store, &owner.reference).unwrap();
+        let stopped = status(&store, &owner.reference).unwrap();
+        assert_eq!(stopped["owner"]["connected"], false);
+        assert_eq!(stopped["observation"]["state"], "unknown");
+        assert_eq!(stopped["owner"]["state"], "stopped");
         assert_eq!(
             store.lock_ref(&owner.reference).unwrap().record.actions[&owner.reference.key]
                 .progress

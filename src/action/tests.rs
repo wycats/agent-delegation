@@ -239,6 +239,73 @@ fn manifest_is_authoritative_and_missing_or_corrupt_storage_fails_closed() {
     assert!(recover(&store, &extra.original).is_err());
 }
 
+#[tokio::test]
+async fn preclaim_reference_stays_observable_while_only_the_original_owner_can_dispatch() {
+    let (root, store, req) = setup();
+    let mut remote = Remote::default();
+    let recovered = recover(&store, &req.original).unwrap();
+    let reference: ActionRef = serde_json::from_value(recovered[&req.key]["action"].clone())
+        .expect("an unclaimed manifest key retains its observation address");
+    assert_eq!(recovered[&req.key]["status"], "not-recorded");
+    let journal = root
+        .path()
+        .join("store")
+        .join(req.original.id().unwrap())
+        .join("record.json");
+    let before = std::fs::read(&journal).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            reconcile(&store, &reference).await.unwrap(),
+            recovered[&req.key]
+        );
+        let status = runtime::status(&store, &reference).unwrap();
+        assert_eq!(status["submission"], recovered[&req.key]);
+        assert_eq!(status["owner"]["state"], "not-managed");
+        assert_eq!(status["observation"]["state"], "unknown");
+        assert_eq!(result(&store, &reference).unwrap()["status"], "unknown");
+    }
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert!(!store.owner_path(&reference, "json").exists());
+    assert!(!store.owner_path(&reference, "lock").exists());
+    assert_eq!((remote.creates, remote.turns), (0, 0));
+
+    // The detached original owner can claim this same address later. The
+    // earlier observation grants no owner token and consumes no dispatch.
+    let (owner, _) = claim_with_runtime(&store, &req, true).unwrap().1.unwrap();
+    assert_eq!(owner.reference, reference);
+    assert_eq!(
+        reconcile(&store, &reference).await.unwrap()["status"],
+        "uncertain"
+    );
+    assert!(claim_with_runtime(&store, &req, true).unwrap().1.is_none());
+    execute_owner(&store, &owner, &mut remote).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            reconcile(&store, &reference).await.unwrap()["status"],
+            "accepted"
+        );
+        assert_eq!(
+            runtime::status(&store, &reference).unwrap()["submission"]["status"],
+            "accepted"
+        );
+        assert_eq!(result(&store, &reference).unwrap()["status"], "terminal");
+    }
+    assert_eq!((remote.creates, remote.turns), (1, 1));
+
+    for field in ["version", "kind", "key", "operation"] {
+        let mut invalid = reference.clone();
+        match field {
+            "version" => invalid.version = 2,
+            "kind" => invalid.kind = "follow-up".into(),
+            "key" => invalid.key = "not-in-manifest".into(),
+            _ => invalid.operation = "../outside-store".into(),
+        }
+        assert!(reconcile(&store, &invalid).await.is_err());
+        assert!(runtime::status(&store, &invalid).is_err());
+        assert!(result(&store, &invalid).is_err());
+    }
+}
+
 #[test]
 fn interrupted_manifest_publication_cannot_be_recreated_as_empty() {
     let root = TempDir::new().unwrap();
@@ -510,6 +577,47 @@ async fn negative_or_mismatched_evidence_never_establishes_acceptance() {
     );
     commit_evidence(&store, &owner.reference, &exact).unwrap();
     assert_eq!(result(&store, &owner.reference).unwrap()["turn"], exact);
+}
+
+#[tokio::test]
+async fn normalized_copilot_reasoning_recovers_exact_original_turn_without_another_send() {
+    let (_root, store, req) = setup();
+    let config = req.config.as_ref().unwrap();
+    let mut route: Value = serde_json::from_reader(File::open(config).unwrap()).unwrap();
+    route["provider"] = json!("copilotcli");
+    route["model"]["thinkingLevel"] = json!("high");
+    std::fs::write(config, route.to_string()).unwrap();
+    let (owner, _) = claim(&store, &req).unwrap().1.unwrap();
+    let reference = owner.reference.clone();
+    let mut remote = Remote {
+        hidden: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        execute_owner(&store, &owner, &mut remote).await.unwrap()["status"],
+        "uncertain"
+    );
+    drop(owner);
+    let mut observed = remote.last.clone().unwrap();
+    observed["message"]["model"]["config"] = json!({"reasoningEffort":"high"});
+    let mut contradictory = observed.clone();
+    contradictory["message"]["model"]["config"]["thinkingLevel"] = json!("low");
+    assert!(commit_evidence(&store, &reference, &contradictory).is_err());
+    assert_eq!(outcome(&store, &reference).unwrap()["status"], "uncertain");
+    let mut active = observed.clone();
+    active.as_object_mut().unwrap().remove("state");
+    commit_evidence(&store, &reference, &active).unwrap();
+    assert_eq!(outcome(&store, &reference).unwrap()["status"], "accepted");
+    assert!(claim(&store, &req).unwrap().1.is_none());
+    commit_evidence(&store, &reference, &observed).unwrap();
+    let retained = result(&store, &reference).unwrap();
+    assert_eq!(retained["turn"], observed);
+    assert_eq!(retained["turnId"], remote.last.unwrap()["id"]);
+    assert_eq!((remote.creates, remote.turns), (1, 1));
+    assert_eq!(
+        store.lock_ref(&reference).unwrap().record.actions[&reference.key].route,
+        route
+    );
 }
 
 #[tokio::test]

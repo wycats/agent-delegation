@@ -380,7 +380,10 @@ fn verify_evidence(a: &ActionRecord, turn: &Value) -> Result<bool> {
         crate::assignment::profile::Config::from_route(a.route.clone()).map_err(str::to_owned)?;
     if turn["id"] != a.turn_id
         || turn["message"]["text"] != a.request.prompt
-        || turn["message"]["model"] != route.target.model.selection()
+        || !route
+            .target
+            .model
+            .matches_observed(&turn["message"]["model"], route.target.provider.as_deref())
     {
         return Err("exact turn evidence differs from recorded request".into());
     }
@@ -427,11 +430,13 @@ fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result
 
 async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     let a = {
-        let locked = store.lock_ref(reference)?;
-        if locked.record.rejections.contains_key(&reference.key) {
+        let locked = store.lock_manifest_ref(reference)?;
+        let Some(action) = locked.record.actions.get(&reference.key) else {
+            // A detached owner may not have claimed the prepared key yet.
+            // Its address remains observable, but observation never claims it.
             return Ok(locked.record.outcome(&reference.key));
-        }
-        locked.record.actions[&reference.key].clone()
+        };
+        action.clone()
     };
     if a.terminal.is_some() || !matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. })
     {
@@ -453,9 +458,14 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     outcome(store, reference)
 }
 fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
-    let locked = store.lock_ref(reference)?;
+    let locked = store.lock_manifest_ref(reference)?;
     let Some(a) = locked.record.actions.get(&reference.key) else {
-        return Ok(json!({"status":"unknown","reason":"Rejected action has no assignment."}));
+        let reason = if locked.record.rejections.contains_key(&reference.key) {
+            "Rejected action has no assignment."
+        } else {
+            "No assignment has been recorded at this action address."
+        };
+        return Ok(json!({"status":"unknown","reason":reason}));
     };
     let Some(turn) = &a.terminal else {
         return Ok(json!({"status":"unknown","reason":"No retained terminal result."}));

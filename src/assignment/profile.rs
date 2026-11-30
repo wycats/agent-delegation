@@ -17,13 +17,109 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    /// The same selection is sent to AHP and checked in retained turn evidence.
+    /// The requested selection sent to AHP. Observed evidence may use the
+    /// provider's documented wire alias; see `matches_observed`.
     pub fn selection(&self) -> Value {
         let mut selection = serde_json::json!({"id": self.id});
         if let Some(level) = &self.thinking {
             selection["config"] = serde_json::json!({"thinkingLevel": level});
         }
         selection
+    }
+
+    pub fn matches_observed(&self, observed: &Value, provider: Option<&str>) -> bool {
+        let expected = self.selection();
+        if provider != Some("copilotcli") {
+            return observed == &expected;
+        }
+        // VS Code's protocolServerHandler.projectCopilotModel projects the
+        // legacy thinkingLevel key to reasoningEffort for non-editor clients.
+        // Normalize only that documented spelling; retain exact values and
+        // every unrelated field. Contradictory aliases are not exact evidence.
+        fn canonical(mut selection: Value) -> Option<Value> {
+            let selection_object = selection.as_object_mut()?;
+            if let Some(config) = selection_object.get_mut("config") {
+                let config = config.as_object_mut()?;
+                let legacy = config.remove("thinkingLevel");
+                let canonical = config.remove("reasoningEffort");
+                let effort = match (legacy, canonical) {
+                    (Some(legacy), Some(canonical)) if legacy != canonical => return None,
+                    (Some(value), _) | (_, Some(value)) => Some(value),
+                    (None, None) => None,
+                };
+                if let Some(effort) = effort {
+                    if !effort.as_str().is_some_and(|value| !value.is_empty()) {
+                        return None;
+                    }
+                    config.insert("reasoningEffort".into(), effort);
+                }
+            }
+            Some(selection)
+        }
+        canonical(expected)
+            .zip(canonical(observed.clone()))
+            .is_some_and(|(expected, observed)| expected == observed)
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn copilot_alias_preserves_exact_reasoning_and_all_other_selection_fields() {
+        let model = Model {
+            id: "vscode-vercel/anthropic/claude-fable-5.2".into(),
+            thinking: Some("high".into()),
+        };
+        for config in [
+            json!({"thinkingLevel":"high"}),
+            json!({"reasoningEffort":"high"}),
+            json!({"thinkingLevel":"high","reasoningEffort":"high"}),
+        ] {
+            assert!(
+                model.matches_observed(&json!({"id":model.id,"config":config}), Some("copilotcli"))
+            );
+        }
+        for config in [
+            json!({}),
+            json!(null),
+            json!([]),
+            json!({"thinkingLevel":"low"}),
+            json!({"reasoningEffort":"low"}),
+            json!({"reasoningEffort":"High"}),
+            json!({"thinkingLevel":"high","reasoningEffort":"low"}),
+            json!({"thinkingLevel":"low","reasoningEffort":"high"}),
+            json!({"reasoningEffort":null}),
+            json!({"thinkingLevel":null,"reasoningEffort":"high"}),
+            json!({"reasoningEffort":7}),
+            json!({"reasoningEffort":"high","contextSize":200000}),
+        ] {
+            assert!(
+                !model
+                    .matches_observed(&json!({"id":model.id,"config":config}), Some("copilotcli")),
+                "{config}"
+            );
+        }
+        assert!(!model.matches_observed(&json!({"id":model.id}), Some("copilotcli")));
+        assert!(!model.matches_observed(
+            &json!({"id":"different","config":{"reasoningEffort":"high"}}),
+            Some("copilotcli")
+        ));
+        // Other providers retain their previous exact representation contract.
+        assert!(!model.matches_observed(
+            &json!({"id":model.id,"config":{"reasoningEffort":"high"}}),
+            Some("claude")
+        ));
+        let unspecified = Model {
+            id: model.id,
+            thinking: None,
+        };
+        assert!(!unspecified.matches_observed(
+            &json!({"id":unspecified.id,"config":{"reasoningEffort":"high"}}),
+            Some("copilotcli")
+        ));
     }
 }
 
@@ -239,6 +335,18 @@ pub(super) fn save(path: &Path, data: &Value) -> Result<()> {
 }
 
 pub(super) struct ReceiptLock(PathBuf);
+
+pub(super) fn save_new(path: &Path, data: &Value) -> Result<()> {
+    let mut file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|_| "cannot create private assignment file")?;
+    serde_json::to_writer(&mut file, data).map_err(|_| "cannot write assignment file")?;
+    file.write_all(b"\n")
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| "cannot flush assignment file")?;
+    file.persist_noclobber(path)
+        .map_err(|_| "new assignment destination already exists or is unavailable")?;
+    Ok(())
+}
 
 impl ReceiptLock {
     pub fn acquire(receipt: &Path) -> Result<Self> {

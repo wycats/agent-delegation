@@ -79,6 +79,7 @@ pub enum ChatAction {
 pub enum AssignmentCommand {
     Check,
     Reconnect,
+    NewReceipt(PathBuf),
     Inspect,
     Watch,
     Submit(PathBuf),
