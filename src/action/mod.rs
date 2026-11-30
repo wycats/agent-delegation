@@ -29,7 +29,7 @@ struct Start {
     key: String,
     kind: String,
     target: String,
-    config: PathBuf,
+    config: Option<PathBuf>,
     prompt: String,
 }
 #[derive(Deserialize)]
@@ -76,7 +76,11 @@ impl SendPermit {
 impl Owner {
     fn advance(&self, store: &Store, next: Stage) -> Result<ActionRecord> {
         let mut locked = store.lock_ref(&self.reference)?;
-        let a = locked.record.actions.get_mut(&self.reference.key).unwrap();
+        let a = locked
+            .record
+            .actions
+            .get_mut(&self.reference.key)
+            .ok_or("action has no dispatch owner")?;
         if a.owner != self.token {
             return Err("action owner differs".into());
         }
@@ -178,14 +182,30 @@ fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionReco
         }
         return Ok((locked.record.outcome(&req.key), None));
     }
+    if let Some(rejected) = locked.record.rejections.get(&req.key) {
+        if rejected.request_digest != request_digest {
+            return Err("action request differs at this address".into());
+        }
+        return Ok((locked.record.outcome(&req.key), None));
+    }
     // Read the mutable config only for an unclaimed key. It is never a recovery
     // dependency, and route validation precedes even a session-creation effect.
-    if !req.config.is_absolute() {
-        return Err("action config must be an absolute path".into());
-    }
-    let route: Value = read(&req.config)?;
-    Ahp::validate_route(&route)?;
-    let route_digest = digest(&route)?;
+    let (route, route_digest) = match resolve_route(req.config.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(rejection) => {
+            locked.record.rejections.insert(
+                req.key.clone(),
+                RejectedAction {
+                    request,
+                    request_digest,
+                    rejection,
+                },
+            );
+            // A failed checkpoint must not report an uncommitted rejection.
+            locked.save()?;
+            return Ok((locked.record.outcome(&req.key), None));
+        }
+    };
     let owner = Owner {
         reference: ActionRef::new(req.original.id()?, req.key.clone()),
         token: uuid::Uuid::new_v4().to_string(),
@@ -206,6 +226,21 @@ fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionReco
     locked.record.actions.insert(req.key.clone(), a.clone());
     locked.save()?;
     Ok((locked.record.outcome(&req.key), Some((owner, a))))
+}
+
+fn resolve_route(path: Option<&Path>) -> std::result::Result<(Value, String), RouteRejection> {
+    let path = path.ok_or_else(|| RouteRejection::invalid("target route is not configured"))?;
+    if !path.is_absolute() {
+        return Err(RouteRejection::invalid(
+            "action config must be an absolute path",
+        ));
+    }
+    let file = File::open(path).map_err(|_| RouteRejection::invalid("cannot open action route"))?;
+    let route: Value = serde_json::from_reader(file)
+        .map_err(|_| RouteRejection::invalid("invalid action route JSON"))?;
+    Ahp::validate_route(&route)?;
+    let route_digest = digest(&route).map_err(RouteRejection::invalid)?;
+    Ok((route, route_digest))
 }
 
 async fn start(store: &Store, req: Start) -> Result<Value> {
@@ -296,7 +331,11 @@ fn verify_evidence(a: &ActionRecord, turn: &Value) -> Result<bool> {
 }
 fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result<()> {
     let mut locked = store.lock_ref(reference)?;
-    let a = locked.record.actions.get_mut(&reference.key).unwrap();
+    let a = locked
+        .record
+        .actions
+        .get_mut(&reference.key)
+        .ok_or("rejected action cannot receive turn evidence")?;
     // Once retained, the original terminal result wins over later replay.
     if a.terminal.is_some() {
         return Ok(());
@@ -316,6 +355,9 @@ fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result
 async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     let a = {
         let locked = store.lock_ref(reference)?;
+        if locked.record.rejections.contains_key(&reference.key) {
+            return Ok(locked.record.outcome(&reference.key));
+        }
         locked.record.actions[&reference.key].clone()
     };
     if a.terminal.is_some() || !matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. })
@@ -339,7 +381,9 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
 }
 fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
     let locked = store.lock_ref(reference)?;
-    let a = &locked.record.actions[&reference.key];
+    let Some(a) = locked.record.actions.get(&reference.key) else {
+        return Ok(json!({"status":"unknown","reason":"Rejected action has no assignment."}));
+    };
     let Some(turn) = &a.terminal else {
         return Ok(json!({"status":"unknown","reason":"No retained terminal result."}));
     };

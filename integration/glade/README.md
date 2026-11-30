@@ -5,6 +5,11 @@ reviews, returns each acceptance independently, and collects a review using only
 its saved assignment reference. Its recovery callback reads the original call's
 native journal. The host owns the executable, private journal directory, and
 route configuration; authors do not reconstruct conversation IDs or receipt files.
+An unsupported or unconfigured target returns its own durable `rejected` outcome,
+so a sibling's accepted reference is still delivered. Identity conflicts and
+unavailable/corrupt journal storage remain fatal rather than being reported as
+ordinary rejection. Changing a rejected route does not retry that action; a new
+submission needs a new call or action key.
 
 ```ts
 const reviews = delegation.forCall(call)
@@ -41,6 +46,9 @@ sources, and launches separate Glade processes. It starts a controlled Rust AHP
 peer over a Unix socket. No editor, account, external model, or production target
 is used. The injected Glade model chooses its collection call from the actual
 recovered tool result; the assignment reference is not hardcoded into the script.
+The bridge also validates the supported JSON domain before serialization and
+decodes native output as a UTF-8 stream. Its tests split a multibyte character
+between process-output chunks and reject values JSON would silently change.
 
 The controlled peer accepts Fable and retains its exact terminal response. It
 receives Neon's prompt but disconnects before acknowledgement and initially hides
@@ -58,6 +66,16 @@ The runner stops the peer and removes/changes the source routes before reopening
 - Repeated native starts return saved outcomes despite missing or changed routes.
 - Restoring the peer and revealing Neon's exact turn permits read-only
   reconciliation using the originally captured route, without another mutation.
+
+Two additional ordinary-execution cases reject Neon (unsupported plugin route or
+unconfigured target) after Fable accepts. The actual Glade model receives both
+outcomes and collects Fable immediately, without relying on interruption recovery.
+Reopening preserves the completed result and sends no additional prompt.
+
+Unexpected mutations—including session adoption—and protocol assertion failures
+terminate the controlled host and fail the runner. Every ordinary execution is
+counted before guards run, and negative recovery cases verify their specific
+journal error, so an accidental re-execution cannot masquerade as safe failure.
 
 `acceptance.json`, Glade operation records, native records, and `wire.jsonl` are
 retained as evidence. Full records contain fixture prompts only. The runner keeps

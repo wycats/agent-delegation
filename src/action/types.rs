@@ -151,6 +151,38 @@ pub(super) struct ActionRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RejectionCode {
+    UnsupportedCapability,
+    InvalidRoute,
+}
+
+/// A resolved refusal before a dispatch claim exists. It has no owner or remote
+/// locator because no process has been granted permission to send this action.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RouteRejection {
+    pub code: RejectionCode,
+    pub reason: String,
+}
+impl RouteRejection {
+    pub fn invalid(reason: impl Into<String>) -> Self {
+        Self {
+            code: RejectionCode::InvalidRoute,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RejectedAction {
+    pub request: Request,
+    pub request_digest: String,
+    pub rejection: RouteRejection,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Record {
     pub version: u32,
@@ -158,6 +190,10 @@ pub(super) struct Record {
     pub input_digest: String,
     pub keys: BTreeSet<String>,
     pub actions: BTreeMap<String, ActionRecord>,
+    // Absent in earlier journals. A key can have a dispatch claim or a resolved
+    // rejection, never both; either one permanently occupies its address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejections: BTreeMap<String, RejectedAction>,
 }
 impl Record {
     pub fn validate(&self, original: &Original) -> Result<()> {
@@ -170,6 +206,15 @@ impl Record {
         }
         if self.keys.is_empty() || self.keys.iter().any(String::is_empty) {
             return Err("invalid expected action keys".into());
+        }
+        for (key, rejected) in &self.rejections {
+            if !self.keys.contains(key)
+                || self.actions.contains_key(key)
+                || rejected.request_digest != rejected.request.digest()?
+                || rejected.rejection.reason.is_empty()
+            {
+                return Err("invalid recorded action rejection".into());
+            }
         }
         for (key, a) in &self.actions {
             if !self.keys.contains(key)
@@ -202,6 +247,10 @@ impl Record {
     }
     pub fn outcome(&self, key: &str) -> Value {
         let reference = ActionRef::new(self.original.id().unwrap(), key.into());
+        if let Some(rejected) = self.rejections.get(key) {
+            return serde_json::json!({"status":"rejected", "action":reference,
+                "code":rejected.rejection.code, "reason":rejected.rejection.reason});
+        }
         match self.actions.get(key) {
             None => serde_json::json!({"status":"not-recorded"}),
             Some(a) => match &a.progress {

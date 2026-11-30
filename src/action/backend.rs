@@ -37,18 +37,21 @@ pub(super) struct Ahp {
     sequence: u64,
 }
 impl Ahp {
-    pub fn validate_route(route: &Value) -> Result<()> {
-        let config = Config::from_route(route.clone()).map_err(str::to_owned)?;
+    pub fn validate_route(route: &Value) -> std::result::Result<(), RouteRejection> {
+        let config = Config::from_route(route.clone()).map_err(RouteRejection::invalid)?;
         if config.target.plugin_root.is_some() || !config.required_skills.is_empty() {
-            return Err("start requires an independently owned skill service; plugin routes are unsupported in this controlled slice".into());
+            return Err(RouteRejection {
+                code: RejectionCode::UnsupportedCapability,
+                reason: "start requires an independently owned skill service; plugin routes are unsupported in this controlled slice".into(),
+            });
         }
         if config.target.provider.as_deref().unwrap_or("").is_empty() {
-            return Err("action route requires a provider".into());
+            return Err(RouteRejection::invalid("action route requires a provider"));
         }
         Ok(())
     }
     pub async fn connect(action: &ActionRecord, observer: bool) -> Result<Self> {
-        Self::validate_route(&action.route)?;
+        Self::validate_route(&action.route).map_err(|rejection| rejection.reason)?;
         let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
         let t = &config.target;
         let mut command = code_agent(

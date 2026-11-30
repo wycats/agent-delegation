@@ -49,6 +49,7 @@ impl Store {
                     input_digest: original.input_digest()?,
                     keys,
                     actions: Default::default(),
+                    rejections: Default::default(),
                 };
                 #[cfg(test)]
                 let after = self.failure.before()?;
@@ -79,7 +80,8 @@ impl Store {
         }
         let locked = self.lock_id(&reference.operation)?;
         if !locked.record.keys.contains(&reference.key)
-            || !locked.record.actions.contains_key(&reference.key)
+            || (!locked.record.actions.contains_key(&reference.key)
+                && !locked.record.rejections.contains_key(&reference.key))
         {
             return Err("action reference is not recorded".into());
         }

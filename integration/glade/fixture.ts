@@ -33,8 +33,11 @@ const [phase, rootArg, binary, variant = 'recoverable'] = process.argv.slice(2)
 assert.ok(
   rootArg &&
     binary &&
-    ['crash', 'reopen', 'reopen-again', 'recover-crash'].includes(phase!),
+    ['initial', 'crash', 'reopen', 'reopen-again', 'recover-crash'].includes(
+      phase!,
+    ),
 )
+const rejected = variant === 'unsupported' || variant === 'unconfigured'
 const root = path.resolve(rootArg)
 const directory = path.join(root, 'conversation')
 const workspace = path.join(root, 'workspace')
@@ -61,25 +64,31 @@ async function rows(name: string): Promise<any[]> {
 }
 const delegation = new NativeDelegation(binary, path.join(root, 'store'), {
   'work-fable': path.join(root, 'fable.json'),
-  'work-neon': path.join(root, 'neon.json'),
+  ...(variant === 'unconfigured'
+    ? {}
+    : { 'work-neon': path.join(root, 'neon.json') }),
 })
 const [authorStart, authorCollect] = reviewTools(delegation)
 const start: ProductTool = {
   ...authorStart,
   async execute(call, context) {
-    assert.equal(phase, 'crash', 'Reopening must never call ordinary execute')
-    assert.deepEqual(call.recordedInput, callInput)
-    assert.deepEqual(call.input, {
-      fable: callInput.fable,
-      neon: callInput.neon,
-    })
     await append('executions.jsonl', {
       original: originalCall(call),
       preparedInput: call.input,
       pid: process.pid,
     })
+    assert.ok(
+      phase === 'crash' || phase === 'initial',
+      'Reopening must never call ordinary execute',
+    )
+    assert.deepEqual(call.recordedInput, callInput)
+    assert.deepEqual(call.input, {
+      fable: callInput.fable,
+      neon: callInput.neon,
+    })
     const result = await authorStart.execute(call, context)
-    await save('before-crash.json', result)
+    await save('start-outcome.json', result)
+    if (phase === 'initial') return result
     // Both real native commands have exited. Kill Glade before its tool result commits.
     process.exit(73)
   },
@@ -151,7 +160,7 @@ const stream: PiStreamFunction = (model, context, options) => {
   } else {
     const recovered = value(started)
     assert.equal(recovered.fable.status, 'accepted')
-    assert.equal(recovered.neon.status, 'uncertain')
+    assert.equal(recovered.neon.status, rejected ? 'rejected' : 'uncertain')
     if (!collected) {
       step = {
         type: 'tools',
@@ -171,7 +180,7 @@ const stream: PiStreamFunction = (model, context, options) => {
       assert.equal(result.turn.responseParts[0].content, review)
       step = {
         type: 'text',
-        text: 'Fable collected while Neon remains uncertain.',
+        text: `Fable collected while Neon is ${rejected ? 'rejected' : 'uncertain'}.`,
       }
     }
   }
@@ -195,7 +204,7 @@ const options: SessionOptions = {
     providerTimeoutMs: 60_000,
     maxRetries: 0,
   },
-  resume: phase !== 'crash',
+  resume: phase !== 'crash' && phase !== 'initial',
   importFile: null,
   leafId: null,
   importMode: null,
@@ -248,12 +257,14 @@ async function operations() {
   }
 }
 try {
-  if (phase === 'crash') {
-    await session.submitIdentified({
+  if (phase === 'crash' || phase === 'initial') {
+    const submitted = await session.submitIdentified({
       id: 'review-pair',
       text: 'Start independent reviews, then collect Fable while Neon remains uncertain.',
     })
-    assert.fail('Expected process exit before Glade commits the tool result')
+    if (phase === 'crash')
+      assert.fail('Expected process exit before Glade commits the tool result')
+    assert.equal(submitted.outcome, 'completed', JSON.stringify(submitted))
   }
   let resumed = await session.resume()
   for (
@@ -273,33 +284,40 @@ try {
       op.reference.runId === identity.reference.runId &&
       op.reference.stepId === identity.reference.stepId,
   )
-  assert.equal(original?.status, 'failed')
+  assert.equal(original?.status, rejected ? 'completed' : 'failed')
   assert.equal(original.replay, 'never')
   const recoveries = saved.filter((op) => op.name === 'pi.tool-recovery.v1')
   const completed = recoveries.filter((op) => op.status === 'completed')
   const collections = await rows('collections.jsonl')
-  if (variant === 'recoverable') {
+  if (variant === 'recoverable' || rejected) {
     assert.equal(resumed.ok, true, JSON.stringify(resumed))
-    assert.equal(completed.length, 1)
+    assert.equal(completed.length, rejected ? 0 : 1)
     assert.equal(collections.length, 1)
-    const recovered = completed[0]!
+    const recovered = rejected ? original : completed[0]!
     const presented = createPiOperationContent(
       stockPiToolProtocol.records,
     ).tool(recovered.name, recovered.routing?.input, recovered.outcome)
     assert.ok(presented)
     assert.equal(presented.callId, identity.callId)
     assert.equal(presented.contributions[0]?.format, 'delegation-v1')
-    const routed = z
-      .object({
-        original: z.object({ runId: z.string(), stepId: z.string() }),
-        toolCallId: z.string(),
-      })
-      .parse(recovered.routing?.input)
-    assert.deepEqual(routed.original, identity.reference)
-    assert.equal(routed.toolCallId, identity.callId)
+    if (!rejected) {
+      const routed = z
+        .object({
+          original: z.object({ runId: z.string(), stepId: z.string() }),
+          toolCallId: z.string(),
+        })
+        .parse(recovered.routing?.input)
+      assert.deepEqual(routed.original, identity.reference)
+      assert.equal(routed.toolCallId, identity.callId)
+    }
     const delivered = JSON.parse(presented.text!)
     assert.equal(delivered.fable.status, 'accepted')
-    assert.equal(delivered.neon.status, 'uncertain')
+    assert.equal(delivered.neon.status, rejected ? 'rejected' : 'uncertain')
+    if (rejected)
+      assert.equal(
+        delivered.neon.code,
+        variant === 'unsupported' ? 'unsupported-capability' : 'invalid-route',
+      )
     const result = collections[0].result.output.value
     assert.deepEqual(collections[0].input, {
       assignment: delivered.fable.assignment,
@@ -329,6 +347,12 @@ try {
     )
     assert.equal(completed.length, 0)
     assert.equal(collections.length, 0)
+    const journalErrors: Record<string, string> = {
+      missing: 'operation journal unavailable',
+      corrupt: 'invalid operation journal',
+      mismatched: 'operation identity or recorded input differs from journal',
+    }
+    assert.ok(!resumed.ok && resumed.error.includes(journalErrors[variant]!))
   }
   const report = {
     phase,

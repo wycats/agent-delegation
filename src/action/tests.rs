@@ -24,7 +24,7 @@ fn setup() -> (TempDir, Store, Start) {
         key: "fable".into(),
         kind: "start".into(),
         target: "work-fable".into(),
-        config,
+        config: Some(config),
         prompt: "Review Fable".into(),
     };
     store
@@ -154,7 +154,7 @@ fn repeated_start_keeps_captured_route_and_rejects_changed_request() {
     let (_root, store, mut req) = setup();
     let (_, owned) = claim(&store, &req).unwrap();
     let (owner, first) = owned.unwrap();
-    std::fs::remove_file(&req.config).unwrap();
+    std::fs::remove_file(req.config.as_ref().unwrap()).unwrap();
     let (outcome, next) = claim(&store, &req).unwrap();
     assert!(next.is_none());
     assert_eq!(outcome["status"], "uncertain");
@@ -452,23 +452,20 @@ async fn bounded_restart_observe_retry_traces_preserve_independent_remote_counts
 }
 
 #[test]
-fn plugin_routes_fail_before_claim_or_remote_effect() {
+fn plugin_routes_are_durably_rejected_without_a_dispatch_owner() {
     let (_root, store, req) = setup();
-    let mut route: Value = read(&req.config).unwrap();
-    route["pluginRoot"] = json!(req.config.parent().unwrap());
+    let config = req.config.as_ref().unwrap();
+    let mut route: Value = read(config).unwrap();
+    route["pluginRoot"] = json!(config.parent().unwrap());
     route["pluginRevision"] = json!("recorded-revision");
     route["requiredSkills"] = json!(["skill"]);
-    std::fs::write(&req.config, route.to_string()).unwrap();
-    assert!(
-        claim(&store, &req)
-            .err()
-            .unwrap()
-            .contains("plugin routes are unsupported")
-    );
-    assert_eq!(
-        recover(&store, &req.original).unwrap()["fable"]["status"],
-        "not-recorded"
-    );
+    std::fs::write(config, route.to_string()).unwrap();
+    let (rejected, owner) = claim(&store, &req).unwrap();
+    assert!(owner.is_none());
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["code"], "unsupported-capability");
+    assert_eq!(recover(&store, &req.original).unwrap()["fable"], rejected);
+    assert!(store.lock(&req.original).unwrap().record.actions.is_empty());
 }
 
 // Run only as a child of the following test. Keeping this in the test binary
@@ -530,4 +527,141 @@ fn process_death_releases_storage_lock_without_regranting_dispatch() {
         "uncertain"
     );
     assert!(claim(&reopened, &req).unwrap().1.is_none());
+}
+
+fn plugin_route(req: &Start) {
+    let path = req.config.as_ref().unwrap();
+    let mut route: Value = read(path).unwrap();
+    route["pluginRoot"] = json!(path.parent().unwrap());
+    route["pluginRevision"] = json!("recorded-revision");
+    route["requiredSkills"] = json!(["skill"]);
+    std::fs::write(path, route.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn normal_route_rejection_preserves_accepted_sibling_and_all_original_identities() {
+    let (_root, store, mut req) = setup();
+    let (owner, _) = claim(&store, &req).unwrap().1.unwrap();
+    let mut fable = Remote::default();
+    let accepted = execute_owner(&store, &owner, &mut fable).await.unwrap();
+    let retained = result(&store, &owner.reference).unwrap();
+    req.key = "neon".into();
+    req.target = "work-neon".into();
+    req.prompt = "Review Neon".into();
+    plugin_route(&req);
+    let rejected = start(
+        &store,
+        Start {
+            original: req.original.clone(),
+            key: req.key.clone(),
+            kind: req.kind.clone(),
+            target: req.target.clone(),
+            config: req.config.clone(),
+            prompt: req.prompt.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["code"], "unsupported-capability");
+    assert!(rejected.get("assignment").is_none());
+    assert_eq!(
+        recover(&store, &req.original).unwrap(),
+        json!({"fable":accepted,"neon":rejected})
+    );
+    assert_eq!(result(&store, &owner.reference).unwrap(), retained);
+    let reference = ActionRef::new(req.original.id().unwrap(), req.key.clone());
+    std::fs::remove_file(req.config.as_ref().unwrap()).unwrap();
+    req.config = None;
+    assert_eq!(claim(&store, &req).unwrap().0, rejected);
+    assert_eq!(reconcile(&store, &reference).await.unwrap(), rejected);
+    assert_eq!(result(&store, &reference).unwrap()["status"], "unknown");
+    assert_eq!((fable.creates, fable.turns), (1, 1));
+    {
+        let locked = store.lock(&req.original).unwrap();
+        assert_eq!(locked.record.actions.len(), 1);
+        assert_eq!(locked.record.rejections.len(), 1);
+    }
+    req.prompt = "Changed prompt".into();
+    assert!(claim(&store, &req).is_err());
+    req.prompt = "Review Neon".into();
+    req.target = "other-target".into();
+    assert!(claim(&store, &req).is_err());
+    req.target = "work-neon".into();
+    req.kind = "follow-up".into();
+    assert!(claim(&store, &req).is_err());
+    req.kind = "start".into();
+    req.original.recorded_input["note"] = json!("changed");
+    assert!(claim(&store, &req).is_err());
+    assert!(recover(&store, &req.original).is_err());
+}
+
+#[test]
+fn invalid_route_forms_are_per_action_outcomes_and_stay_rejected_after_repair() {
+    for case in 0..6 {
+        let (_root, store, mut req) = setup();
+        let config = req.config.clone().unwrap();
+        let valid = std::fs::read(&config).unwrap();
+        match case {
+            0 => req.config = None,
+            1 => req.config = Some("relative.json".into()),
+            2 => std::fs::remove_file(&config).unwrap(),
+            3 => std::fs::write(&config, "{broken").unwrap(),
+            4 => std::fs::write(&config, "{}").unwrap(),
+            5 => {
+                let mut route: Value = serde_json::from_slice(&valid).unwrap();
+                route["unsupportedNumber"] = json!(1.5);
+                std::fs::write(&config, route.to_string()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let (rejected, owner) = claim(&store, &req).unwrap();
+        assert!(owner.is_none());
+        assert_eq!(rejected["status"], "rejected");
+        assert_eq!(rejected["code"], "invalid-route");
+        std::fs::write(&config, &valid).unwrap();
+        req.config = Some(config);
+        let (repeated, owner) = claim(&store, &req).unwrap();
+        assert_eq!(repeated, rejected);
+        assert!(owner.is_none());
+        assert_eq!(recover(&store, &req.original).unwrap()["fable"], rejected);
+    }
+}
+
+#[tokio::test]
+async fn failed_rejection_checkpoint_is_not_reported_as_a_committed_outcome() {
+    for after in [false, true] {
+        let (_root, store, mut req) = setup();
+        let (owner, _) = claim(&store, &req).unwrap().1.unwrap();
+        let accepted = execute_owner(&store, &owner, &mut Remote::default())
+            .await
+            .unwrap();
+        req.key = "neon".into();
+        req.target = "work-neon".into();
+        req.prompt = "Review Neon".into();
+        plugin_route(&req);
+        store.failure.at(1, after);
+        assert!(claim(&store, &req).is_err());
+        let recovered = recover(&store, &req.original).unwrap();
+        assert_eq!(recovered["fable"], accepted);
+        assert_eq!(
+            recovered["neon"]["status"],
+            if after { "rejected" } else { "not-recorded" }
+        );
+        assert_eq!(store.lock(&req.original).unwrap().record.actions.len(), 1);
+    }
+}
+
+#[test]
+fn rejection_and_dispatch_cannot_both_occupy_an_address() {
+    let (_root, store, mut req) = setup();
+    let (_, owner) = claim(&store, &req).unwrap();
+    assert!(owner.is_some());
+    req.key = "neon".into();
+    plugin_route(&req);
+    claim(&store, &req).unwrap();
+    let mut record = store.lock(&req.original).unwrap().record.clone();
+    let rejected = record.rejections.remove("neon").unwrap();
+    record.rejections.insert("fable".into(), rejected);
+    assert!(record.validate(&req.original).is_err());
 }

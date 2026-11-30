@@ -83,6 +83,12 @@ const typed = await command(
   path.join(parent, 'typecheck.log'),
 )
 assert.equal(typed.code, 0, typed.output)
+const bridgeTests = await command(
+  process.execPath,
+  ['--test', path.join(moduleRoot, 'native.test.ts')],
+  path.join(parent, 'bridge-tests.log'),
+)
+assert.equal(bridgeTests.code, 0, bridgeTests.output)
 async function child(root: string, phase: string, variant: string) {
   const result = await command(
     process.execPath,
@@ -107,11 +113,13 @@ async function child(root: string, phase: string, variant: string) {
     await fs.rename(lock, path.join(root, `${phase}-exited-writer.lock`))
   }
 }
+const hostOutput = new WeakMap<ChildProcess, () => string>()
 async function startHost(root: string) {
   await fs.rm(path.join(root, 'ahp.sock'), { force: true })
   await fs.rm(path.join(root, 'ready'), { force: true })
   const proc = spawn(hostBinary, [root], { stdio: ['ignore', 'pipe', 'pipe'] })
   let output = ''
+  hostOutput.set(proc, () => output)
   proc.stdout.on('data', (chunk: Buffer) => {
     output += chunk.toString()
   })
@@ -133,12 +141,16 @@ async function startHost(root: string) {
   throw new Error(`Controlled host did not become ready: ${output}`)
 }
 async function stopHost(proc: ChildProcess) {
-  if (proc.exitCode !== null || proc.signalCode !== null) return
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    assert.equal(proc.signalCode, 'SIGTERM', hostOutput.get(proc)?.())
+    return
+  }
   const exited = new Promise<void>((resolve) =>
     proc.once('exit', () => resolve()),
   )
   proc.kill('SIGTERM')
   await exited
+  assert.equal(proc.signalCode, 'SIGTERM', hostOutput.get(proc)?.())
 }
 const reports: unknown[] = []
 console.log(`Native Glade acceptance evidence: ${parent}`)
@@ -149,9 +161,12 @@ try {
     'missing',
     'corrupt',
     'mismatched',
+    'unsupported',
+    'unconfigured',
   ]
   const results = await Promise.allSettled(
     scenarios.map(async (scenario) => {
+      const rejected = scenario === 'unsupported' || scenario === 'unconfigured'
       const root = path.join(parent, scenario)
       const ahp = path.join(root, 'ahp')
       await fs.mkdir(ahp, { recursive: true })
@@ -173,29 +188,45 @@ try {
           provider: 'fixture',
           model: { id: `fixture-${who}`, thinkingLevel: 'high' },
           waitMs: 1000,
+          ...(scenario === 'unsupported' && who === 'neon'
+            ? {
+                pluginRoot: root,
+                pluginRevision: 'fixture',
+                requiredSkills: ['example'],
+              }
+            : {}),
         })
       let host = await startHost(ahp)
       try {
-        await child(root, 'crash', 'recoverable')
+        await child(
+          root,
+          rejected ? 'initial' : 'crash',
+          rejected ? scenario : 'recoverable',
+        )
         await stopHost(host)
         const wire = await rows(path.join(ahp, 'wire.jsonl'))
         const sends = wire.filter((event) => event.kind === 'turnStarted')
         assert.deepEqual(
           sends.map((event) => event.model.id),
-          ['fixture-fable', 'fixture-neon'],
+          rejected ? ['fixture-fable'] : ['fixture-fable', 'fixture-neon'],
         )
         assert.deepEqual(
           sends.map((event) => event.prompt),
-          ['Review the ownership example.', 'Review the recovery example.'],
+          rejected
+            ? ['Review the ownership example.']
+            : ['Review the ownership example.', 'Review the recovery example.'],
         )
         assert.equal(
           wire.filter((event) => event.kind === 'createSession').length,
-          2,
+          rejected ? 1 : 2,
         )
-        const beforeCrash = (await read(path.join(root, 'before-crash.json')))
+        const beforeCrash = (await read(path.join(root, 'start-outcome.json')))
           .output.value
         assert.equal(beforeCrash.fable.status, 'accepted')
-        assert.equal(beforeCrash.neon.status, 'uncertain')
+        assert.equal(
+          beforeCrash.neon.status,
+          rejected ? 'rejected' : 'uncertain',
+        )
         // All recovery/collection below happens with the AHP server stopped and source routes gone.
         await fs.unlink(path.join(root, 'fable.json'))
         await save(path.join(root, 'neon.json'), {
@@ -239,16 +270,19 @@ try {
           'Second reopening must reuse committed recovery',
         )
         assert.equal(after.ordinaryExecutions, 1)
-        assert.equal(after.collections, variant === 'recoverable' ? 1 : 0)
+        assert.equal(
+          after.collections,
+          variant === 'recoverable' || rejected ? 1 : 0,
+        )
         assert.deepEqual(
           await rows(path.join(ahp, 'wire.jsonl')),
           wire,
           'No reopening may send either prompt again',
         )
-        if (variant === 'recoverable') {
+        if (variant === 'recoverable' || rejected) {
           assert.equal(
             after.recoveries.length,
-            scenario === 'interrupted-recovery' ? 2 : 1,
+            rejected ? 0 : scenario === 'interrupted-recovery' ? 2 : 1,
           )
           const native = new NativeDelegation(
             binary,
@@ -280,21 +314,28 @@ try {
           if (exact.status === 'terminal')
             assert.equal(exact.turnId, sends[0].turnId)
           // Reconcile resumes observation on the pinned route after the remote turn becomes visible.
-          host = await startHost(ahp)
-          const stillUnknown = await native.reconcile(beforeCrash.neon.action)
-          assert.equal(stillUnknown.status, 'uncertain')
-          await fs.writeFile(path.join(ahp, 'reveal-neon'), '')
-          const accepted = await native.reconcile(beforeCrash.neon.action)
-          assert.equal(accepted.status, 'accepted')
-          assert.deepEqual(
-            await rows(path.join(ahp, 'wire.jsonl')),
-            wire,
-            'Reconciliation must only observe',
-          )
-          await save(path.join(root, 'reconciliation.json'), {
-            stillUnknown,
-            accepted,
-          })
+          if (rejected) {
+            assert.deepEqual(
+              await native.reconcile(beforeCrash.neon.action),
+              beforeCrash.neon,
+            )
+          } else {
+            host = await startHost(ahp)
+            const stillUnknown = await native.reconcile(beforeCrash.neon.action)
+            assert.equal(stillUnknown.status, 'uncertain')
+            await fs.writeFile(path.join(ahp, 'reveal-neon'), '')
+            const accepted = await native.reconcile(beforeCrash.neon.action)
+            assert.equal(accepted.status, 'accepted')
+            assert.deepEqual(
+              await rows(path.join(ahp, 'wire.jsonl')),
+              wire,
+              'Reconciliation must only observe',
+            )
+            await save(path.join(root, 'reconciliation.json'), {
+              stillUnknown,
+              accepted,
+            })
+          }
         }
         reports.push({
           scenario,
@@ -304,6 +345,7 @@ try {
           recoveryExecutions: after.recoveries.length,
           secondReopenReusedRecovery: true,
           recoveryHostOffline: true,
+          collectionHostOffline: !rejected,
         })
         console.log(`${scenario}: passed`)
       } finally {

@@ -88,6 +88,13 @@ mod fixture {
     }
 
     pub async fn run() {
+        // A failed protocol assertion in a connection task must fail the whole
+        // fixture, rather than looking like an ordinary dropped connection.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            default_hook(info);
+            std::process::exit(101);
+        }));
         let root = PathBuf::from(std::env::args().nth(1).expect("fixture directory"));
         fs::create_dir_all(&root).unwrap();
         let socket = root.join("ahp.sock");
@@ -193,7 +200,6 @@ mod fixture {
                                         "origin":{"clientId":client_id,"clientSeq":p["clientSeq"]},"action":action}}),
                                     );
                                 }
-                                "session/activeClientSet" => {}
                                 other => panic!("unexpected fixture mutation: {other}"),
                             }
                             Value::Null

@@ -9,8 +9,8 @@ Existing `ahp submit/watch/result` commands and saved-chat targets are unchanged
 agent-delegation action <prepare|start|recover|reconcile|result> <store-directory> <request.json>
 ```
 
-Each command prints one JSON value. Exit 0 includes an uncertain outcome; exit 2
-means invalid identity, corrupt/missing storage, or invalid configuration. The
+Each command prints one JSON value. Exit 0 includes uncertain and rejected outcomes;
+exit 2 means an invalid request, identity conflict, or unavailable/corrupt storage. The
 host owns authorization to the private store. References are addresses within
 that store, not bearer credentials. The CLI is not a multi-user service.
 
@@ -49,6 +49,10 @@ The route config uses the existing AHP fields `cli`, `profile`, `instanceId`,
 be absent/null and `requiredSkills` empty for this acceptance-returning slice.
 The config path and its later contents are not used for an existing action.
 Target is a stable caller label, not a second lookup into a target registry.
+`config` may be `null` when the host has no route for that label. Unsupported
+capabilities, absent/unreadable route files, and invalid route configurations
+produce a durable rejection at this action's key, before any dispatch claim.
+They do not prevent a sibling's accepted result from being returned.
 
 Recover (offline; returns every expected key):
 
@@ -66,8 +70,23 @@ Start returns the corresponding single-key outcome. A valid manifest with a key
 never started returns `{"status":"not-recorded"}`. If the original owner closes
 its claim after failed preflight, before either mutation, the outcome is
 `{"status":"not-dispatched","action":<reference>,"reason":"The original owner closed before dispatch after preflight failed."}`.
-This is a closed action, not authorization to reuse that address. These four
-statuses (`accepted`, `uncertain`, `not-recorded`, `not-dispatched`) are exhaustive.
+This is a closed action, not authorization to reuse that address. A rejected
+route returns, for example:
+
+```json
+{"status":"rejected","action":{"version":1,"operation":"<hash>","key":"neon","kind":"start"},"code":"unsupported-capability","reason":"start requires an independently owned skill service; plugin routes are unsupported in this controlled slice"}
+```
+
+Rejection codes are `unsupported-capability` and `invalid-route`. Rejection is
+stored with the original logical request and its digest, without an owner,
+session, or turn. Repeated start, recover, and reconcile return the saved
+rejection even if the route is later changed or removed. A deliberate new action
+needs a new address; changing the prompt, target label, kind, or original input
+at an existing address remains a fatal conflict. Failed storage publication never
+returns an uncommitted rejection.
+
+These five statuses (`accepted`, `uncertain`, `not-recorded`, `not-dispatched`,
+`rejected`) are exhaustive.
 No command automatically retries a recorded action, including a prepared action
 whose owner died. A claim whose owner may still advance remains uncertain even
 before a mutation intent has been recorded.
@@ -119,6 +138,10 @@ file. The manifest includes the action map; the server can inspect it to assert
 that each mutation is preceded by a committed typed intent. The record contains
 no endpoint tokens. A storage lock releases on crash, but cannot recreate an
 action's single dispatch claim.
+
+Checkpoints flush the file and publish it atomically. Directory flushing is
+implemented on Unix; Windows power-loss durability is not qualified by this
+slice. The acceptance tests exercise process interruption and recovery.
 
 Reconcile and result resolve references without the original Glade call, so later
 tool calls can collect Fable independently. The host controls access to the store.
