@@ -873,6 +873,115 @@ async fn new_receipt_refuses_active_or_mismatched_chats_and_a_live_prior_operato
     );
 }
 
+// Namespace rejection must happen before even discovery. A successful fake
+// inventory would otherwise allow an absent predecessor sidecar to be occupied.
+async fn reject_new_receipt_without_discovery(f: &Fixture, prior: &Path, destination: &Path) {
+    fs::write(
+        f.dir.join("test editor"),
+        "#!/bin/sh\nprintf called > \"$FIXTURE/discovery-called\"\nexit 1\n",
+    )
+    .unwrap();
+    let output = timeout(
+        Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_agent-delegation"))
+            .args(["ahp", "new-receipt"])
+            .arg(f.dir.join("config"))
+            .arg(prior)
+            .arg(destination)
+            .env("FIXTURE", &f.dir)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("new receipt and predecessor must have separate receipt and sidecar paths")
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!f.dir.join("discovery-called").exists());
+}
+
+#[tokio::test]
+async fn new_receipt_reserves_absent_predecessor_sidecars_even_through_parent_aliases() {
+    for suffix in [
+        ".connection.json",
+        ".status.json",
+        ".chat.json",
+        ".inspect.json",
+        ".lock",
+    ] {
+        for aliased_parent in [false, true] {
+            let f = Fixture::new();
+            f.seed_preserved_outputs();
+            let reserved = f.dir.join(format!("receipt{suffix}"));
+            if reserved.exists() {
+                fs::remove_file(&reserved).unwrap();
+            }
+            let paths: Vec<_> = [
+                "config",
+                "receipt",
+                "receipt.connection.json",
+                "receipt.status.json",
+                "receipt.chat.json",
+                "receipt.inspect.json",
+                "receipt.lock",
+                "results/exact-turn.json",
+            ]
+            .into_iter()
+            .map(|name| f.dir.join(name))
+            .collect();
+            let before: Vec<_> = paths.iter().map(|path| fs::read(path).ok()).collect();
+            let destination = if aliased_parent {
+                let alias = f.dir.join("parent-alias");
+                std::os::unix::fs::symlink(&f.dir, &alias).unwrap();
+                alias.join(reserved.file_name().unwrap())
+            } else {
+                reserved.clone()
+            };
+            reject_new_receipt_without_discovery(&f, &f.dir.join("receipt"), &destination).await;
+            assert!(!reserved.exists());
+            assert!(!PathBuf::from(format!("{}.connection.json", reserved.display())).exists());
+            assert!(!PathBuf::from(format!("{}.lock", reserved.display())).exists());
+            assert_eq!(
+                paths
+                    .iter()
+                    .map(|path| fs::read(path).ok())
+                    .collect::<Vec<_>>(),
+                before
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_receipt_sidecars_cannot_overlap_the_predecessor_receipt() {
+    for suffix in [
+        ".connection.json",
+        ".status.json",
+        ".chat.json",
+        ".inspect.json",
+        ".lock",
+    ] {
+        let f = Fixture::new();
+        f.seed_preserved_outputs();
+        let before = f.preserved_bytes();
+        let prior = f.dir.join(format!("next-receipt{suffix}"));
+        let prior_bytes = fs::read(f.dir.join("receipt")).unwrap();
+        fs::write(&prior, &prior_bytes).unwrap();
+        let alias = f.dir.join("parent-alias");
+        std::os::unix::fs::symlink(&f.dir, &alias).unwrap();
+        reject_new_receipt_without_discovery(&f, &prior, &alias.join("next-receipt")).await;
+        assert_eq!(fs::read(&prior).unwrap(), prior_bytes);
+        assert_eq!(f.preserved_bytes(), before);
+        assert!(!f.dir.join("next-receipt").exists());
+        assert!(!PathBuf::from(format!("{}.lock", prior.display())).exists());
+    }
+}
+
 #[tokio::test]
 async fn explicit_reconnect_preserves_original_files_and_check_never_rebinds_silently() {
     let f = Fixture::named();

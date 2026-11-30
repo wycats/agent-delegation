@@ -148,6 +148,27 @@ async fn new_receipt(
         .canonicalize()
         .map_err(|_| "new receipt directory unavailable")?;
     let destination = parent.join(absolute.file_name().ok_or("invalid new receipt path")?);
+    // `path` is canonical from run(), and the destination's parent is now
+    // canonical too. Reserve both receipts' artifact names even when those
+    // files do not yet exist, including through an aliased parent directory.
+    let owned_paths = |receipt: &Path| {
+        [
+            "",
+            ".connection.json",
+            ".status.json",
+            ".chat.json",
+            ".inspect.json",
+            ".lock",
+        ]
+        .map(|suffix| sidecar(receipt, suffix))
+    };
+    let previous_paths = owned_paths(path);
+    if owned_paths(&destination)
+        .iter()
+        .any(|candidate| previous_paths.contains(candidate))
+    {
+        return Err("new receipt and predecessor must have separate receipt and sidecar paths");
+    }
     if destination.exists()
         || [
             ".connection.json",
