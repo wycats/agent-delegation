@@ -163,16 +163,30 @@ Reconcile (read-only toward AHP; it may commit newly verified evidence locally):
 Status takes the same reference and reads the local journal and owner health:
 
 ```json
-{"submission":{"status":"accepted","action":{"version":1,"operation":"<hash>","key":"fable","kind":"start"},"assignment":{"version":1,"operation":"<hash>","key":"fable","kind":"start"}},"owner":{"state":"running","connected":true,"skills":"serving","pid":123,"updatedAt":"2026-11-30T00:00:00Z","detail":null,"resourceReads":3,"lastResourceReadAt":"2026-11-30T00:00:00Z"},"observation":{"state":"active","turnId":"exact-turn","terminalState":null,"pendingApprovals":0,"inputNeeded":false}}
+{"submission":{"status":"accepted","action":{"version":1,"operation":"<hash>","key":"fable","kind":"start"},"assignment":{"version":1,"operation":"<hash>","key":"fable","kind":"start"}},"owner":{"state":"running","connected":true,"transportConnected":true,"skills":"serving","pid":123,"updatedAt":"2026-11-30T00:00:00Z","detail":null,"resourceReads":3,"lastResourceReadAt":"2026-11-30T00:00:00Z"},"provider":{"state":"unknown","reason":"no-provider-health-signal"},"observation":{"state":"active","source":"host-snapshot","observedAt":"2026-11-30T00:00:00Z","lastChangedAt":"2026-11-29T23:59:00Z","turnId":"exact-turn","terminalState":null,"pendingApprovals":0,"inputNeeded":false}}
 ```
 
 Owner state is `running`, `stopped` after terminal/refusal, `needs-recovery` when
 a managed nonterminal owner is gone, or `not-managed` for the old synchronous
 path. Liveness comes from the lifetime lock, never a saved PID. A disconnected
-but still running owner reports `connected:false`, `skills:"unavailable"` when
+but still running owner reports `transportConnected:false`, `skills:"unavailable"` when
 skills were required, and an unknown observation. A dead owner's stale health
 cannot claim it still serves skills. Accepted work remains accepted regardless
 of owner health. `skills` is `not-required` for routes without a plugin.
+
+The native `connected` field is a compatibility alias for `transportConnected`;
+the Glade tool omits that alias. Both describe only the outer AHP transport.
+Available skill service and a cached active snapshot do not establish inner
+provider health. `provider` therefore reports `unknown` with
+`reason:"no-provider-health-signal"`. Status makes no diagnostic request that
+could start or reconfigure the shared provider.
+
+`owner.updatedAt` is the local publication heartbeat. Exact-turn evidence has
+its own source (`host-snapshot` or `retained-result`), `observedAt`, and
+`lastChangedAt`. Repeated identical snapshots advance observation time without
+advancing content-change time. Older health files have null evidence timestamps.
+A separately retained terminal result receives null timestamps unless it matches
+the owner's sampled exact-turn evidence; an active sample's time is not borrowed.
 
 Observation state is `active`, `terminal`, or `unknown`. `pendingApprovals` is
 the count of `toolConfirmation` entries for the exact chat and turn;

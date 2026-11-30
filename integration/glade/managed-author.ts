@@ -30,7 +30,7 @@ export function managedReviewTools(
 ): ProductTool[] {
   async function inspect(input: unknown) {
     const status = await delegation.status(actionInput.parse(input).action)
-    const { pid: _pid, ...owner } = status.owner
+    const { pid: _pid, connected: _connected, ...owner } = status.owner
     return outcome({ ...status, owner })
   }
   async function collect(input: unknown) {
@@ -77,7 +77,7 @@ export function managedReviewTools(
         type: 'function',
         name: 'inspect_review',
         description:
-          'Read the review owner’s latest saved observation, timestamped by owner.updatedAt, without taking over its conversation or skill service. This does not make a fresh remote query.',
+          'Read saved transport, skill-service, and exact-turn evidence without taking over or making a fresh remote query. owner.state concerns the local service process; owner.updatedAt is only local publication. observation.observedAt is the last matching turn snapshot and lastChangedAt is its last content change. An active snapshot or connected transport does not prove inference is running. Provider health stays unknown without a direct signal.',
         inputSchema: inputSchema(actionInput),
       },
       executionMode: 'parallel',

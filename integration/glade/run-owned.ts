@@ -22,6 +22,7 @@ assert.ok(
     'bad-evidence',
     'health-write-failure',
     'reconnect',
+    'provider-failed',
   ].includes(scenario),
 )
 assert.ok(
@@ -390,7 +391,7 @@ async function acceptance() {
     const status = await native.status(first.action)
     assert.deepEqual(status.owner.setupFailure, expectedSetupFailure)
     assert.equal(status.owner.state, 'stopped')
-    assert.equal(status.owner.connected, false)
+    assert.equal(status.owner.transportConnected, false)
     assert.equal(status.owner.skills, 'unavailable')
     const wire = await rows(path.join(ahp, 'wire.jsonl'))
     const creates = scenario === 'create-session-refused' ? 0 : 1
@@ -593,12 +594,12 @@ async function acceptance() {
       (value) =>
         value.owner.state ===
           (scenario === 'owner-killed' ? 'needs-recovery' : 'running') &&
-        !value.owner.connected &&
+        !value.owner.transportConnected &&
         value.owner.skills === 'unavailable',
     )
     assert.equal(failed.submission.status, 'accepted')
     assert.equal(failed.owner.skills, 'unavailable')
-    assert.equal(failed.owner.connected, false)
+    assert.equal(failed.owner.transportConnected, false)
     await save(path.join(root, 'caller-input.json'), {
       target: 'work-fable',
       prompts: {
@@ -650,6 +651,53 @@ async function acceptance() {
   const firstCreate = (await rows(path.join(ahp, 'wire.jsonl'))).find(
     (e) => e.kind === 'createSession',
   )
+  let providerBefore: Awaited<ReturnType<typeof native.status>> | undefined
+  if (scenario === 'provider-failed') {
+    await fs.writeFile(
+      path.join(ahp, 'progress-review-1'),
+      'I read the example; the review is still in progress.',
+    )
+    providerBefore = await wait(
+      'partial turn content is observed before the inner provider fails',
+      () => native.status(first.action),
+      (status) =>
+        status.observation.source === 'host-snapshot' &&
+        status.observation.lastChangedAt !== null &&
+        status.observation.lastChangedAt !==
+          status1.observation.lastChangedAt,
+    )
+    await fs.writeFile(path.join(ahp, 'provider-failed-review-1'), '')
+    // Even with all completion prerequisites, the failed provider cannot
+    // produce a result. The outer host deliberately keeps its active snapshot.
+    await fs.writeFile(path.join(ahp, 'finish-review-1'), '')
+    const repeated = await wait(
+      'outer host keeps publishing the unchanged active turn',
+      () => native.status(first.action),
+      (status) =>
+        status.observation.observedAt !==
+        providerBefore!.observation.observedAt,
+    )
+    assert.deepEqual(repeated.submission, providerBefore.submission)
+    assert.equal(repeated.owner.transportConnected, true)
+    assert.equal(repeated.owner.skills, 'serving')
+    assert.equal(
+      repeated.observation.lastChangedAt,
+      providerBefore.observation.lastChangedAt,
+    )
+    assert.deepEqual(repeated.provider, {
+      state: 'unknown',
+      reason: 'no-provider-health-signal',
+    })
+    await save(path.join(root, 'caller-input.json'), {
+      target: 'work-fable',
+      prompts: {
+        first: 'Apply late-rule to the first example.',
+        second: 'Apply late-rule to the second example.',
+      },
+      expectedLastChangedAt: providerBefore.observation.lastChangedAt,
+    })
+    await child('inspect-provider-unknown')
+  }
   if (scenario === 'bad-evidence') {
     await fs.writeFile(path.join(ahp, 'bad-model-review-1'), '')
     const degraded = await wait(
@@ -662,7 +710,7 @@ async function acceptance() {
     )
     assert.equal(degraded.owner.pid, status1.owner.pid)
     assert.equal(degraded.submission.status, 'accepted')
-    assert.equal(degraded.owner.connected, true)
+    assert.equal(degraded.owner.transportConnected, true)
     assert.equal(degraded.observation.pendingApprovals, null)
     assert.equal(degraded.observation.inputNeeded, null)
     await save(path.join(root, 'fault-probe.json'), { scenario, degraded })
@@ -733,7 +781,8 @@ async function acceptance() {
     const healthy = await wait(
       'reconnected owner reports skill service',
       () => native.status(first.action),
-      (state) => state.owner.connected && state.owner.skills === 'serving',
+      (state) =>
+        state.owner.transportConnected && state.owner.skills === 'serving',
     )
     assert.equal(healthy.owner.pid, status1.owner.pid)
     await save(path.join(root, 'fault-probe.json'), {
@@ -758,6 +807,62 @@ async function acceptance() {
     firstRead.find((e) => e.kind === 'response' && e.phase === 'late').body,
     skill1,
   )
+  if (scenario === 'provider-failed') {
+    const afterRead = await wait(
+      'outer host observes the same turn after a successful late skill read',
+      () => native.status(first.action),
+      (status) =>
+        status.owner.resourceReads > providerBefore!.owner.resourceReads &&
+        status.observation.observedAt !==
+          providerBefore!.observation.observedAt,
+    )
+    assert.equal(afterRead.owner.transportConnected, true)
+    assert.equal(afterRead.owner.skills, 'serving')
+    assert.equal(afterRead.observation.state, 'active')
+    assert.equal(afterRead.observation.source, 'host-snapshot')
+    assert.equal(
+      afterRead.observation.lastChangedAt,
+      providerBefore!.observation.lastChangedAt,
+    )
+    assert.deepEqual(afterRead.provider, {
+      state: 'unknown',
+      reason: 'no-provider-health-signal',
+    })
+    assert.deepEqual(afterRead.submission, providerBefore!.submission)
+    assert.equal((await native.result(first.assignment)).status, 'unknown')
+    assert.deepEqual(await native.reconcile(first.action), first)
+    assert.equal((await native.result(first.assignment)).status, 'unknown')
+    await child('inspect-provider-unknown-again')
+    const inspections = (await rows(path.join(root, 'tool-results.jsonl')))
+      .filter((tool) => tool.phase.startsWith('inspect-provider-unknown'))
+      .map((tool) => tool.result.output.value)
+    assert.equal(inspections.length, 2)
+    assert.notEqual(
+      inspections[0].observation.observedAt,
+      inspections[1].observation.observedAt,
+    )
+    assert.equal(
+      inspections[0].observation.lastChangedAt,
+      inspections[1].observation.lastChangedAt,
+    )
+    const wire = await rows(path.join(ahp, 'wire.jsonl'))
+    assert.equal(wire.filter((e) => e.kind === 'createSession').length, 1)
+    assert.equal(wire.filter((e) => e.kind === 'turnStarted').length, 1)
+    await save(path.join(root, 'provider-failure-evidence.json'), {
+      failureInjected: 'inner-provider-stopped-with-cached-active-turn',
+      providerBefore,
+      afterRead,
+      inspections,
+      skillReadAfterFailure: true,
+      acceptedReferencePreserved: true,
+      terminalResultAbsent: true,
+      promptsSent: 1,
+    })
+    // Restore only the controlled provider before the ordinary completion
+    // trace. No owner replacement, conversation adoption, or prompt is sent.
+    await fs.unlink(path.join(ahp, 'finish-review-1'))
+    await fs.unlink(path.join(ahp, 'provider-failed-review-1'))
+  }
   if (scenario === 'bad-evidence')
     await fs.unlink(path.join(ahp, 'bad-model-review-1'))
   if (scenario === 'health-write-failure') {
@@ -964,6 +1069,7 @@ async function acceptance() {
     callersExited: true,
     callerProcessGroupKilled: scenario === 'caller-killed' || midLaunch,
     startRecoveredThroughGlade: midLaunch,
+    providerFailureKeptUnknown: scenario === 'provider-failed',
     pendingApprovalVisibleThroughGlade: true,
     pendingApprovalSource:
       'Explicitly injected host-restriction case despite requested full approval',

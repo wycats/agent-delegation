@@ -43,7 +43,9 @@ export interface AssignmentStatus {
   submission: Submission
   owner: {
     state: 'running' | 'stopped' | 'needs-recovery' | 'not-managed'
+    /** Native compatibility alias for transportConnected, not provider health. */
     connected: boolean
+    transportConnected: boolean
     skills: 'serving' | 'not-required' | 'unavailable'
     pid: number | null
     updatedAt: string | null
@@ -52,8 +54,15 @@ export interface AssignmentStatus {
     lastResourceReadAt: string | null
     setupFailure?: SetupFailure | null
   }
+  provider: {
+    state: 'unknown'
+    reason: 'no-provider-health-signal'
+  }
   observation: {
     state: 'active' | 'terminal' | 'unknown'
+    source: 'host-snapshot' | 'retained-result' | null
+    observedAt: string | null
+    lastChangedAt: string | null
     turnId: string | null
     terminalState: 'complete' | 'error' | 'cancelled' | null
     pendingApprovals: number | null
@@ -169,6 +178,10 @@ function validateResponse(verb: string, value: unknown): void {
         invalid('response.owner.state is unsupported')
       if (typeof owner.connected !== 'boolean')
         invalid('response.owner.connected must be boolean')
+      if (typeof owner.transportConnected !== 'boolean')
+        invalid('response.owner.transportConnected must be boolean')
+      if (owner.connected !== owner.transportConnected)
+        invalid('response.owner.connected differs from transportConnected')
       if (
         !['serving', 'not-required', 'unavailable'].includes(
           owner.skills as string,
@@ -223,7 +236,26 @@ function validateResponse(verb: string, value: unknown): void {
         )
           invalid('response.owner.setupFailure.rpcCode is invalid')
       }
+      const provider = object(response.provider, 'response.provider')
+      if (
+        Object.keys(provider).some(
+          (key) => !['state', 'reason'].includes(key),
+        ) ||
+        provider.state !== 'unknown' ||
+        provider.reason !== 'no-provider-health-signal'
+      )
+        invalid('response.provider has an unsupported health claim')
       const observation = object(response.observation, 'response.observation')
+      if (
+        observation.source !== null &&
+        !['host-snapshot', 'retained-result'].includes(
+          observation.source as string,
+        )
+      )
+        invalid('response.observation.source is unsupported')
+      for (const key of ['observedAt', 'lastChangedAt'])
+        if (observation[key] !== null)
+          text(observation[key], 'response.observation.' + key)
       if (
         observation.pendingApprovals !== null &&
         (!Number.isSafeInteger(observation.pendingApprovals) ||

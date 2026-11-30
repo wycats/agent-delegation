@@ -73,11 +73,29 @@ it yet. Inspection and reconciliation can read that address without launching
 anything. Collection returns any unresolved or refused submission learned while
 checking an unavailable result, instead of reducing it to a generic wait.
 
-`inspect_review` reads the owner's saved observation; `owner.updatedAt` says when
-the owner last wrote it. Inspection itself does not query the editor. Collection
-can make a read-only remote observation when no terminal result is retained yet.
+`inspect_review` separates three kinds of evidence. `owner.transportConnected`
+reports the connection to the outer AHP host, and `owner.skills` reports whether
+the owner can serve skills. Neither establishes that the inner model provider is
+available or currently doing inference. The provider is explicitly
+`{ state: "unknown", reason: "no-provider-health-signal" }` because these AHP
+observations expose no direct provider-health signal. The Glade result omits the
+native compatibility alias `owner.connected`.
+
+`observation.state: "active"` means the host snapshot contains the exact active
+turn. A host can continue returning that snapshot after its inner provider fails.
+`observation.observedAt` records the last matching turn snapshot the owner read;
+`lastChangedAt` records when it last saw different exact-turn content. Repeated
+snapshots can advance the first time while leaving the second unchanged.
+`observation.source` distinguishes `host-snapshot` from `retained-result`.
+Unknown timestamps are `null`, including old owner records without this evidence
+and retained results that do not match the owner's last sampled turn.
+
+`owner.state` describes the local service process, and `owner.updatedAt` is only
+the local status-publication time. It is not a turn progress timestamp.
+Inspection reads saved evidence without querying the editor;
+collection can make a read-only remote observation when no result is retained.
 An owner reconnecting to the editor reports `state: "running"`,
-`connected: false`, and `skills: "unavailable"`; a dead owner reports
+`transportConnected: false`, and `skills: "unavailable"`; a dead owner reports
 `state: "needs-recovery"`. Neither result is remote cancellation or permission to
 resubmit. Pending approvals remain visible without moving the original ownership.
 These tools can observe and collect work after an owner dies, but they do not
@@ -144,6 +162,7 @@ node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence uncer
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence bad-evidence
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence health-write-failure
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence reconnect
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence provider-failed
 ```
 
 Two real Glade caller processes use the same model in distinct remote
@@ -190,6 +209,15 @@ observation with unknown approval fields while the service stays available.
 Health publication failure emits a bounded diagnostic and continues serving.
 Reconnect keeps the original client identity and subscriptions; it does not
 create another session or adopt one.
+
+`provider-failed` first observes partial response content, then stops the
+controlled inner provider while keeping the outer host and cached active turn
+available. Two actual Glade inspections see advancing observation times but the
+same content-change time, explicit unknown provider health, and the original
+accepted reference. A successful late skill read proves the service remains
+usable while the provider cannot finish. Reconciliation and reopening do not
+send another prompt. Restoring the controlled provider lets the ordinary trace
+retain the exact result; this fixture does not claim to recover a real provider.
 
 Exact-turn identity remains required during reconciliation. A replay that
 replaces the original turn ID remains uncertain even when its prompt matches;

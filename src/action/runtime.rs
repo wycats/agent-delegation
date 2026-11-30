@@ -26,8 +26,25 @@ struct Health {
     detail: Option<String>,
     #[serde(default)]
     setup_failure: Option<backend::SetupDiagnostic>,
+    // These describe validated turn evidence, independently of save's owner
+    // heartbeat. Old health files have no such evidence timestamps.
+    #[serde(default)]
+    observed_at: Option<String>,
+    #[serde(default)]
+    last_changed_at: Option<String>,
+    #[serde(default)]
+    observed_turn_digest: Option<String>,
 }
 impl Health {
+    fn observe_turn(&mut self, turn: &Value, at: String) -> Result<()> {
+        let digest = turn_digest(turn)?;
+        if self.observed_turn_digest.as_ref() != Some(&digest) {
+            self.last_changed_at = Some(at.clone());
+        }
+        self.observed_at = Some(at);
+        self.observed_turn_digest = Some(digest);
+        Ok(())
+    }
     fn sample(&mut self, backend: &Ahp) {
         self.resource_reads = backend.resource_reads;
         self.last_resource_read_at = backend.last_resource_read.clone();
@@ -55,6 +72,15 @@ impl Health {
         self.input_needed = None;
         self.detail = Some(detail.into());
     }
+}
+
+fn turn_digest(turn: &Value) -> Result<String> {
+    // serde_json's object maps have stable key ordering. Hash only the exact
+    // turn, never its snapshot envelope (fromSeq), local heartbeat or read time.
+    // A changed turn is evidence of change, not proof of current model health.
+    serde_json::to_vec(turn)
+        .map(|bytes| hash(&bytes))
+        .map_err(|_| "cannot encode observed turn".into())
 }
 
 fn expected(req: &Start) -> ExpectedStart {
@@ -324,7 +350,9 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
                     health.observed = turn.is_some();
                     health.detail = backend.skill_readiness_detail().map(str::to_owned);
                     if let Some(turn) = turn {
-                        match commit_evidence(store, &reference, &turn) {
+                        match commit_evidence(store, &reference, &turn).and_then(|()| {
+                            health.observe_turn(&turn, chrono::Utc::now().to_rfc3339())
+                        }) {
                             Ok(()) if matches!(turn["state"].as_str(), Some("complete" | "error" | "cancelled")) => continue,
                             Ok(()) => (),
                             Err(_) => {
@@ -418,11 +446,22 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
     };
     let live = health.as_ref().filter(|_| connected && terminal.is_none());
     let observed = live.filter(|h| h.observed);
+    // A result may have been retained by a separate reconciler. Never attach
+    // the last active snapshot's timestamp to a different terminal result.
+    let sampled = health.as_ref().filter(|h| {
+        h.observed_turn_digest.is_some()
+            && terminal.is_none_or(|turn| {
+                turn_digest(turn).ok().as_ref() == h.observed_turn_digest.as_ref()
+            })
+    });
     let stale_detail = "Owner service is no longer running; the recorded assignment is unchanged.";
     Ok(json!({
         "submission":record.outcome(&reference.key),
         "owner":{
+            // connected remains a compatibility alias for outer AHP transport
+            // connectivity. Neither name establishes provider availability.
             "state":state, "connected":connected && terminal.is_none(),
+            "transportConnected":connected && terminal.is_none(),
             "skills":if !skill_required { "not-required" } else if live.is_some_and(|h| h.skills) { "serving" } else { "unavailable" },
             "pid":health.as_ref().map(|h|h.pid), "updatedAt":health.as_ref().map(|h|&h.updated_at),
             "detail":if state == "needs-recovery" { Some(stale_detail) } else { health.as_ref().and_then(|h|h.detail.as_deref()) },
@@ -430,8 +469,15 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "lastResourceReadAt":health.as_ref().and_then(|h|h.last_resource_read_at.as_ref()),
             "setupFailure":health.as_ref().and_then(|h|h.setup_failure.as_ref()),
         },
+        // AHP snapshots may outlive the inner provider. Available diagnostics
+        // can start/reconfigure that shared runtime, so observation must not use
+        // them as probes or infer health from a socket, skill read or quiet turn.
+        "provider":{"state":"unknown", "reason":"no-provider-health-signal"},
         "observation":{
             "state":if terminal.is_some() { "terminal" } else if live.is_some_and(|h|h.observed) { "active" } else { "unknown" },
+            "source":if terminal.is_some() { Some("retained-result") } else if sampled.is_some() { Some("host-snapshot") } else { None },
+            "observedAt":sampled.and_then(|h|h.observed_at.as_ref()),
+            "lastChangedAt":sampled.and_then(|h|h.last_changed_at.as_ref()),
             "turnId":a.map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
             "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
             "inputNeeded":if terminal.is_some() { Some(false) } else { observed.and_then(|h|h.input_needed) },
@@ -486,17 +532,51 @@ mod tests {
             input_needed: Some(true),
             ..Default::default()
         };
+        health
+            .observe_turn(&active, "2026-11-30T20:00:00Z".into())
+            .unwrap();
         health.save(&store, &owner.reference).unwrap();
         let live = status(&store, &owner.reference).unwrap();
         assert_eq!(live["submission"]["status"], "accepted");
         assert_eq!(live["owner"]["state"], "running");
         assert_eq!(live["owner"]["skills"], "serving");
+        assert_eq!(live["owner"]["transportConnected"], true);
+        assert_eq!(live["provider"]["state"], "unknown");
+        assert_eq!(live["observation"]["source"], "host-snapshot");
+        assert_eq!(live["observation"]["lastChangedAt"], "2026-11-30T20:00:00Z");
         assert_eq!(live["observation"]["pendingApprovals"], 1);
+
+        // A response changed once. Subsequently a living outer host can return
+        // this same cached active turn even after its inner provider has died.
+        active["responseParts"] = json!([{"kind":"markdown", "content":"Partial answer"}]);
+        commit_evidence(&store, &owner.reference, &active).unwrap();
+        health
+            .observe_turn(&active, "2026-11-30T20:00:01Z".into())
+            .unwrap();
+        health.save(&store, &owner.reference).unwrap();
+        health
+            .observe_turn(&active, "2026-11-30T20:05:00Z".into())
+            .unwrap();
+        health.resource_reads += 1;
+        health.save(&store, &owner.reference).unwrap();
+        let cached = status(&store, &owner.reference).unwrap();
+        assert_eq!(cached["submission"], live["submission"]);
+        assert_eq!(cached["owner"]["connected"], true);
+        assert_eq!(cached["owner"]["transportConnected"], true);
+        assert_eq!(cached["owner"]["skills"], "serving");
+        assert_eq!(cached["provider"]["state"], "unknown");
+        assert_eq!(cached["observation"]["state"], "active");
+        assert_eq!(cached["observation"]["observedAt"], "2026-11-30T20:05:00Z");
+        assert_eq!(cached["observation"]["lastChangedAt"], "2026-11-30T20:00:01Z");
+        assert_ne!(cached["owner"]["updatedAt"], cached["observation"]["observedAt"]);
         health.observed = false;
         health.save(&store, &owner.reference).unwrap();
         let unknown = status(&store, &owner.reference).unwrap();
         assert_eq!(unknown["owner"]["skills"], "serving");
         assert_eq!(unknown["observation"]["state"], "unknown");
+        assert_eq!(unknown["observation"]["source"], "host-snapshot");
+        assert_eq!(unknown["observation"]["observedAt"], cached["observation"]["observedAt"]);
+        assert_eq!(unknown["observation"]["lastChangedAt"], cached["observation"]["lastChangedAt"]);
         assert!(unknown["observation"]["pendingApprovals"].is_null());
         assert!(unknown["observation"]["inputNeeded"].is_null());
         health.observed = true;
@@ -509,10 +589,12 @@ mod tests {
         assert_eq!(stopped["submission"]["status"], "accepted");
         assert_eq!(stopped["owner"]["state"], "needs-recovery");
         assert_eq!(stopped["owner"]["connected"], false);
+        assert_eq!(stopped["owner"]["transportConnected"], false);
+        assert_eq!(stopped["provider"]["state"], "unknown");
         assert_eq!(stopped["owner"]["skills"], "unavailable");
         assert_eq!(stopped["observation"]["state"], "unknown");
         assert!(stopped["observation"]["pendingApprovals"].is_null());
-        assert_eq!(stopped["owner"]["resourceReads"], 2);
+        assert_eq!(stopped["owner"]["resourceReads"], 3);
         drop(inspector);
         assert_eq!(
             launch(
@@ -533,10 +615,34 @@ mod tests {
         let retained = status(&store, &owner.reference).unwrap();
         assert_eq!(retained["owner"]["state"], "stopped");
         assert_eq!(retained["observation"]["state"], "terminal");
+        assert_eq!(retained["observation"]["source"], "retained-result");
+        // This terminal evidence arrived independently, after the owner's last
+        // active snapshot. Its observation time is not the active sample's time.
+        assert!(retained["observation"]["observedAt"].is_null());
+        assert!(retained["observation"]["lastChangedAt"].is_null());
         assert_eq!(
             result(&store, &owner.reference).unwrap()["turn"],
             terminal(&a)
         );
+    }
+
+    #[test]
+    fn legacy_health_does_not_invent_turn_observation_times() {
+        let mut legacy = serde_json::to_value(Health {
+            connected: true,
+            observed: true,
+            updated_at: "2026-11-30T20:00:00Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for key in ["observedAt", "lastChangedAt", "observedTurnDigest"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let health: Health = serde_json::from_value(legacy).unwrap();
+        assert!(health.observed);
+        assert!(health.observed_at.is_none());
+        assert!(health.last_changed_at.is_none());
+        assert!(health.observed_turn_digest.is_none());
     }
 
     #[tokio::test]

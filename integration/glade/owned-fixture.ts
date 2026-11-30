@@ -42,6 +42,8 @@ const first = [
   'offline-first',
   'inspect-unavailable',
   'inspect-degraded',
+  'inspect-provider-unknown',
+  'inspect-provider-unknown-again',
   'first-suspend',
   'first-mid-launch',
   'resume-first',
@@ -84,6 +86,7 @@ let callerInput: {
   expectedStartOutcome?: Submission['status']
   expectedSetupFailure?: SetupFailure
   expectedStartReason?: string
+  expectedLastChangedAt?: string
   legacyTools?: boolean
 } = {
   target: 'work-fable',
@@ -181,6 +184,12 @@ const stream: PiStreamFunction = (model, context, options) => {
   const inspections = results.filter((m) => m.toolName === 'inspect_review')
   const collected = results.filter((m) => m.toolName === 'collect_review')
   const reconciled = results.filter((m) => m.toolName === 'reconcile_review')
+  const providerInspection = phase.startsWith('inspect-provider-unknown')
+  const inspectionPhase =
+    phase === 'inspect-unavailable' ||
+    phase === 'inspect-degraded' ||
+    providerInspection
+  const inspectedNow = inspections.find((m) => m.toolCallId === phase)
   const userTexts = context.messages
     .filter((m) => m.role === 'user')
     .map((m) =>
@@ -251,10 +260,7 @@ const stream: PiStreamFunction = (model, context, options) => {
     }
     return createScriptedPiStream([step], () => {})(model, context, options)
   }
-  if (
-    (phase === 'inspect-unavailable' || phase === 'inspect-degraded') &&
-    inspections.length === 0
-  ) {
+  if (inspectionPhase && !inspectedNow) {
     assert.ok(started)
     step = {
       type: 'tools',
@@ -266,32 +272,52 @@ const stream: PiStreamFunction = (model, context, options) => {
         },
       ],
     }
-  } else if (
-    phase === 'inspect-unavailable' ||
-    phase === 'inspect-degraded'
-  ) {
-    const status = value(inspections.at(-1)!)
+  } else if (inspectionPhase) {
+    const status = value(inspectedNow!)
     assert.equal(status.submission.status, 'accepted')
+    assert.equal(Object.hasOwn(status.owner, 'connected'), false)
+    assert.deepEqual(status.provider, {
+      state: 'unknown',
+      reason: 'no-provider-health-signal',
+    })
     assert.equal(
       status.owner.state,
-      phase === 'inspect-degraded'
+      phase === 'inspect-degraded' || providerInspection
         ? 'running'
         : (callerInput.expectedUnavailableState ?? 'needs-recovery'),
     )
-    assert.equal(status.owner.connected, phase === 'inspect-degraded')
+    assert.equal(
+      status.owner.transportConnected,
+      phase === 'inspect-degraded' || providerInspection,
+    )
     assert.equal(
       status.owner.skills,
-      phase === 'inspect-degraded' ? 'serving' : 'unavailable',
+      phase === 'inspect-degraded' || providerInspection
+        ? 'serving'
+        : 'unavailable',
     )
     if (phase === 'inspect-degraded') {
       assert.equal(status.observation.state, 'unknown')
       assert.equal(status.observation.pendingApprovals, null)
       assert.equal(status.observation.inputNeeded, null)
     }
+    if (providerInspection) {
+      assert.equal(status.observation.state, 'active')
+      assert.equal(status.observation.source, 'host-snapshot')
+      assert.equal(
+        status.observation.lastChangedAt,
+        callerInput.expectedLastChangedAt,
+      )
+      assert.ok(
+        Date.parse(status.observation.observedAt) >
+          Date.parse(status.observation.lastChangedAt),
+      )
+    }
     step = {
       type: 'text',
-      text:
-        phase === 'inspect-degraded'
+      text: providerInspection
+        ? 'The host still reports the original turn as active, with no new turn content. Its skill service can answer requests; provider health and current inference remain unverified.'
+        : phase === 'inspect-degraded'
           ? 'The assignment remains accepted and skills are serving; its latest turn evidence is unverified.'
           : 'The assignment remains accepted; its skill service needs recovery.',
     }
@@ -427,7 +453,7 @@ const stream: PiStreamFunction = (model, context, options) => {
         )
         assert.equal(inspected.owner.state, 'stopped')
         assert.equal(inspected.owner.detail, own.reason)
-        assert.equal(inspected.owner.connected, false)
+        assert.equal(inspected.owner.transportConnected, false)
         assert.equal(inspected.owner.skills, 'unavailable')
       }
       if (requested > 0)
@@ -557,6 +583,8 @@ try {
       'offline-first',
       'inspect-unavailable',
       'inspect-degraded',
+      'inspect-provider-unknown',
+      'inspect-provider-unknown-again',
       'reconcile-first',
       'recover-first',
       'collect-recovered',

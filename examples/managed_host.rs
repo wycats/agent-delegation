@@ -107,12 +107,28 @@ mod fixture {
             } else {
                 s["turn"].clone()
             };
+            // A failed inner provider can leave the outer host serving an old
+            // active snapshot and resources. Do not expose a made-up provider
+            // diagnostic on AHP: the caller cannot infer its health from this.
+            let provider_failed = self
+                .root
+                .join(format!("provider-failed-{}", s["tag"].as_str().unwrap()))
+                .exists();
             let active = !turn.is_null()
-                && !(s["lateSkill"].is_string()
-                    && self
-                        .root
-                        .join(format!("finish-{}", s["tag"].as_str().unwrap()))
-                        .exists());
+                && (provider_failed
+                    || !(s["lateSkill"].is_string()
+                        && self
+                            .root
+                            .join(format!("finish-{}", s["tag"].as_str().unwrap()))
+                            .exists()));
+            if active {
+                let progress = self
+                    .root
+                    .join(format!("progress-{}", s["tag"].as_str().unwrap()));
+                if let Ok(text) = fs::read_to_string(progress) {
+                    turn["responseParts"] = json!([{"kind":"markdown","content":text}]);
+                }
+            }
             if !turn.is_null()
                 && self
                     .root

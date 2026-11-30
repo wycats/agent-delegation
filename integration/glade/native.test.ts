@@ -292,6 +292,7 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
       owner: {
         state: 'needs-recovery',
         connected: false,
+        transportConnected: false,
         skills: 'unavailable',
         pid: 123,
         updatedAt: '2026-11-30T00:00:00Z',
@@ -299,8 +300,12 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
         resourceReads: 1,
         lastResourceReadAt: '2026-11-30T00:00:00Z',
       },
+      provider: { state: 'unknown', reason: 'no-provider-health-signal' },
       observation: {
         state: 'unknown',
+        source: 'host-snapshot',
+        observedAt: '2026-11-30T00:00:00Z',
+        lastChangedAt: '2026-11-29T23:59:00Z',
         turnId: 'turn',
         terminalState: null,
         pendingApprovals: null,
@@ -404,12 +409,38 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
       },
       ...[
         { ...status, owner: { ...status.owner, connected: 'false' } },
+        {
+          ...status,
+          owner: { ...status.owner, transportConnected: 'false' },
+        },
+        { ...status, owner: { ...status.owner, transportConnected: true } },
         { ...status, owner: { ...status.owner, skills: 'available' } },
         { ...status, owner: { ...status.owner, resourceReads: -1 } },
         { ...status, observation: { ...status.observation, inputNeeded: 0 } },
         {
           ...status,
           observation: { ...status.observation, pendingApprovals: -1 },
+        },
+        { ...status, provider: { state: 'healthy', reason: 'connected' } },
+        {
+          ...status,
+          provider: { ...status.provider, available: true },
+        },
+        {
+          ...status,
+          provider: { state: 'unknown', reason: 'snapshot-is-active' },
+        },
+        {
+          ...status,
+          observation: { ...status.observation, source: 'provider-health' },
+        },
+        {
+          ...status,
+          observation: { ...status.observation, observedAt: 123 },
+        },
+        {
+          ...status,
+          observation: { ...status.observation, lastChangedAt: {} },
         },
       ].map((value) => ({ verb: 'status', value })),
       ...[

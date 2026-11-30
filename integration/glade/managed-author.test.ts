@@ -5,6 +5,65 @@ import { ZodError } from 'zod'
 import { managedReviewTools } from './managed-author.ts'
 import { NativeDelegation } from './native.ts'
 
+test('inspection separates connected transport from unknown provider health and unchanged turn evidence', async () => {
+  const reference = {
+    version: 1,
+    operation: 'saved',
+    key: 'review',
+    kind: 'start',
+  }
+  const status = {
+    submission: {
+      status: 'accepted',
+      action: reference,
+      assignment: reference,
+    },
+    owner: {
+      state: 'running',
+      connected: true,
+      transportConnected: true,
+      skills: 'serving',
+      pid: 123,
+      updatedAt: '2026-11-30T12:01:00Z',
+      detail: null,
+      resourceReads: 2,
+      lastResourceReadAt: '2026-11-30T12:00:30Z',
+    },
+    provider: { state: 'unknown', reason: 'no-provider-health-signal' },
+    observation: {
+      state: 'active',
+      source: 'host-snapshot',
+      observedAt: '2026-11-30T12:00:59Z',
+      lastChangedAt: '2026-11-30T12:00:00Z',
+      turnId: 'original-turn',
+      terminalState: null,
+      pendingApprovals: 0,
+      inputNeeded: false,
+    },
+  }
+  class SavedStatus extends NativeDelegation {
+    override async invoke<T>(): Promise<T> {
+      return status as T
+    }
+  }
+  const inspect = managedReviewTools(
+    new SavedStatus('/unused', '/unused', {}),
+  ).find((tool) => tool.declaration.name === 'inspect_review')!
+  const result = await inspect.execute(
+    { input: { action: reference } } as ProductToolInvocation,
+    undefined as never,
+  )
+  assert.equal(result.output.type, 'json')
+  const value = (result.output as { value: any }).value
+  assert.equal(Object.hasOwn(value.owner, 'connected'), false)
+  assert.equal(Object.hasOwn(value.owner, 'pid'), false)
+  assert.equal(value.owner.transportConnected, true)
+  assert.equal(value.owner.skills, 'serving')
+  assert.deepEqual(value.submission, status.submission)
+  assert.deepEqual(value.provider, status.provider)
+  assert.deepEqual(value.observation, status.observation)
+})
+
 test('model declarations give closed, complete reference schemas', () => {
   const tools = managedReviewTools(
     new NativeDelegation('/must/not/be/executed', '/unused', {}),
