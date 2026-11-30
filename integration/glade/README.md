@@ -80,6 +80,8 @@ journal error, so an accidental re-execution cannot masquerade as safe failure.
 `acceptance.json`, Glade operation records, native records, and `wire.jsonl` are
 retained as evidence. Full records contain fixture prompts only. The runner keeps
 its temporary evidence on failure as well as success.
+The summary distinguishes completed recovery, retained failed recovery, and
+ordinary completed-result reuse, with `null` when recovery or collection did not occur.
 
 ## Qualification limits
 

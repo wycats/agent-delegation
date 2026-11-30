@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { NativeDelegation } from './native.ts'
 
 const [gladeArg, evidenceArg] = process.argv.slice(2)
@@ -203,6 +204,9 @@ try {
           rejected ? 'initial' : 'crash',
           rejected ? scenario : 'recoverable',
         )
+        const initial = rejected
+          ? await read(path.join(root, 'initial.json'))
+          : null
         await stopHost(host)
         const wire = await rows(path.join(ahp, 'wire.jsonl'))
         const sends = wire.filter((event) => event.kind === 'turnStarted')
@@ -239,6 +243,11 @@ try {
           beforeCrash.fable.assignment.operation,
           'record.json',
         )
+        const native = new NativeDelegation(
+          binary,
+          path.join(root, 'store'),
+          {},
+        )
         if (scenario === 'missing')
           await fs.rename(record, `${record}.withheld`)
         if (scenario === 'corrupt') {
@@ -250,7 +259,34 @@ try {
           await fs.copyFile(record, `${record}.original`)
           saved.original.recordedInput.fable =
             'A different request at the same identity'
+          // Rust supplies the digest so this is an internally valid journal
+          // whose input differs from Glade's original, not a corrupt record.
+          const scratch = new NativeDelegation(
+            binary,
+            path.join(root, 'altered-input-store'),
+            {},
+          )
+          const prepared = await scratch.invoke<{
+            operation: string
+            keys: string[]
+          }>('prepare', { original: saved.original, keys: saved.keys })
+          assert.equal(
+            prepared.operation,
+            beforeCrash.fable.assignment.operation,
+          )
+          assert.deepEqual(prepared.keys, ['fable', 'neon'])
+          const altered = await read(
+            path.join(scratch.store, prepared.operation, 'record.json'),
+          )
+          saved.inputDigest = altered.inputDigest
           await save(record, saved)
+          const recovered = await native.recover(saved.original)
+          assert.deepEqual(recovered, beforeCrash)
+          await save(path.join(root, 'mismatch-validation.json'), {
+            original: saved.original,
+            inputDigest: saved.inputDigest,
+            recovered,
+          })
         }
         const variant = ['recoverable', 'interrupted-recovery'].includes(
           scenario,
@@ -263,12 +299,26 @@ try {
         const before = await read(path.join(root, 'reopen.json'))
         await child(root, 'reopen-again', variant)
         const after = await read(path.join(root, 'reopen-again.json'))
-        assert.deepEqual(after.recoveryRecords, before.recoveryRecords)
-        assert.deepEqual(
+        const recoveryRecordsUnchanged = isDeepStrictEqual(
+          after.recoveryRecords,
+          before.recoveryRecords,
+        )
+        const recoveryExecutionsUnchanged = isDeepStrictEqual(
           after.recoveries,
           before.recoveries,
-          'Second reopening must reuse committed recovery',
         )
+        const ordinaryResultUnchanged = isDeepStrictEqual(
+          after.original,
+          before.original,
+        )
+        assert.ok(recoveryRecordsUnchanged)
+        assert.ok(
+          recoveryExecutionsUnchanged,
+          'Second reopening must not run recovery again',
+        )
+        assert.ok(ordinaryResultUnchanged)
+        assert.equal(after.ordinaryExecutions, before.ordinaryExecutions)
+        assert.equal(after.collections, before.collections)
         assert.equal(after.ordinaryExecutions, 1)
         assert.equal(
           after.collections,
@@ -283,11 +333,6 @@ try {
           assert.equal(
             after.recoveries.length,
             rejected ? 0 : scenario === 'interrupted-recovery' ? 2 : 1,
-          )
-          const native = new NativeDelegation(
-            binary,
-            path.join(root, 'store'),
-            {},
           )
           const original = (await rows(path.join(root, 'executions.jsonl')))[0]
             .original
@@ -325,7 +370,32 @@ try {
             assert.equal(stillUnknown.status, 'uncertain')
             await fs.writeFile(path.join(ahp, 'reveal-neon'), '')
             const accepted = await native.reconcile(beforeCrash.neon.action)
-            assert.equal(accepted.status, 'accepted')
+            assert.ok(
+              accepted.status === 'accepted',
+              'The revealed Neon turn must reconcile to an accepted assignment',
+            )
+            const exact = await native.result(accepted.assignment)
+            assert.ok(
+              exact.status === 'terminal',
+              'The reconciled Neon assignment must retain its terminal result',
+            )
+            const sent = sends.find(
+              (event) => event.model.id === 'fixture-neon',
+            )
+            assert.ok(sent)
+            assert.deepEqual(exact.assignment, accepted.assignment)
+            assert.equal(exact.turnId, sent.turnId)
+            assert.equal(exact.turn.id, sent.turnId)
+            assert.equal(exact.turn.state, 'complete')
+            assert.equal(exact.chat, sent.chat)
+            assert.equal(exact.turn.message.text, sent.prompt)
+            assert.deepEqual(exact.turn.message.model, sent.model)
+            assert.deepEqual(exact.turn.responseParts, [
+              {
+                kind: 'markdown',
+                content: 'Neon: the lost acknowledgement was reconciled.',
+              },
+            ])
             assert.deepEqual(
               await rows(path.join(ahp, 'wire.jsonl')),
               wire,
@@ -334,18 +404,43 @@ try {
             await save(path.join(root, 'reconciliation.json'), {
               stillUnknown,
               accepted,
+              exact,
             })
           }
         }
+        const completedRecoveries = after.recoveryRecords.filter(
+          (record: { status: string }) => record.status === 'completed',
+        ).length
+        const failedRecoveries = after.recoveryRecords.filter(
+          (record: { status: string }) => record.status === 'failed',
+        ).length
         reports.push({
           scenario,
           promptsSent: sends.length,
           ordinaryExecutions: after.ordinaryExecutions,
           collections: after.collections,
           recoveryExecutions: after.recoveries.length,
-          secondReopenReusedRecovery: true,
-          recoveryHostOffline: true,
-          collectionHostOffline: !rejected,
+          completedRecoveries,
+          failedRecoveries,
+          secondReopenReusedCompletedRecovery:
+            completedRecoveries > 0
+              ? recoveryRecordsUnchanged && recoveryExecutionsUnchanged
+              : null,
+          secondReopenReusedFailedRecovery:
+            failedRecoveries > 0
+              ? recoveryRecordsUnchanged && recoveryExecutionsUnchanged
+              : null,
+          secondReopenReusedOrdinaryResult:
+            after.original.status === 'completed'
+              ? ordinaryResultUnchanged &&
+                after.ordinaryExecutions === before.ordinaryExecutions
+              : null,
+          recoveryHostOffline:
+            after.recoveries.length > 0
+              ? (initial?.recoveries.length ?? 0) === 0
+              : null,
+          collectionHostOffline:
+            after.collections > 0 ? (initial?.collections ?? 0) === 0 : null,
         })
         console.log(`${scenario}: passed`)
       } finally {

@@ -35,6 +35,10 @@ export interface TerminalResult {
   turn: {
     id: string
     state: string
+    message: {
+      text: string
+      model: { id: string; config?: Record<string, unknown> }
+    }
     responseParts: { kind: string; content?: string }[]
   }
 }
