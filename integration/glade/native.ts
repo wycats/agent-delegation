@@ -21,11 +21,45 @@ export type Submission =
   | {
       status: 'rejected'
       action: ActionRef
-      code: 'unsupported-capability' | 'invalid-route'
+      code: 'unsupported-capability' | 'invalid-route' | 'host-rejected'
       reason: string
     }
   | { status: 'not-recorded' }
 export type Recoveries = Record<string, Submission>
+export interface SetupFailure {
+  phase: 'create-session' | 'verify-session' | 'load-skills'
+  code:
+    | 'host-refused'
+    | 'managed-settings-timeout'
+    | 'client-timeout'
+    | 'disconnected'
+    | 'invalid-response'
+    | 'invalid-binding'
+    | 'required-skills-unavailable'
+    | 'approval-policy-unavailable'
+  rpcCode: number | null
+}
+export interface AssignmentStatus {
+  submission: Submission
+  owner: {
+    state: 'running' | 'stopped' | 'needs-recovery' | 'not-managed'
+    connected: boolean
+    skills: 'serving' | 'not-required' | 'unavailable'
+    pid: number | null
+    updatedAt: string | null
+    detail: string | null
+    resourceReads: number
+    lastResourceReadAt: string | null
+    setupFailure?: SetupFailure | null
+  }
+  observation: {
+    state: 'active' | 'terminal' | 'unknown'
+    turnId: string | null
+    terminalState: 'complete' | 'error' | 'cancelled' | null
+    pendingApprovals: number | null
+    inputNeeded: boolean | null
+  }
+}
 interface ExpectedStart {
   key: string
   request: { kind: 'start'; target: string; prompt: string }
@@ -97,7 +131,8 @@ function validateResponse(verb: string, value: unknown): void {
         if (
           saved.status === 'rejected' &&
           saved.code !== 'unsupported-capability' &&
-          saved.code !== 'invalid-route'
+          saved.code !== 'invalid-route' &&
+          saved.code !== 'host-rejected'
         )
           invalid(`${field}.code is unsupported`)
         return
@@ -118,9 +153,104 @@ function validateResponse(verb: string, value: unknown): void {
       return
     }
     case 'start':
+    case 'launch':
     case 'reconcile':
       submission(response, 'response')
       return
+    case 'status': {
+      submission(response.submission, 'response.submission')
+      const owner = object(response.owner, 'response.owner')
+      if (
+        !['running', 'stopped', 'needs-recovery', 'not-managed'].includes(
+          owner.state as string,
+        )
+      )
+        invalid('response.owner.state is unsupported')
+      if (typeof owner.connected !== 'boolean')
+        invalid('response.owner.connected must be boolean')
+      if (
+        !['serving', 'not-required', 'unavailable'].includes(
+          owner.skills as string,
+        )
+      )
+        invalid('response.owner.skills is unsupported')
+      if (
+        owner.pid !== null &&
+        (!Number.isSafeInteger(owner.pid) || (owner.pid as number) < 1)
+      )
+        invalid('response.owner.pid is invalid')
+      if (
+        !Number.isSafeInteger(owner.resourceReads) ||
+        (owner.resourceReads as number) < 0
+      )
+        invalid('response.owner.resourceReads is invalid')
+      for (const key of ['updatedAt', 'detail', 'lastResourceReadAt'])
+        if (owner[key] !== null) text(owner[key], 'response.owner.' + key)
+      if (owner.setupFailure !== undefined && owner.setupFailure !== null) {
+        const failure = object(
+          owner.setupFailure,
+          'response.owner.setupFailure',
+        )
+        if (
+          Object.keys(failure).some(
+            (key) => !['phase', 'code', 'rpcCode'].includes(key),
+          )
+        )
+          invalid('response.owner.setupFailure contains unsupported fields')
+        if (
+          !['create-session', 'verify-session', 'load-skills'].includes(
+            failure.phase as string,
+          )
+        )
+          invalid('response.owner.setupFailure.phase is unsupported')
+        if (
+          ![
+            'host-refused',
+            'managed-settings-timeout',
+            'client-timeout',
+            'disconnected',
+            'invalid-response',
+            'invalid-binding',
+            'required-skills-unavailable',
+            'approval-policy-unavailable',
+          ].includes(failure.code as string)
+        )
+          invalid('response.owner.setupFailure.code is unsupported')
+        if (
+          failure.rpcCode !== null &&
+          !Number.isSafeInteger(failure.rpcCode)
+        )
+          invalid('response.owner.setupFailure.rpcCode is invalid')
+      }
+      const observation = object(response.observation, 'response.observation')
+      if (
+        observation.pendingApprovals !== null &&
+        (!Number.isSafeInteger(observation.pendingApprovals) ||
+          (observation.pendingApprovals as number) < 0)
+      )
+        invalid('response.observation.pendingApprovals is invalid')
+      if (
+        observation.inputNeeded !== null &&
+        typeof observation.inputNeeded !== 'boolean'
+      )
+        invalid('response.observation.inputNeeded is invalid')
+      if (
+        !['active', 'terminal', 'unknown'].includes(
+          observation.state as string,
+        )
+      )
+        invalid('response.observation.state is unsupported')
+      if (observation.turnId !== null)
+        text(observation.turnId, 'response.observation.turnId')
+      if (
+        observation.terminalState !== null &&
+        !['complete', 'error', 'cancelled'].includes(
+          observation.terminalState as string,
+        )
+      )
+        invalid('response.observation.terminalState is unsupported')
+      return
+    }
     case 'recover': {
       const entries = Object.entries(response)
       if (entries.length === 0)
@@ -177,7 +307,7 @@ function validateResponse(verb: string, value: unknown): void {
   }
 }
 
-/** No native outcome was available; the child has closed and cannot still send. */
+/** The CLI child closed without an outcome; a managed worker may still be active. */
 export class NativeProcessInterrupted extends Error {
   readonly verb: string
   readonly interruption: { signal: NodeJS.Signals } | { spawnError: Error }
@@ -262,41 +392,49 @@ export class NativeDelegation {
 
   forCall(call: ProductToolInvocation) {
     const original = originalCall(call)
+    const submit = async (
+      verb: 'start' | 'launch',
+      key: string,
+      request: { target: string; prompt: string },
+    ) => {
+      const expectedStart: ExpectedStart = {
+        key,
+        request: {
+          kind: 'start',
+          target: request.target,
+          prompt: request.prompt,
+        },
+      }
+      const config = this.targets[expectedStart.request.target] ?? null
+      try {
+        return await this.invoke<Submission>(verb, {
+          original,
+          key,
+          ...expectedStart.request,
+          config,
+        })
+      } catch (error) {
+        // Read the same action after a lost CLI outcome. A managed owner can
+        // still advance its journal; this fallback never launches another one.
+        if (!(error instanceof NativeProcessInterrupted)) throw error
+        const recovered = await this.recover(original, expectedStart)
+        if (!Object.hasOwn(recovered, key))
+          throw new Error(`Recovery omitted action ${key}`, { cause: error })
+        return recovered[key]!
+      }
+    }
     return {
       prepare: (keys: readonly string[]) =>
         this.invoke('prepare', { original, keys }),
-      start: async (
-        key: string,
-        request: { target: string; prompt: string },
-      ) => {
-        const expectedStart: ExpectedStart = {
-          key,
-          request: {
-            kind: 'start',
-            target: request.target,
-            prompt: request.prompt,
-          },
-        }
-        const config = this.targets[expectedStart.request.target] ?? null
-        try {
-          return await this.invoke<Submission>('start', {
-            original,
-            key,
-            ...expectedStart.request,
-            config,
-          })
-        } catch (error) {
-          // Only a lost process outcome permits reading this action back.
-          // Domain/protocol failures (including exit 2) remain fatal.
-          if (!(error instanceof NativeProcessInterrupted)) throw error
-          const recovered = await this.recover(original, expectedStart)
-          const saved = recovered[key]
-          if (!saved)
-            throw new Error(`Recovery omitted action ${key}`, { cause: error })
-          return saved
-        }
-      },
+      start: (key: string, request: { target: string; prompt: string }) =>
+        submit('start', key, request),
+      launch: (key: string, request: { target: string; prompt: string }) =>
+        submit('launch', key, request),
     }
+  }
+
+  status(action: ActionRef): Promise<AssignmentStatus> {
+    return this.invoke('status', { action })
   }
 
   recover(
@@ -363,9 +501,9 @@ export function encodeRequest(value: unknown): string {
       delete descriptors.length
       if (
         Object.keys(descriptors).length !== value.length ||
-        Array.from({ length: value.length }, (_, index) => String(index)).some(
-          (key) => !Object.hasOwn(descriptors, key),
-        )
+        Array.from({ length: value.length }, (_, index) =>
+          String(index),
+        ).some((key) => !Object.hasOwn(descriptors, key))
       )
         throw new Error(
           'Delegation request arrays must be dense and contain only indexed values',

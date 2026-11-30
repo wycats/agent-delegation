@@ -1,6 +1,160 @@
-# Recover independent reviews through Glade
+# Delegate independent reviews through Glade
 
-`author.ts` is the product author's example. It starts separate Fable and Neon
+Use `managedReviewTools` to let a Glade caller start a review, move on, inspect it
+from another conversation, and collect its exact result later. The native host
+owns the delegate connection and skill service until the result is retained.
+Independent starts use independent conversations, including when they select the
+same model. No caller has to release a shared chat or keep a process handle alive.
+
+`index.ts` exports the host adapter and tools. A product author registers them
+through Glade's provided-tools contribution:
+
+```ts
+import { NativeDelegation, managedReviewTools } from './delegation/index.ts'
+import { defineProduct } from '@vercel/glade/products'
+
+const delegation = new NativeDelegation(binary, privateStore, {
+  'work-fable': fableRoute,
+  'work-neon': neonRoute,
+})
+
+const reviewProduct = defineProduct()(
+  { id: 'review', label: 'Independent reviews' },
+  () => ({
+    skills: null,
+    tools: {
+      base: 'engine-default' as const,
+      capabilities: [],
+      provided: managedReviewTools(delegation),
+    },
+  }),
+)
+```
+
+The model can call `start_review({ target, prompt })`, retain the returned
+assignment reference, and use `inspect_review({ action })` or
+`collect_review({ assignment })` from this or another authorized caller. Each
+start creates an independent conversation; the target supplies execution settings,
+not a shared saved chat. A native owner serves the captured plugin route while
+that assignment works. The caller may finish and close its Glade session without
+owning the delegate's process lifetime.
+
+`inspect_review` keeps acceptance separate from service health. An accepted
+assignment can have a live owner, a retained terminal result, or a skill service
+that needs recovery. Inspection does not adopt the conversation or restart its
+owner. Collection retains the offline-first exact-turn behavior. Neither a lost
+caller response nor service failure authorizes another start.
+
+The author supplies instructions describing the three calls:
+
+```text
+Call start_review({ target: "work-fable", prompt: "Review the proposed API." }).
+Keep its returned assignment reference, then continue the surrounding work.
+Call inspect_review({ action: theReturnedAction }) when checking progress.
+Call collect_review({ assignment: theReturnedAssignment }) for the exact result.
+If collection is still unknown, collect that same assignment later.
+Start an independent Neon review with target "work-neon" and its own prompt.
+```
+
+`inspect_review` reads the owner's saved observation; `owner.updatedAt` says when
+the owner last wrote it. Inspection itself does not query the editor. Collection
+can make a read-only remote observation when no terminal result is retained yet.
+An owner reconnecting to the editor reports `state: "running"`,
+`connected: false`, and `skills: "unavailable"`; a dead owner reports
+`state: "needs-recovery"`. Neither result is remote cancellation or permission to
+resubmit. Pending approvals remain visible without moving the original ownership.
+
+Fresh review routes explicitly capture the requested session policy:
+
+```json
+{
+  "sessionPolicy": {
+    "isolation": "folder",
+    "mode": "interactive",
+    "autoApprove": "autoApprove"
+  }
+}
+```
+
+This requests full approvals for that new conversation. The native owner checks
+the created session's effective policy before sending the prompt. This setting
+belongs to the private fresh-conversation route; it does not alter global editor
+settings or the saved-chat targets. Host restrictions can still prevent the
+requested policy; that stops the assignment before dispatch rather than silently
+using a more restrictive mode.
+
+Setup failures retain a specific `not-dispatched` reason. `inspect_review` also
+returns `owner.setupFailure` with a bounded `phase`, `code`, and numeric `rpcCode`
+(or `null`), such as `create-session` / `managed-settings-timeout`. Raw host error
+messages and data are not returned. A setup failure does not authorize a resend.
+
+For local use, install the native executable and copy the four runtime files into
+the host's source tree, where its Glade and Zod dependencies resolve normally:
+
+```sh
+mkdir -p /absolute/path/to/host/delegation
+cp integration/glade/{index.ts,native.ts,managed-author.ts,package.json} /absolute/path/to/host/delegation/
+```
+
+Use Node 24 or a TypeScript-aware bundler. This is a local source integration, not
+a published npm package. It requires a built Glade checkout with the product-tool
+recovery API (PR #27, qualified at `44064baad17c6c370dfaee8255c8138929df42be`);
+that dependency is not claimed to be in the published Glade release. The host
+supplies private absolute paths; none belong in published product instructions.
+The native binary must
+support `action launch` and `action status`. Existing saved-chat targets and
+`ahp submit/watch` continue using their existing receipts.
+
+The controlled owner proof runs separately from the original ten recovery
+scenarios:
+
+```sh
+cargo build --locked --bin agent-delegation --example managed_host
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence caller-killed
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence owner-killed
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence host-disconnected
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence missing-required-skill
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence create-session-refused
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence approval-policy-unavailable
+```
+
+Two real Glade caller processes use the same model in distinct remote
+conversations. Each caller exits before its owner is asked for skill contents
+created only after that exit. An independent observer leaves the original active
+client unchanged, and another review starts while the first owner continues.
+Both owners retain exact terminal results and exit; reopening and offline
+collection send nothing. The negative traces preserve acceptance while surfacing
+an unavailable owner, with no late skill response or invented terminal result.
+Killing the first caller's whole process group also leaves its native owner
+serving. That crash fixture moves only the confirmed exited caller's Glade writer
+marker before reopening; automatic Glade writer recovery is not claimed. A
+disconnected owner stays alive and reports unavailable skills while reconnecting;
+a killed owner reports that recovery is needed. A pending remote approval is
+visible to the second caller without transferring ownership. This pending-approval
+case is deliberately injected to test visibility under possible host restrictions,
+even though the captured route explicitly requests full approvals.
+A loaded plugin missing a required skill produces `not-dispatched` through the
+actual Glade tool, with no prompt sent; reopening preserves that outcome.
+A refused `createSession` exposes its typed setup diagnostic to the actual Glade
+caller, with zero sessions created and zero prompts; reopening does not retry it.
+A host that returns a lower effective approval policy also produces a typed
+`not-dispatched` outcome before any prompt, even though it created the session.
+These are controlled AHP checks; live skill consumption and real editor behavior
+need their own evidence.
+
+`owned-fixture.ts` also supports a private live caller setup. Invoke it with
+`PHASE ROOT BINARY`, where `ROOT/route.json` is the private fresh-session route and
+optional `ROOT/caller-input.json` supplies `{ target, prompts: { first, second } }`.
+Phases `first`, `second`, `collect`, `reopen-first`, `reopen-second`, and
+`offline-first` exercise the same product tools. The second caller receives the
+first reference in a recorded user-message handoff. The runner's scripted model
+controls the test sequence; it does not stand in for the delegated model's actual
+skill use.
+
+## Retained start/recovery baseline
+
+`author.ts` preserves the earlier start/recovery example. It starts separate Fable and Neon
 reviews, returns each acceptance independently, and collects a review using only
 its saved assignment reference. Its recovery callback reads the original call's
 native journal. The host owns the executable, private journal directory, and
@@ -45,9 +199,9 @@ await delegation.result(assignment)
 ```
 
 These labels are supplied by this host and select new conversations on captured
-routes. They do not change the installed CLI's saved-chat targets. Starts that
-require a client-served plugin are rejected in this slice because that service's
-execution lifetime still needs qualification.
+routes. They do not change the installed CLI's saved-chat targets. The original `start` command still rejects routes that require a client-served
+plugin. Use the host-managed `launch` flow above when skills must remain available
+after the caller exits.
 
 ## Run the acceptance test
 

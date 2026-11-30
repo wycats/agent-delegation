@@ -1,5 +1,15 @@
 {
   "name": "agent-delegation-glade-qualification",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "@vercel/glade": "0.1.0-alpha.0",
+    "zod": "^4.0.0"
+  }
 }

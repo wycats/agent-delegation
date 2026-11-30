@@ -264,13 +264,16 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         "action" => {
             let [command, store, request] = rest else {
                 return Err(
-                    "use action <prepare|start|recover|reconcile|result> <store> <request.json>"
+                    "use action <prepare|start|launch|status|recover|reconcile|result> <store> <request.json>"
                         .into(),
                 );
             };
             let command = match command.as_str() {
                 "prepare" => ActionCommand::Prepare,
                 "start" => ActionCommand::Start,
+                "launch" => ActionCommand::Launch,
+                "owner" => ActionCommand::Owner,
+                "status" => ActionCommand::Status,
                 "recover" => ActionCommand::Recover,
                 "reconcile" => ActionCommand::Reconcile,
                 "result" => ActionCommand::Result,

@@ -1,11 +1,16 @@
 //! The service owns durable state. Backends can mutate only with a permit that
 //! the service issues after committing the corresponding pre-send checkpoint.
 use super::{SendPermit, types::*};
-use crate::{LocalStream, assignment::profile::Config, code_agent, connect_endpoint};
+use crate::{
+    LocalStream,
+    assignment::{plugin::Plugin, profile::Config},
+    code_agent, connect_endpoint,
+};
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::Future;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 pub(super) trait AssignmentBackend {
@@ -30,11 +35,111 @@ pub(super) trait AssignmentBackend {
     ) -> impl Future<Output = Result<Option<Value>>>;
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SetupPhase {
+    CreateSession,
+    VerifySession,
+    LoadSkills,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SetupCode {
+    HostRefused,
+    ManagedSettingsTimeout,
+    ClientTimeout,
+    Disconnected,
+    InvalidResponse,
+    InvalidBinding,
+    RequiredSkillsUnavailable,
+    ApprovalPolicyUnavailable,
+}
+
+#[derive(Clone, Copy)]
+struct RpcFailure {
+    code: SetupCode,
+    rpc_code: Option<i64>,
+}
+impl RpcFailure {
+    fn transport(error: &str) -> Self {
+        let code = match error {
+            "host request timed out" | "host send timed out" => SetupCode::ClientTimeout,
+            "host disconnected" => SetupCode::Disconnected,
+            _ => SetupCode::InvalidResponse,
+        };
+        Self {
+            code,
+            rpc_code: None,
+        }
+    }
+    fn refusal(error: &Value) -> Self {
+        // This exact, known host message is classified, never copied. Unknown
+        // messages/data may contain paths, tokens or transcript excerpts.
+        const MANAGED_SETTINGS_TIMEOUT: &str = "Loading your organization's managed settings took longer than 30 seconds. Please try again.";
+        Self {
+            code: if error["message"] == MANAGED_SETTINGS_TIMEOUT {
+                SetupCode::ManagedSettingsTimeout
+            } else {
+                SetupCode::HostRefused
+            },
+            rpc_code: error["code"].as_i64(),
+        }
+    }
+}
+
+/// Only local enums and an optional numeric RPC code cross into the journal's
+/// diagnostics. Remote error messages and data are never persisted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SetupDiagnostic {
+    phase: SetupPhase,
+    code: SetupCode,
+    rpc_code: Option<i64>,
+}
+impl SetupDiagnostic {
+    pub fn reason(&self) -> String {
+        let phase = match self.phase {
+            SetupPhase::CreateSession => "Session creation",
+            SetupPhase::VerifySession => "Session verification",
+            SetupPhase::LoadSkills => "Required skill loading",
+        };
+        let cause = match self.code {
+            SetupCode::HostRefused => "the editor refused the request",
+            SetupCode::ManagedSettingsTimeout => {
+                "the editor reported that its organization settings did not load in time"
+            }
+            SetupCode::ClientTimeout => "the local client timed out waiting for the editor",
+            SetupCode::Disconnected => "the editor connection was lost",
+            SetupCode::InvalidResponse => "the editor response could not be verified",
+            SetupCode::InvalidBinding => "the created session did not match the captured route",
+            SetupCode::RequiredSkillsUnavailable => "the required skills could not be verified",
+            SetupCode::ApprovalPolicyUnavailable => {
+                "the editor did not grant the requested full approval policy"
+            }
+        };
+        format!("{phase} failed: {cause}. No prompt was sent.")
+    }
+}
+
 pub(super) struct Ahp {
     socket: WebSocketStream<LocalStream>,
     config: Config,
     route: Value,
     sequence: u64,
+    plugin: Option<Plugin>,
+    skills_ready: bool,
+    client_id: String,
+    turn_id: String,
+    client_seq: u64,
+    server_seq: u64,
+    pub resource_reads: u64,
+    pub last_resource_read: Option<String>,
+    pub rejected: bool,
+    pub pending_approvals: Option<u64>,
+    pub input_needed: Option<bool>,
+    rpc_failure: Option<RpcFailure>,
+    pub setup_failure: Option<SetupDiagnostic>,
 }
 impl Ahp {
     pub fn validate_route(route: &Value) -> std::result::Result<(), RouteRejection> {
@@ -45,14 +150,16 @@ impl Ahp {
                 reason: "start requires an independently owned skill service; plugin routes are unsupported in this controlled slice".into(),
             });
         }
+        Self::validate_managed_route(route)
+    }
+    pub fn validate_managed_route(route: &Value) -> std::result::Result<(), RouteRejection> {
+        let config = Config::from_route(route.clone()).map_err(RouteRejection::invalid)?;
         if config.target.provider.as_deref().unwrap_or("").is_empty() {
             return Err(RouteRejection::invalid("action route requires a provider"));
         }
         Ok(())
     }
-    pub async fn connect(action: &ActionRecord, observer: bool) -> Result<Self> {
-        Self::validate_route(&action.route).map_err(|rejection| rejection.reason)?;
-        let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
+    async fn socket(config: &Config) -> Result<WebSocketStream<LocalStream>> {
         let t = &config.target;
         let mut command = code_agent(
             t.cli.to_str().ok_or("invalid editor CLI path")?,
@@ -81,25 +188,50 @@ impl Ahp {
         if matched.next().is_some() {
             return Err("recorded editor instance ambiguous".into());
         }
-        let socket = timeout(Duration::from_secs(30), connect_endpoint(endpoint))
+        timeout(Duration::from_secs(30), connect_endpoint(endpoint))
             .await
             .map_err(|_| "editor connection timed out")?
-            .map_err(str::to_owned)?;
+            .map_err(str::to_owned)
+    }
+    pub async fn connect(action: &ActionRecord, observer: bool) -> Result<Self> {
+        Self::validate_managed_route(&action.route).map_err(|rejection| rejection.reason)?;
+        let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
+        let plugin = if observer {
+            None
+        } else {
+            config
+                .target
+                .plugin_root
+                .as_ref()
+                .map(|path| Plugin::open(path).map_err(str::to_owned))
+                .transpose()?
+        };
+        let socket = Self::socket(&config).await?;
+        let client_id = if observer {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            action.client_id.clone()
+        };
         let mut ahp = Self {
             socket,
             config,
             route: action.route.clone(),
             sequence: 0,
+            plugin,
+            skills_ready: false,
+            client_id,
+            turn_id: action.turn_id.clone(),
+            client_seq: action.client_seq,
+            server_seq: 0,
+            resource_reads: 0,
+            last_resource_read: None,
+            rejected: false,
+            pending_approvals: None,
+            input_needed: None,
+            rpc_failure: None,
+            setup_failure: None,
         };
-        let client = if observer {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            action.client_id.clone()
-        };
-        let init=ahp.rpc("initialize",json!({"channel":"ahp-root://","clientId":client,"protocolVersions":["1.1.0"],"initialSubscriptions":[]})).await?;
-        if init["protocolVersion"] != "1.1.0" {
-            return Err("actions require AHP 1.1.0".into());
-        }
+        ahp.initialize().await?;
         if !observer {
             let root = ahp.snapshot("ahp-root://").await?;
             ahp.config
@@ -107,6 +239,110 @@ impl Ahp {
                 .map_err(str::to_owned)?;
         }
         Ok(ahp)
+    }
+    async fn initialize(&mut self) -> Result<()> {
+        let init=self.rpc("initialize",json!({"channel":"ahp-root://","clientId":self.client_id,"protocolVersions":["1.1.0"],"initialSubscriptions":[]})).await?;
+        if init["protocolVersion"] != "1.1.0" {
+            return Err("actions require AHP 1.1.0".into());
+        }
+        self.server_seq = init["serverSeq"].as_u64().unwrap_or(0);
+        Ok(())
+    }
+    pub async fn reconnect(&mut self, action: &ActionRecord) -> Result<()> {
+        self.skills_ready = false;
+        self.socket = Self::socket(&self.config).await?;
+        let reply = self.rpc_envelope("reconnect", json!({"channel":"ahp-root://","clientId":self.client_id,"lastSeenServerSeq":self.server_seq,"subscriptions":[action.session,action.progress.chat()]})).await?;
+        if reply["error"]["code"] == -32008 {
+            self.initialize().await?;
+        } else if !reply["error"].is_null() || !reply["result"].is_object() {
+            return Err("owner reconnect rejected".into());
+        } else if let Some(events) = reply["result"]["actions"].as_array() {
+            for event in events {
+                self.action(event);
+            }
+        }
+        let session = self.snapshot(&action.session).await?;
+        self.config
+            .verify_workspace(&session["workingDirectories"])
+            .map_err(str::to_owned)?;
+        if session["provider"] != self.config.target.provider.as_deref().unwrap() {
+            return Err("reconnected session provider differs".into());
+        }
+        self.wait_skills(&action.session).await
+    }
+    pub fn has_skills(&self) -> bool {
+        self.plugin.is_some() && self.skills_ready
+    }
+    fn nonce(&self) -> String {
+        crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &self.client_id)
+    }
+    fn customizations(&self) -> Value {
+        let Some(plugin) = &self.plugin else {
+            return json!([]);
+        };
+        let name = self
+            .config
+            .plugin_name
+            .clone()
+            .or_else(|| plugin.manifest_name())
+            .unwrap_or_else(|| "delegation skills".into());
+        json!([{"type":"plugin","id":plugin.uri,"uri":plugin.uri,"name":name,"enabled":true,"nonce":self.nonce()}])
+    }
+    fn skills_loaded(&self, state: &Value) -> bool {
+        let Some(plugin) = &self.plugin else {
+            return true;
+        };
+        state["customizations"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "plugin"
+                    && item["id"] == plugin.uri
+                    && item["uri"] == plugin.uri
+                    && item["clientId"] == self.client_id
+                    && item["nonce"] == self.nonce()
+                    && item["load"]["kind"] == "loaded"
+                    && self.config.required_skills.iter().all(|name| {
+                        item["children"].as_array().is_some_and(|children| {
+                            children
+                                .iter()
+                                .any(|child| child["type"] == "skill" && child["name"] == *name)
+                        })
+                    })
+            })
+        })
+    }
+    async fn wait_skills(&mut self, session: &str) -> Result<()> {
+        if self.plugin.is_none() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        timeout_at(deadline, async {
+            loop {
+                let state = self.snapshot(session).await?;
+                if self.skills_loaded(&state) {
+                    self.skills_ready = true;
+                    return Ok(());
+                }
+                if state["customizations"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        self.plugin
+                            .as_ref()
+                            .is_some_and(|plugin| item["id"] == plugin.uri)
+                            && item["clientId"] == self.client_id
+                            && item["nonce"] == self.nonce()
+                            && matches!(
+                                item["load"]["kind"].as_str(),
+                                Some("error" | "degraded" | "loaded")
+                            )
+                    })
+                }) {
+                    return Err("required owner plugin skills unavailable".into());
+                }
+                self.serve_until((Instant::now() + Duration::from_millis(250)).min(deadline))
+                    .await?;
+            }
+        })
+        .await
+        .map_err(|_| "required owner plugin skills did not load")?
     }
     async fn send(&mut self, value: Value) -> Result<()> {
         timeout(
@@ -117,34 +353,134 @@ impl Ahp {
         .map_err(|_| "host send timed out")?
         .map_err(|_| "host disconnected".into())
     }
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+    fn action(&mut self, envelope: &Value) {
+        self.server_seq = self
+            .server_seq
+            .max(envelope["serverSeq"].as_u64().unwrap_or(0));
+        if envelope["action"]["type"] == "chat/turnStarted"
+            && envelope["action"]["turnId"] == self.turn_id
+            && envelope["origin"]["clientId"] == self.client_id
+            && envelope["origin"]["clientSeq"] == self.client_seq
+            && envelope["rejectionReason"].is_string()
+        {
+            self.rejected = true;
+        }
+    }
+    async fn receive_until(&mut self, deadline: Instant) -> Result<Option<Value>> {
+        let Ok(frame) = timeout_at(deadline, self.socket.next()).await else {
+            return Ok(None);
+        };
+        let frame = frame
+            .ok_or("host disconnected")?
+            .map_err(|_| "host disconnected")?;
+        let message: Value = match frame {
+            Message::Text(text) => serde_json::from_slice(text.as_bytes()),
+            Message::Binary(bytes) => serde_json::from_slice(&bytes),
+            Message::Close(_) => return Err("host disconnected".into()),
+            _ => return Ok(None),
+        }
+        .map_err(|_| "invalid host response")?;
+        if let Some(method) = message["method"].as_str() {
+            if !message["id"].is_null() {
+                let result = self
+                    .plugin
+                    .as_ref()
+                    .and_then(|plugin| plugin.resource(method, &message["params"]));
+                if method == "resourceRead" && result.is_some() {
+                    self.resource_reads += 1;
+                    self.last_resource_read = Some(chrono::Utc::now().to_rfc3339());
+                }
+                let reply = match result {
+                    Some(result) => json!({"jsonrpc":"2.0","id":message["id"],"result":result}),
+                    None => {
+                        json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32009,"message":"Resource unavailable"}})
+                    }
+                };
+                self.send(reply).await?;
+            } else if method == "action" {
+                self.action(&message["params"]);
+            }
+            Ok(None)
+        } else {
+            Ok(Some(message))
+        }
+    }
+    pub async fn serve_until(&mut self, deadline: Instant) -> Result<()> {
+        while Instant::now() < deadline {
+            self.receive_until(deadline).await?;
+            if self.rejected {
+                return Err("host rejected the original turn; no retry was sent".into());
+            }
+        }
+        Ok(())
+    }
+    async fn rpc_envelope(&mut self, method: &str, params: Value) -> Result<Value> {
         self.sequence += 1;
         let id = self.sequence;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         timeout(Duration::from_secs(30), async {
-            while let Some(message) = self.socket.next().await {
-                let message = message.map_err(|_| "host disconnected")?;
-                let Ok(text) = message.to_text() else {
-                    continue;
-                };
-                let value: Value =
-                    serde_json::from_str(text).map_err(|_| "invalid host response")?;
-                if value["id"] != id {
-                    continue;
+            loop {
+                if let Some(value) = self
+                    .receive_until(Instant::now() + Duration::from_secs(30))
+                    .await?
+                {
+                    if value["id"] == id {
+                        self.server_seq = self
+                            .server_seq
+                            .max(value["result"]["serverSeq"].as_u64().unwrap_or(0));
+                        return Ok(value);
+                    }
                 }
-                if value.get("error").is_some() {
-                    return Err("host rejected request".into());
-                }
-                return value
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| "missing host result".into());
             }
-            Err("host disconnected".into())
         })
         .await
         .map_err(|_| "host request timed out")?
+    }
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_failure = None;
+        let value = self.rpc_envelope(method, params).await.map_err(|error| {
+            self.rpc_failure = Some(RpcFailure::transport(&error));
+            error
+        })?;
+        if !value["error"].is_null() {
+            self.rpc_failure = Some(RpcFailure::refusal(&value["error"]));
+            return Err("host rejected request".into());
+        }
+        value
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "missing host result".into())
+    }
+    fn setup_error(&mut self, phase: SetupPhase, fallback: SetupCode) -> String {
+        let cause = self.rpc_failure.take().unwrap_or(RpcFailure {
+            code: fallback,
+            rpc_code: None,
+        });
+        let diagnostic = SetupDiagnostic {
+            phase,
+            code: cause.code,
+            rpc_code: cause.rpc_code,
+        };
+        let reason = diagnostic.reason();
+        self.setup_failure = Some(diagnostic);
+        reason
+    }
+    fn verify_requested_approval(&mut self, session: &Value) -> Result<()> {
+        if self
+            .route
+            .pointer("/sessionPolicy/autoApprove")
+            .is_some_and(|value| value == "autoApprove")
+            && (session.pointer("/config/values/autoApprove") != Some(&json!("autoApprove"))
+                || session.pointer("/config/values/effectiveApprovalMode")
+                    != Some(&json!("autoApprove")))
+        {
+            return Err(self.setup_error(
+                SetupPhase::VerifySession,
+                SetupCode::ApprovalPolicyUnavailable,
+            ));
+        }
+        Ok(())
     }
     async fn snapshot(&mut self, channel: &str) -> Result<Value> {
         let reply = self.rpc("subscribe", json!({"channel":channel})).await?;
@@ -152,6 +488,235 @@ impl Ahp {
             return Err("unexpected channel snapshot".into());
         }
         Ok(reply["snapshot"]["state"].clone())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    async fn pair(with_plugin: bool) -> (tempfile::TempDir, Ahp, WebSocketStream<LocalStream>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("skill.txt"), "keep é and binary \0 bytes").unwrap();
+        let route = json!({"cli":root.path().join("code"),"profile":root.path(),"instanceId":"editor","workspace":root.path(),"provider":"fixture","model":{"id":"fixture"},"pluginRoot":root.path(),"pluginRevision":"revision","requiredSkills":["rule"]});
+        let (left, right) = LocalStream::pair().unwrap();
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
+        let ahp = Ahp {
+            socket: left,
+            config: Config::from_route(route.clone()).unwrap(),
+            route,
+            sequence: 0,
+            plugin: with_plugin.then(|| Plugin::open(root.path()).unwrap()),
+            skills_ready: false,
+            client_id: "owner".into(),
+            turn_id: "turn".into(),
+            client_seq: 1,
+            server_seq: 0,
+            resource_reads: 0,
+            last_resource_read: None,
+            rejected: false,
+            pending_approvals: None,
+            input_needed: None,
+            rpc_failure: None,
+            setup_failure: None,
+        };
+        (root, ahp, right)
+    }
+
+    #[tokio::test]
+    async fn reverse_resource_requests_win_over_colliding_rpc_ids_and_control_frames() {
+        let (_root, mut ahp, mut peer) = pair(true).await;
+        let uri = format!("{}/skill.txt", ahp.plugin.as_ref().unwrap().uri);
+        let server = tokio::spawn(async move {
+            let request: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            peer.send(Message::Ping(vec![1, 2, 3].into()))
+                .await
+                .unwrap();
+            peer.send(Message::text(json!({"jsonrpc":"2.0","id":request["id"],"method":"resourceRead","params":{"uri":uri}}).to_string())).await.unwrap();
+            loop {
+                match peer.next().await.unwrap().unwrap() {
+                    Message::Pong(bytes) => assert_eq!(&bytes[..], &[1, 2, 3]),
+                    Message::Text(text) => {
+                        let reply: Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(reply["id"], request["id"]);
+                        assert_eq!(reply["result"]["encoding"], "base64");
+                        assert_eq!(
+                            STANDARD
+                                .decode(reply["result"]["data"].as_str().unwrap())
+                                .unwrap(),
+                            "keep é and binary \0 bytes".as_bytes()
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            peer.send(Message::text(json!({"jsonrpc":"2.0","id":request["id"],"error":null,"result":{"answer":"real RPC response","serverSeq":7}}).to_string())).await.unwrap();
+        });
+        assert_eq!(
+            ahp.rpc("subscribe", json!({"channel":"test"}))
+                .await
+                .unwrap()["answer"],
+            "real RPC response"
+        );
+        assert_eq!(ahp.resource_reads, 1);
+        assert!(ahp.last_resource_read.is_some());
+        assert_eq!(ahp.server_seq, 7);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn observer_has_no_plugin_even_when_route_requires_one() {
+        let (root, mut ahp, mut peer) = pair(false).await;
+        let uri = url::Url::from_file_path(root.path().join("skill.txt"))
+            .unwrap()
+            .to_string();
+        assert_eq!(ahp.customizations(), json!([]));
+        let server = tokio::spawn(async move {
+            let request: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            peer.send(Message::text(
+                json!({"jsonrpc":"2.0","id":1,"method":"resourceRead","params":{"uri":uri}})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            let reply: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(reply["error"]["code"], -32009);
+            peer.send(Message::text(
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{}}).to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+        ahp.rpc("subscribe", json!({"channel":"test"}))
+            .await
+            .unwrap();
+        assert_eq!(ahp.resource_reads, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skill_readiness_requires_this_owner_revision_uri_and_required_children() {
+        let (_root, ahp, _peer) = pair(true).await;
+        let mut item = ahp.customizations()[0].clone();
+        item["clientId"] = json!("owner");
+        item["load"] = json!({"kind":"loaded"});
+        item["children"] = json!([{"type":"skill","name":"rule"}]);
+        let state = json!({"customizations":[item]});
+        assert!(ahp.skills_loaded(&state));
+        for (field, value) in [
+            ("id", json!("other")),
+            ("uri", json!("file:/other")),
+            ("clientId", json!("other")),
+            ("nonce", json!("old-revision")),
+            ("load", json!({"kind":"loading"})),
+            ("children", json!([])),
+        ] {
+            let mut wrong = state.clone();
+            wrong["customizations"][0][field] = value;
+            assert!(!ahp.skills_loaded(&wrong), "{field} must match");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_action_must_match_client_sequence_and_turn() {
+        let (_root, mut ahp, _peer) = pair(false).await;
+        let exact = json!({"serverSeq":9,"origin":{"clientId":"owner","clientSeq":1},"action":{"type":"chat/turnStarted","turnId":"turn"},"rejectionReason":"fixture refusal"});
+        for pointer in [
+            "/origin/clientId",
+            "/origin/clientSeq",
+            "/action/turnId",
+            "/action/type",
+        ] {
+            let mut other = exact.clone();
+            *other.pointer_mut(pointer).unwrap() = json!("different");
+            ahp.action(&other);
+            assert!(!ahp.rejected);
+        }
+        ahp.action(&exact);
+        assert!(ahp.rejected);
+        assert_eq!(ahp.server_seq, 9);
+    }
+
+    #[tokio::test]
+    async fn setup_refusals_keep_phase_and_known_code_without_remote_text() {
+        for (message, expected_code) in [
+            (
+                "Loading your organization's managed settings took longer than 30 seconds. Please try again.",
+                "managed-settings-timeout",
+            ),
+            (
+                "Loading your organization's managed settings took longer than 30 seconds. Please try again. token=fixture-secret",
+                "host-refused",
+            ),
+            ("private prompt and token=fixture-secret", "host-refused"),
+        ] {
+            let (_root, mut ahp, mut peer) = pair(false).await;
+            let server = tokio::spawn(async move {
+                let request: Value =
+                    serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data())
+                        .unwrap();
+                peer.send(Message::text(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":message,"data":{"private":"fixture-secret"}}}).to_string())).await.unwrap();
+            });
+            assert!(ahp.rpc("createSession", json!({})).await.is_err());
+            let reason = ahp.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse);
+            let diagnostic = serde_json::to_value(&ahp.setup_failure).unwrap();
+            assert_eq!(diagnostic["phase"], "create-session");
+            assert_eq!(diagnostic["code"], expected_code);
+            assert_eq!(diagnostic["rpcCode"], -32603);
+            assert!(!diagnostic.to_string().contains("fixture-secret"));
+            assert!(!reason.contains("fixture-secret"));
+            assert!(reason.starts_with("Session creation failed:"));
+            assert!(reason.ends_with("No prompt was sent."));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn local_client_timeout_is_distinct_from_the_hosts_managed_settings_refusal() {
+        let (_root, mut ahp, _unresponsive_peer) = pair(false).await;
+        assert_eq!(
+            ahp.rpc("createSession", json!({})).await.unwrap_err(),
+            "host request timed out"
+        );
+        let reason = ahp.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse);
+        let diagnostic = serde_json::to_value(&ahp.setup_failure).unwrap();
+        assert_eq!(diagnostic["phase"], "create-session");
+        assert_eq!(diagnostic["code"], "client-timeout");
+        assert!(diagnostic["rpcCode"].is_null());
+        assert!(reason.contains("local client timed out"));
+        assert!(!reason.contains("organization settings"));
+    }
+
+    #[tokio::test]
+    async fn explicit_full_approval_requires_both_configured_and_effective_policy() {
+        let (_root, mut ahp, _peer) = pair(false).await;
+        // No explicit full-approval request preserves the existing route behavior.
+        assert!(ahp.verify_requested_approval(&json!({})).is_ok());
+        ahp.route["sessionPolicy"] = json!({"autoApprove":"autoApprove"});
+        for values in [
+            json!({}),
+            json!({"autoApprove":"autoApprove"}),
+            json!({"autoApprove":"default","effectiveApprovalMode":"autoApprove"}),
+            json!({"autoApprove":"autoApprove","effectiveApprovalMode":"default"}),
+        ] {
+            let error = ahp
+                .verify_requested_approval(&json!({"config":{"values":values}}))
+                .unwrap_err();
+            let diagnostic = serde_json::to_value(&ahp.setup_failure).unwrap();
+            assert_eq!(diagnostic["phase"], "verify-session");
+            assert_eq!(diagnostic["code"], "approval-policy-unavailable");
+            assert!(error.contains("requested full approval policy"));
+        }
+        assert!(ahp.verify_requested_approval(&json!({"config":{"values":{"autoApprove":"autoApprove","effectiveApprovalMode":"autoApprove"}}})).is_ok());
+        ahp.route["sessionPolicy"] = json!({"autoApprove":"default"});
+        assert!(ahp.verify_requested_approval(&json!({})).is_ok());
     }
 }
 impl AssignmentBackend for Ahp {
@@ -175,23 +740,31 @@ impl AssignmentBackend for Ahp {
                     "clientId": a.client_id,
                     "displayName": "agent-delegation action owner",
                     "tools": [],
-                    "customizations": []
+                    "customizations": self.customizations()
                 }
             }),
         )
-        .await?;
-        let state = self.snapshot(&a.session).await?;
+        .await
+        .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse))?;
+        let state = self
+            .snapshot(&a.session)
+            .await
+            .map_err(|_| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidResponse))?;
         self.config
             .verify_workspace(&state["workingDirectories"])
-            .map_err(str::to_owned)?;
+            .map_err(|_| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding))?;
         if state["provider"] != self.config.target.provider.as_deref().unwrap() {
-            return Err("created session provider differs".into());
+            return Err(self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding));
         }
+        self.verify_requested_approval(&state)?;
+        self.wait_skills(&a.session).await.map_err(|_| {
+            self.setup_error(SetupPhase::LoadSkills, SetupCode::RequiredSkillsUnavailable)
+        })?;
         state["defaultChat"]
             .as_str()
             .filter(|s| s.starts_with("ahp-chat:/"))
             .map(str::to_owned)
-            .ok_or_else(|| "created session lacks default chat".into())
+            .ok_or_else(|| self.setup_error(SetupPhase::VerifySession, SetupCode::InvalidBinding))
     }
     async fn start(&mut self, a: &ActionRecord, chat: &String, permit: SendPermit) -> Result<()> {
         permit.check(a, "turn")?;
@@ -218,6 +791,7 @@ impl AssignmentBackend for Ahp {
     }
     async fn observe(&mut self, a: &ActionRecord, chat: &String) -> Result<Option<Value>> {
         let session = self.snapshot(&a.session).await?;
+        self.skills_ready = self.skills_loaded(&session);
         self.config
             .verify_workspace(&session["workingDirectories"])
             .map_err(str::to_owned)?;
@@ -229,7 +803,27 @@ impl AssignmentBackend for Ahp {
         {
             return Err("recorded conversation binding differs".into());
         }
+        let requests = session["inputNeeded"].as_array();
+        self.pending_approvals = Some(
+            requests
+                .into_iter()
+                .flatten()
+                .filter(|request| {
+                    request["chat"] == *chat
+                        && request["turnId"] == a.turn_id
+                        && request["kind"] == "toolConfirmation"
+                })
+                .count() as u64,
+        );
+        self.input_needed = Some(requests.into_iter().flatten().any(|request| {
+            request["chat"] == *chat
+                && (request["turnId"] == a.turn_id || request["kind"] == "chatInput")
+                && request["kind"] != "toolClientExecution"
+        }));
         let state = self.snapshot(chat).await?;
+        if self.rejected {
+            return Err("host rejected the exact turn".into());
+        }
         let mut matches = state["turns"]
             .as_array()
             .into_iter()

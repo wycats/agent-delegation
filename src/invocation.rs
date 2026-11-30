@@ -30,6 +30,9 @@ pub enum Invocation {
 pub enum ActionCommand {
     Prepare,
     Start,
+    Launch,
+    Owner,
+    Status,
     Recover,
     Reconcile,
     Result,

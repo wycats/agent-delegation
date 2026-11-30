@@ -121,15 +121,32 @@ impl Request {
 pub(super) enum Stage {
     Claimed,
     Creating,
-    Located { chat: String },
-    Sending { chat: String },
-    Accepted { chat: String },
-    Closed { reason: String },
+    Located {
+        chat: String,
+    },
+    Sending {
+        chat: String,
+    },
+    Accepted {
+        chat: String,
+    },
+    Closed {
+        reason: String,
+    },
+    /// A host refusal matched to this owner's exact turn and client sequence.
+    /// Unlike route rejection, a send intent and remote session already exist.
+    Rejected {
+        chat: String,
+        reason: String,
+    },
 }
 impl Stage {
     pub fn chat(&self) -> Option<&str> {
         match self {
-            Self::Located { chat } | Self::Sending { chat } | Self::Accepted { chat } => Some(chat),
+            Self::Located { chat }
+            | Self::Sending { chat }
+            | Self::Accepted { chat }
+            | Self::Rejected { chat, .. } => Some(chat),
             _ => None,
         }
     }
@@ -259,6 +276,9 @@ impl Record {
                 }
                 Stage::Closed { reason } => {
                     serde_json::json!({"status":"not-dispatched","action":reference,"reason":reason})
+                }
+                Stage::Rejected { reason, .. } => {
+                    serde_json::json!({"status":"rejected","action":reference,"code":"host-rejected","reason":reason})
                 }
                 _ => {
                     serde_json::json!({"status":"uncertain","action":reference,"reason":"Acceptance has not been established."})

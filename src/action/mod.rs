@@ -1,12 +1,13 @@
 //! Durable, single-owner actions. The journal grants one dispatch claim; taking
 //! its storage lock later never grants another. Recovery only reads evidence.
 mod backend;
+mod runtime;
 mod store;
 mod types;
 
 use crate::invocation::ActionCommand;
 use backend::{Ahp, AssignmentBackend};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -22,7 +23,7 @@ struct Prepare {
     original: Original,
     keys: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
     original: Original,
@@ -94,8 +95,15 @@ impl Owner {
         let valid = matches!(
             (&a.progress, &next),
             (Stage::Claimed, Stage::Creating | Stage::Closed { .. })
-                | (Stage::Creating, Stage::Located { .. })
-                | (Stage::Located { .. }, Stage::Sending { .. })
+                | (
+                    Stage::Creating,
+                    Stage::Located { .. } | Stage::Closed { .. }
+                )
+                | (
+                    Stage::Located { .. },
+                    Stage::Sending { .. } | Stage::Closed { .. }
+                )
+                | (Stage::Sending { .. }, Stage::Rejected { .. })
         );
         if !valid {
             return Err("action owner cannot advance this stage".into());
@@ -145,6 +153,19 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
             Ok(json!({"operation":record.original.id()?,"keys":record.keys}))
         }
         ActionCommand::Start => start(&store, read(request)?).await,
+        ActionCommand::Launch => runtime::launch(&store, root, read(request)?).await,
+        ActionCommand::Owner => {
+            if request != Path::new("-") {
+                return Err("owner request must arrive on private stdin".into());
+            }
+            let req: Start =
+                serde_json::from_reader(std::io::stdin()).map_err(|_| "invalid owner handoff")?;
+            runtime::own(&store, req).await
+        }
+        ActionCommand::Status => {
+            let req: Reconcile = read(request)?;
+            runtime::status(&store, &req.action)
+        }
         ActionCommand::Recover => {
             let req: Recover = read(request)?;
             recover_expected(&store, &req.original, req.expected_start.as_ref())
@@ -203,6 +224,14 @@ fn recover_expected(
 }
 
 fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionRecord)>)> {
+    claim_with_runtime(store, req, false)
+}
+
+fn claim_with_runtime(
+    store: &Store,
+    req: &Start,
+    managed: bool,
+) -> Result<(Value, Option<(Owner, ActionRecord)>)> {
     let request = Request {
         kind: req.kind.clone(),
         target: req.target.clone(),
@@ -227,7 +256,7 @@ fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionReco
     }
     // Read the mutable config only for an unclaimed key. It is never a recovery
     // dependency, and route validation precedes even a session-creation effect.
-    let (route, route_digest) = match resolve_route(req.config.as_deref()) {
+    let (route, route_digest) = match resolve_route(req.config.as_deref(), managed) {
         Ok(resolved) => resolved,
         Err(rejection) => {
             locked.record.rejections.insert(
@@ -265,7 +294,10 @@ fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionReco
     Ok((locked.record.outcome(&req.key), Some((owner, a))))
 }
 
-fn resolve_route(path: Option<&Path>) -> std::result::Result<(Value, String), RouteRejection> {
+fn resolve_route(
+    path: Option<&Path>,
+    managed: bool,
+) -> std::result::Result<(Value, String), RouteRejection> {
     let path = path.ok_or_else(|| RouteRejection::invalid("target route is not configured"))?;
     if !path.is_absolute() {
         return Err(RouteRejection::invalid(
@@ -275,7 +307,11 @@ fn resolve_route(path: Option<&Path>) -> std::result::Result<(Value, String), Ro
     let file = File::open(path).map_err(|_| RouteRejection::invalid("cannot open action route"))?;
     let route: Value = serde_json::from_reader(file)
         .map_err(|_| RouteRejection::invalid("invalid action route JSON"))?;
-    Ahp::validate_route(&route)?;
+    if managed {
+        Ahp::validate_managed_route(&route)?;
+    } else {
+        Ahp::validate_route(&route)?;
+    }
     let route_digest = digest(&route).map_err(RouteRejection::invalid)?;
     Ok((route, route_digest))
 }

@@ -1,12 +1,14 @@
 # Native action recovery wire interface
 
-This controlled slice is start-only. It uses AHP 1.1 against a selected local
-editor route; live fresh-session and skill-owner behavior remain unqualified.
-Routes requiring client-served plugin skills are rejected before dispatch.
+This slice starts independent assignments through AHP 1.1 against a selected
+local editor route. `start` is synchronous and rejects client-served plugin
+routes. `launch` opts into a detached native owner that serves required skills
+and observes the exact turn after its caller exits. Live qualification is
+recorded separately from the controlled acceptance tests.
 Existing `ahp submit/watch/result` commands and saved-chat targets are unchanged.
 
 ```
-agent-delegation action <prepare|start|recover|reconcile|result> <store-directory> <request.json>
+agent-delegation action <prepare|start|launch|status|recover|reconcile|result> <store-directory> <request.json>
 ```
 
 Each command prints one JSON value. Exit 0 includes uncertain and rejected outcomes;
@@ -38,21 +40,46 @@ Prepare, before either delegate starts:
 Replace `{}` with the complete original object. Response:
 `{"operation":"<stable hash>","keys":["fable","neon"]}`.
 
-Start (config is read and captured only when this key has no action yet):
+Start or launch (same request; config is read and captured only when this key has
+no action yet):
 
 ```json
 {"original":{},"key":"fable","kind":"start","target":"work-fable","config":"/absolute/route.json","prompt":"Review Fable"}
 ```
 
 The route config uses the existing AHP fields `cli`, `profile`, `instanceId`,
-`workspace`, `provider`, `model` and optional `sessionPolicy`; `pluginRoot` must
-be absent/null and `requiredSkills` empty for this acceptance-returning slice.
+`workspace`, `provider`, `model` and optional `sessionPolicy`. For `start`,
+`pluginRoot` must be absent/null and `requiredSkills` empty. For `launch`,
+`pluginRoot` may name a local directory, with nonempty `pluginRevision` and an
+optional list of `requiredSkills`. The owner sends customizations inline in
+`createSession.activeClient` and verifies the plugin URI, ID, client ID, nonce,
+loaded state and required child names before sending the prompt. Its nonce
+combines the configured revision, the unique action client ID and the resource
+format version `resource-base64-v1`; the owner
+keeps that nonce across reconnects. Plugin content is not frozen by this slice.
+When the route explicitly requests `sessionPolicy.autoApprove:"autoApprove"`,
+the created session must report both `config.values.autoApprove:"autoApprove"`
+and `config.values.effectiveApprovalMode:"autoApprove"` before dispatch. Missing
+or restricted effective policy closes without sending, with
+`verify-session`/`approval-policy-unavailable`. The client does not override an
+editor restriction. Routes without that explicit request keep their existing
+default behavior. This is a setup gate, not a claim that no host can request
+input later; status continues to expose pending input for the exact turn.
 The config path and its later contents are not used for an existing action.
 Target is a stable caller label, not a second lookup into a target registry.
 `config` may be `null` when the host has no route for that label. Unsupported
 capabilities, absent/unreadable route files, and invalid route configurations
 produce a durable rejection at this action's key, before any dispatch claim.
 They do not prevent a sibling's accepted result from being returned.
+
+`launch` hands the request to the same native executable over private stdin.
+Only that detached child acquires a dispatch claim. The launcher returns the
+saved single-key outcome once acceptance/refusal is known, the child exits, or
+40 seconds elapse. An uncertain launch is recovered by its original reference;
+repeating launch for a recorded action never sends again or replaces its owner.
+The child holds a separate OS lifetime lock, detaches its process group and
+stdio, and continues serving and observing until an exact terminal result is
+retained. There is no `ensure`, owner restart, cancellation or adoption command.
 
 Recover (offline; returns every expected key):
 
@@ -80,7 +107,7 @@ Response:
 {"fable":{"status":"accepted","action":{"version":1,"operation":"<hash>","key":"fable","kind":"start"},"assignment":{"version":1,"operation":"<hash>","key":"fable","kind":"start"}},"neon":{"status":"uncertain","action":{"version":1,"operation":"<hash>","key":"neon","kind":"start"},"reason":"Acceptance has not been established."}}
 ```
 
-Start returns the corresponding single-key outcome. A valid manifest with a key
+Start and launch return the corresponding single-key outcome. A valid manifest with a key
 never started returns `{"status":"not-recorded"}`. If the original owner closes
 its claim after failed preflight, before either mutation, the outcome is
 `{"status":"not-dispatched","action":<reference>,"reason":"The original owner closed before dispatch after preflight failed."}`.
@@ -91,13 +118,22 @@ route returns, for example:
 {"status":"rejected","action":{"version":1,"operation":"<hash>","key":"neon","kind":"start"},"code":"unsupported-capability","reason":"start requires an independently owned skill service; plugin routes are unsupported in this controlled slice"}
 ```
 
-Rejection codes are `unsupported-capability` and `invalid-route`. Rejection is
+Route rejection codes are `unsupported-capability` and `invalid-route`. Route rejection is
 stored with the original logical request and its digest, without an owner,
 session, or turn. Repeated start, recover, and reconcile return the saved
 rejection even if the route is later changed or removed. A deliberate new action
 needs a new address; changing the prompt, target label, kind, or original input
 at an existing address remains a fatal conflict. Failed storage publication never
 returns an uncommitted rejection.
+
+A managed owner that cannot verify session setup or required skills closes as
+`not-dispatched`. Session creation may already have happened, but no prompt was
+sent. After the send intent, only an explicit host refusal matched to the
+original client ID, client sequence and turn ID yields a durable
+`rejected`/`host-rejected` outcome. That refusal keeps the captured route,
+session, chat and turn in the journal. A socket failure or absent turn remains
+uncertain. Once acceptance is committed it cannot be replaced by a later
+contradictory refusal or replay.
 
 These five statuses (`accepted`, `uncertain`, `not-recorded`, `not-dispatched`,
 `rejected`) are exhaustive.
@@ -110,6 +146,36 @@ Reconcile (read-only toward AHP; it may commit newly verified evidence locally):
 ```json
 {"action":{"version":1,"operation":"<hash>","key":"neon","kind":"start"}}
 ```
+
+Status takes the same reference and reads the local journal and owner health:
+
+```json
+{"submission":{"status":"accepted","action":{"version":1,"operation":"<hash>","key":"fable","kind":"start"},"assignment":{"version":1,"operation":"<hash>","key":"fable","kind":"start"}},"owner":{"state":"running","connected":true,"skills":"serving","pid":123,"updatedAt":"2026-11-30T00:00:00Z","detail":null,"resourceReads":3,"lastResourceReadAt":"2026-11-30T00:00:00Z"},"observation":{"state":"active","turnId":"exact-turn","terminalState":null,"pendingApprovals":0,"inputNeeded":false}}
+```
+
+Owner state is `running`, `stopped` after terminal/refusal, `needs-recovery` when
+a managed nonterminal owner is gone, or `not-managed` for the old synchronous
+path. Liveness comes from the lifetime lock, never a saved PID. A disconnected
+but still running owner reports `connected:false`, `skills:"unavailable"` when
+skills were required, and an unknown observation. A dead owner's stale health
+cannot claim it still serves skills. Accepted work remains accepted regardless
+of owner health. `skills` is `not-required` for routes without a plugin.
+
+Observation state is `active`, `terminal`, or `unknown`. `pendingApprovals` is
+the count of `toolConfirmation` entries for the exact chat and turn;
+`inputNeeded` also includes chat input/authentication requests. These are null
+when no current observation exists, rather than an invented zero. Resource
+read diagnostics include no file bytes, endpoint tokens or chat excerpts.
+If managed setup closes before sending, `owner.setupFailure` contains a local
+typed diagnostic: `phase` (`create-session`, `verify-session`, or `load-skills`),
+`code`, and an optional numeric `rpcCode`. The submission reason and owner detail
+use fixed local wording. Only the exact known editor managed-settings timeout
+message maps to `managed-settings-timeout`; a local response timeout maps to
+`client-timeout`. Unknown host refusals remain `host-refused`. Raw remote error
+messages and data are never retained. This diagnostic does not retry session
+creation or make the closed action dispatchable again.
+Status does not contact AHP. Reconcile is the explicit read-only refresh and
+never serves, publishes, adopts or unloads the owner's plugin.
 
 Result (offline; retained exact terminal result, or an unknown value):
 
@@ -149,15 +215,44 @@ is uncertain. To exercise lost acknowledgement, close the socket after recording
 the turnStarted action. Reconcile initializes a fresh observer and only subscribes
 the recorded session/chat; it never creates a session or sends an action.
 
+For managed routes, the peer may issue reverse `resourceRead`, `resourceList`
+and `resourceResolve` requests during any RPC or while the owner waits. Request
+methods are handled before response-ID matching. Read replies include
+`encoding:"base64"`; omitted encoding means UTF-8 in the host protocol. The
+service is restricted to its selected plugin directory, with an 8 MiB read cap.
+Resource writes and paths escaping that directory are rejected.
+The same format-version nonce is used by saved-receipt assignments on restore,
+so upgrading invalidates incorrectly materialized caches from older resource
+replies without editing existing configs or receipts. Restoring skills checks
+that exact nonce and client ID before allowing a prompt.
+
+An interrupted owner connection reconnects with the same client ID, last seen
+server sequence and recorded session/chat subscriptions. Only host error
+`-32008` permits an initialize fallback with that same ID. Reconnect verifies
+the original session and required skills; it never creates a session, sends
+the prompt again, or republishes customizations. If the host has forgotten its
+service, status remains disconnected/unavailable. A new process cannot recover
+the old owner's service in this slice. Retained exact terminal evidence allows
+the owner to exit even if an observer collected it while the owner was offline.
+
 Store layout: `<store>/<operation>/record.json`, protected by a separate OS lock
 file. The manifest includes the action map; the server can inspect it to assert
 that each mutation is preceded by a committed typed intent. The record contains
 no endpoint tokens. A storage lock releases on crash, but cannot recreate an
 action's single dispatch claim.
 
+Managed status lives alongside the journal as `owner-<key-hash>.json`; its
+separate `owner-<key-hash>.lock` is held for the service lifetime. Private
+diagnostics go to `owner-<key-hash>.log`. These files never grant dispatch
+authority. The owner request is passed through a private pipe, not a request
+file that must outlive the Glade caller.
+
 Checkpoints flush the file and publish it atomically. Directory flushing is
 implemented on Unix; Windows power-loss durability is not qualified by this
 slice. The acceptance tests exercise process interruption and recovery.
+Detached process behavior is qualified on Unix; Windows detach flags are
+implemented, but Windows runtime and power-loss behavior require their own
+acceptance run.
 
 Reconcile and result resolve references without the original Glade call, so later
 tool calls can collect Fable independently. The host controls access to the store.

@@ -75,17 +75,30 @@ impl Store {
         Ok(locked)
     }
     pub fn lock_ref(&self, reference: &ActionRef) -> Result<Locked> {
-        if reference.version != 1 || reference.kind != "start" || reference.key.is_empty() {
-            return Err("invalid action reference".into());
-        }
-        let locked = self.lock_id(&reference.operation)?;
-        if !locked.record.keys.contains(&reference.key)
-            || (!locked.record.actions.contains_key(&reference.key)
-                && !locked.record.rejections.contains_key(&reference.key))
+        let locked = self.lock_manifest_ref(reference)?;
+        if !locked.record.actions.contains_key(&reference.key)
+            && !locked.record.rejections.contains_key(&reference.key)
         {
             return Err("action reference is not recorded".into());
         }
         Ok(locked)
+    }
+    pub fn lock_manifest_ref(&self, reference: &ActionRef) -> Result<Locked> {
+        if reference.version != 1 || reference.kind != "start" || reference.key.is_empty() {
+            return Err("invalid action reference".into());
+        }
+        let locked = self.lock_id(&reference.operation)?;
+        if !locked.record.keys.contains(&reference.key) {
+            return Err("action reference is not recorded".into());
+        }
+        Ok(locked)
+    }
+    pub fn owner_path(&self, reference: &ActionRef, suffix: &str) -> PathBuf {
+        self.root.join(&reference.operation).join(format!(
+            "owner-{}.{}",
+            hash(reference.key.as_bytes()),
+            suffix
+        ))
     }
     fn lock_id(&self, operation: &str) -> Result<Locked> {
         if operation.len() != 64
@@ -165,7 +178,7 @@ impl Failure {
         }
     }
 }
-fn open_lock(path: &Path) -> Result<File> {
+pub(super) fn open_lock(path: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]

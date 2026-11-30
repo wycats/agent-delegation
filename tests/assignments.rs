@@ -155,6 +155,7 @@ esac
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let workspace = Url::from_file_path(&self.dir).unwrap();
         let mut registered = false;
+        let mut registered_nonce = Value::Null;
         let mut started = previous.map(str::to_owned);
         let mut completed = matches!(end, End::AlreadyDone);
         let mut read_skill = false;
@@ -192,7 +193,10 @@ esac
                         let reply = ws.next().await.unwrap().unwrap();
                         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
                         assert_eq!(reply["id"], 89);
-                        assert_eq!(reply["result"], json!({"data": "c2tpbGw="}));
+                        assert_eq!(
+                            reply["result"],
+                            json!({"data": "c2tpbGw=", "encoding":"base64"})
+                        );
                     }
                     ws.send(Message::text(json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32008,"message":"expired"}}).to_string())).await.unwrap();
                     continue;
@@ -229,7 +233,7 @@ esac
                                 json!([{"type":"skill","name":"review"}])
                             };
                             json!({"provider":"example","chats":[{"resource":CHAT}],"workingDirectories":[workspace.as_str()],"customizations":
-                                if registered {json!([{"id":self.plugin_uri,"type":"plugin","clientId":"saved-client","load":{"kind":"loaded"},"children":skills}])}else{json!([])}})
+                                if registered {json!([{"id":self.plugin_uri,"uri":self.plugin_uri,"type":"plugin","clientId":"saved-client","nonce":registered_nonce,"load":{"kind":"loaded"},"children":skills}])}else{json!([])}})
                         }
                         CHAT => {
                             let active = if completed {
@@ -300,6 +304,9 @@ esac
                                 self.plugin_uri
                             );
                             registered = true;
+                            registered_nonce =
+                                action["activeClient"]["customizations"][0]["nonce"].clone();
+                            assert_eq!(registered_nonce, "fixture:saved-client:resource-base64-v1");
                             if mode == "watch" && previous.is_some() {
                                 ws.send(Message::text(json!({"jsonrpc":"2.0","method":"resourceRead","id":88,"params":{"uri":format!("{}/SKILL.md",self.plugin_uri)}}).to_string())).await.unwrap();
                             }
@@ -349,7 +356,7 @@ esac
                     continue;
                 }
                 None if m["id"] == 88 => {
-                    assert_eq!(m["result"], json!({"data":"c2tpbGw="}));
+                    assert_eq!(m["result"], json!({"data":"c2tpbGw=","encoding":"base64"}));
                     read_skill = true;
                     for (seq, (channel, turn)) in (20..).zip([
                         ("ahp-chat:/unrelated", started.as_deref().unwrap()),

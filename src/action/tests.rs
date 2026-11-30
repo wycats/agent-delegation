@@ -13,7 +13,7 @@ fn original() -> Original {
         recorded_input: json!({"fable":"Review Fable","neon":"Review Neon","note":null}),
     }
 }
-fn setup() -> (TempDir, Store, Start) {
+pub(super) fn setup() -> (TempDir, Store, Start) {
     let root = TempDir::new().unwrap();
     let store = Store::new(&root.path().join("store"));
     let config = root.path().join("route.json");
@@ -32,7 +32,7 @@ fn setup() -> (TempDir, Store, Start) {
         .unwrap();
     (root, store, req)
 }
-fn terminal(a: &ActionRecord) -> Value {
+pub(super) fn terminal(a: &ActionRecord) -> Value {
     json!({"id":a.turn_id,"state":"complete","message":{"text":a.request.prompt,"model":{"id":"fixture-model","config":{"thinkingLevel":"High"}}},"responseParts":[{"kind":"markdown","content":"retained review"}]})
 }
 #[derive(Default)]
@@ -304,7 +304,7 @@ fn racing_claims_grant_exactly_one_dispatch_owner() {
 }
 
 #[test]
-fn only_original_owner_can_close_before_effects_and_permits_are_one_way() {
+fn only_original_owner_can_close_before_turn_dispatch_and_permits_are_one_way() {
     let (_root, store, req) = setup();
     let (_, owned) = claim(&store, &req).unwrap();
     let (owner, _) = owned.unwrap();
@@ -343,6 +343,37 @@ fn only_original_owner_can_close_before_effects_and_permits_are_one_way() {
     let (a, permit) = owner.begin(&store, Stage::Creating).unwrap();
     assert!(owner.begin(&store, Stage::Creating).is_err());
     assert!(permit.check(&a, "turn").is_err());
+    assert!(
+        owner
+            .advance(
+                &store,
+                Stage::Closed {
+                    reason: "session creation happened, but no prompt was sent".into()
+                }
+            )
+            .is_ok()
+    );
+    assert!(claim(&store, &req).unwrap().1.is_none());
+
+    let (_root, store, req) = setup();
+    let (owner, _) = claim(&store, &req).unwrap().1.unwrap();
+    owner.begin(&store, Stage::Creating).unwrap();
+    owner
+        .advance(
+            &store,
+            Stage::Located {
+                chat: "ahp-chat:/created".into(),
+            },
+        )
+        .unwrap();
+    owner
+        .begin(
+            &store,
+            Stage::Sending {
+                chat: "ahp-chat:/created".into(),
+            },
+        )
+        .unwrap();
     assert!(
         owner
             .advance(

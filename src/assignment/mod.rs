@@ -2,7 +2,7 @@
 use crate::invocation::AssignmentCommand;
 mod binding;
 mod connection;
-mod plugin;
+pub(crate) mod plugin;
 pub(crate) mod profile;
 mod result;
 
@@ -172,7 +172,13 @@ impl Assignment {
             .any(|p| {
                 p["type"] == "plugin"
                     && p["id"] == uri
+                    && p["uri"] == uri
                     && p["clientId"] == self.receipt["clientId"]
+                    && p["nonce"]
+                        == plugin::nonce(
+                            self.config.plugin_revision.as_deref(),
+                            self.receipt["clientId"].as_str().unwrap(),
+                        )
                     && p["load"]["kind"] == "loaded"
                     && self.config.required_skills.iter().all(|name| {
                         p["children"]
@@ -209,7 +215,7 @@ impl Assignment {
                 "clientId": self.receipt["clientId"], "displayName": "Codex delegation", "tools": [],
                 "customizations": [{
                     "type": "plugin", "id": uri, "uri": uri, "name": name,
-                    "enabled": true, "nonce": self.config.plugin_revision
+                    "enabled": true, "nonce": plugin::nonce(self.config.plugin_revision.as_deref(), self.receipt["clientId"].as_str().unwrap())
                 }]
             }
         });

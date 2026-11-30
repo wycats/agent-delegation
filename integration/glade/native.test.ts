@@ -77,16 +77,17 @@ test('failed spawn is an interruption only after the child closes', async () => 
   }
 })
 
-for (const mode of ['signal', 'domain', 'protocol', 'shape'] as const) {
-  test(`start ${mode}: only process interruption recovers the same action`, async () => {
-    const root = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'delegation-boundary-'),
-    )
-    try {
-      const executable = path.join(root, 'fixture.cjs')
-      await fs.writeFile(
-        executable,
-        `#!/usr/bin/env node
+for (const verb of ['start', 'launch'] as const) {
+  for (const mode of ['signal', 'domain', 'protocol', 'shape'] as const) {
+    test(`${verb} ${mode}: only process interruption recovers the same action`, async () => {
+      const root = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'delegation-boundary-'),
+      )
+      try {
+        const executable = path.join(root, 'fixture.cjs')
+        await fs.writeFile(
+          executable,
+          `#!/usr/bin/env node
 const fs = require('node:fs')
 const [verb, store, file] = process.argv.slice(3)
 const request = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -104,49 +105,56 @@ if (verb === 'recover') {
   process.stdout.write('invalid protocol output')
 }
 `,
-        { mode: 0o700 },
-      )
-      const native = new NativeDelegation(executable, root, {})
-      const call = {
-        reference: { runId: 'original-run', stepId: 'original-step' },
-        submissionId: 'original-submission',
-        callId: 'original-call',
-        recordedInput: { fable: 'ownership', neon: 'recovery' },
-      } as ProductToolInvocation
-      const start = native
-        .forCall(call)
-        .start('neon', { target: 'work-neon', prompt: 'recovery' })
-      if (mode === 'signal') assert.equal((await start).status, 'uncertain')
-      else
-        await assert.rejects(
-          start,
-          mode === 'domain'
-            ? /identity or recorded input differs/
-            : mode === 'shape'
-              ? /returned an invalid response/
-              : SyntaxError,
+          { mode: 0o700 },
         )
-      const calls = (await fs.readFile(path.join(root, 'calls.jsonl'), 'utf8'))
-        .trim()
-        .split('\n')
-        .map((line) => JSON.parse(line))
-      assert.deepEqual(
-        calls.map((call) => call.verb),
-        mode === 'signal' ? ['start', 'recover'] : ['start'],
-      )
-      assert.deepEqual(calls[0].request.original, originalCall(call))
-      if (mode === 'signal')
-        assert.deepEqual(calls[1].request, {
-          original: originalCall(call),
-          expectedStart: {
-            key: 'neon',
-            request: { kind: 'start', target: 'work-neon', prompt: 'recovery' },
-          },
-        })
-    } finally {
-      await fs.rm(root, { recursive: true, force: true })
-    }
-  })
+        const native = new NativeDelegation(executable, root, {})
+        const call = {
+          reference: { runId: 'original-run', stepId: 'original-step' },
+          submissionId: 'original-submission',
+          callId: 'original-call',
+          recordedInput: { fable: 'ownership', neon: 'recovery' },
+        } as ProductToolInvocation
+        const start = native
+          .forCall(call)
+          [verb]('neon', { target: 'work-neon', prompt: 'recovery' })
+        if (mode === 'signal') assert.equal((await start).status, 'uncertain')
+        else
+          await assert.rejects(
+            start,
+            mode === 'domain'
+              ? /identity or recorded input differs/
+              : mode === 'shape'
+                ? /returned an invalid response/
+                : SyntaxError,
+          )
+        const calls = (
+          await fs.readFile(path.join(root, 'calls.jsonl'), 'utf8')
+        )
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+        assert.deepEqual(
+          calls.map((call) => call.verb),
+          mode === 'signal' ? [verb, 'recover'] : [verb],
+        )
+        assert.deepEqual(calls[0].request.original, originalCall(call))
+        if (mode === 'signal')
+          assert.deepEqual(calls[1].request, {
+            original: originalCall(call),
+            expectedStart: {
+              key: 'neon',
+              request: {
+                kind: 'start',
+                target: 'work-neon',
+                prompt: 'recovery',
+              },
+            },
+          })
+      } finally {
+        await fs.rm(root, { recursive: true, force: true })
+      }
+    })
+  }
 }
 
 test('bridge preserves a multibyte review split between stdout chunks', async () => {
@@ -168,7 +176,10 @@ setTimeout(() => process.stdout.write(bytes.subarray(split)), 50)
     const result = await native.invoke<{
       turn: { responseParts: { content: string }[] }
     }>('result', {})
-    assert.equal(result.turn.responseParts[0]!.content, 'Fable: café 🦊 — 東京')
+    assert.equal(
+      result.turn.responseParts[0]!.content,
+      'Fable: café 🦊 — 東京',
+    )
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
@@ -271,6 +282,36 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
       key: 'fable',
       kind: 'start',
     }
+    const accepted = {
+      status: 'accepted',
+      action: reference,
+      assignment: reference,
+    }
+    const status = {
+      submission: accepted,
+      owner: {
+        state: 'needs-recovery',
+        connected: false,
+        skills: 'unavailable',
+        pid: 123,
+        updatedAt: '2026-11-30T00:00:00Z',
+        detail: null,
+        resourceReads: 1,
+        lastResourceReadAt: '2026-11-30T00:00:00Z',
+      },
+      observation: {
+        state: 'unknown',
+        turnId: 'turn',
+        terminalState: null,
+        pendingApprovals: null,
+        inputNeeded: null,
+      },
+    }
+    const setupFailure = {
+      phase: 'create-session',
+      code: 'managed-settings-timeout',
+      rpcCode: -32603,
+    }
     const valid = {
       status: 'terminal',
       assignment: reference,
@@ -303,7 +344,15 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
       },
     }
     const cases = [
-      ...['prepare', 'start', 'recover', 'reconcile', 'result'].map((verb) => ({
+      ...[
+        'prepare',
+        'start',
+        'launch',
+        'recover',
+        'reconcile',
+        'result',
+        'status',
+      ].map((verb) => ({
         verb,
         value: {},
       })),
@@ -348,6 +397,25 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
         verb: 'result',
         value: { ...valid, turn: { ...valid.turn, responseParts: [{}] } },
       },
+      ...[
+        { ...status, owner: { ...status.owner, connected: 'false' } },
+        { ...status, owner: { ...status.owner, skills: 'available' } },
+        { ...status, owner: { ...status.owner, resourceReads: -1 } },
+        { ...status, observation: { ...status.observation, inputNeeded: 0 } },
+        {
+          ...status,
+          observation: { ...status.observation, pendingApprovals: -1 },
+        },
+      ].map((value) => ({ verb: 'status', value })),
+      ...[
+        { ...setupFailure, phase: 'arbitrary-host-phase' },
+        { ...setupFailure, code: 'arbitrary-host-message' },
+        { ...setupFailure, rpcCode: '-32603' },
+        { ...setupFailure, detail: 'private-host-diagnostic' },
+      ].map((setupFailure) => ({
+        verb: 'status',
+        value: { ...status, owner: { ...status.owner, setupFailure } },
+      })),
     ]
     for (const { verb, value } of cases) {
       await fs.writeFile(path.join(root, 'reply.json'), JSON.stringify(value))
@@ -358,6 +426,25 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
     }
     await fs.writeFile(path.join(root, 'reply.json'), JSON.stringify(valid))
     assert.deepEqual(await native.invoke('result', {}), valid)
+    await fs.writeFile(path.join(root, 'reply.json'), JSON.stringify(status))
+    assert.deepEqual(await native.invoke('status', {}), status)
+    const diagnosed = { ...status, owner: { ...status.owner, setupFailure } }
+    await fs.writeFile(
+      path.join(root, 'reply.json'),
+      JSON.stringify(diagnosed),
+    )
+    assert.deepEqual(await native.invoke('status', {}), diagnosed)
+    const rejected = {
+      status: 'rejected',
+      action: reference,
+      code: 'host-rejected',
+      reason: 'The host rejected the exact original turn; no retry was sent.',
+    }
+    await fs.writeFile(
+      path.join(root, 'reply.json'),
+      JSON.stringify(rejected),
+    )
+    assert.deepEqual(await native.invoke('launch', {}), rejected)
     for (const state of ['cancelled', 'error']) {
       const { responseParts: _parts, ...turn } = valid.turn
       const withoutParts = { ...valid, turn: { ...turn, state } }
