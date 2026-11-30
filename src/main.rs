@@ -1,5 +1,6 @@
 //! Attach to a chat on the local VS Code Agent Host.
 //! Discovers credentials in memory through VS Code; never writes or prints them.
+mod action;
 mod assignment;
 mod invocation;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
@@ -411,6 +412,17 @@ async fn main() {
         Err(UsageError::Assignment) => assignment_error(USAGE),
     };
     match call {
+        Invocation::Action {
+            command,
+            store,
+            request,
+        } => match action::run(command, &store, &request).await {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        },
         Invocation::Help(topic) => print_help(topic),
         Invocation::SavedResult { receipt } => match assignment::saved_result(&receipt) {
             Ok(result) => println!("{result}"),
@@ -451,7 +463,7 @@ async fn main() {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "agent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google> <command> [arguments]\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help"
+            "agent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google> <command> [arguments]\nagent-delegation action <prepare|start|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {

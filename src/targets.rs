@@ -1,6 +1,6 @@
 use crate::invocation::{
-    AssignmentCommand, ChatAction, ChatCommand, Editor, HelpTopic, Invocation, ProviderArgs,
-    UsageError,
+    ActionCommand, AssignmentCommand, ChatAction, ChatCommand, Editor, HelpTopic, Invocation,
+    ProviderArgs, UsageError,
 };
 use ahp_types::state::PendingMessageKind;
 use serde::Deserialize;
@@ -257,6 +257,27 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         "claude" => Ok(Invocation::Claude(provider_args(rest, None)?)),
         "google" => Ok(Invocation::Google(provider_args(rest, None)?)),
         "ahp" => ahp(rest, None),
+        "action" => {
+            let [command, store, request] = rest else {
+                return Err(
+                    "use action <prepare|start|recover|reconcile|result> <store> <request.json>"
+                        .into(),
+                );
+            };
+            let command = match command.as_str() {
+                "prepare" => ActionCommand::Prepare,
+                "start" => ActionCommand::Start,
+                "recover" => ActionCommand::Recover,
+                "reconcile" => ActionCommand::Reconcile,
+                "result" => ActionCommand::Result,
+                _ => return Err("unknown action command".into()),
+            };
+            Ok(Invocation::Action {
+                command,
+                store: store.into(),
+                request: request.into(),
+            })
+        }
         _ => ahp(args, None), // Original unprefixed AHP commands.
     }
 }

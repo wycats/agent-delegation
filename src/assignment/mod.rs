@@ -2,10 +2,10 @@
 use crate::invocation::AssignmentCommand;
 mod connection;
 mod plugin;
-mod profile;
+pub(crate) mod profile;
 mod result;
 
-pub(crate) use result::saved_result;
+pub(crate) use result::{saved_result, verify_terminal_turn};
 
 use connection::Connection;
 use plugin::Plugin;

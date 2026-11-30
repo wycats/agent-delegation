@@ -3,6 +3,11 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
 pub enum Invocation {
+    Action {
+        command: ActionCommand,
+        store: PathBuf,
+        request: PathBuf,
+    },
     Help(HelpTopic),
     SavedResult {
         receipt: PathBuf,
@@ -19,6 +24,15 @@ pub enum Invocation {
     },
     Claude(ProviderArgs),
     Google(ProviderArgs),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ActionCommand {
+    Prepare,
+    Start,
+    Recover,
+    Reconcile,
+    Result,
 }
 
 #[derive(Debug, PartialEq)]

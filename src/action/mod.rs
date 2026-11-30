@@ -1,0 +1,353 @@
+//! Durable, single-owner actions. The journal grants one dispatch claim; taking
+//! its storage lock later never grants another. Recovery only reads evidence.
+mod backend;
+mod store;
+mod types;
+
+use crate::invocation::ActionCommand;
+use backend::{Ahp, AssignmentBackend};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    path::{Path, PathBuf},
+};
+use store::Store;
+use types::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prepare {
+    original: Original,
+    keys: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    original: Original,
+    key: String,
+    kind: String,
+    target: String,
+    config: PathBuf,
+    prompt: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recover {
+    original: Original,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reconcile {
+    action: ActionRef,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Collect {
+    assignment: ActionRef,
+}
+
+/// Non-cloneable authority held only by the process that created the claim.
+/// It is never reconstructed from a retained reference or loaded journal.
+struct Owner {
+    reference: ActionRef,
+    token: String,
+}
+/// One mutation, issued only after its typed intent has been durably published.
+struct SendPermit {
+    owner: String,
+    session: String,
+    turn_id: String,
+    step: &'static str,
+}
+impl SendPermit {
+    fn check(self, action: &ActionRecord, step: &str) -> Result<()> {
+        if self.owner != action.owner
+            || self.session != action.session
+            || self.turn_id != action.turn_id
+            || self.step != step
+        {
+            return Err("send permit differs from recorded intent".into());
+        }
+        Ok(())
+    }
+}
+impl Owner {
+    fn advance(&self, store: &Store, next: Stage) -> Result<ActionRecord> {
+        let mut locked = store.lock_ref(&self.reference)?;
+        let a = locked.record.actions.get_mut(&self.reference.key).unwrap();
+        if a.owner != self.token {
+            return Err("action owner differs".into());
+        }
+        let valid = matches!(
+            (&a.progress, &next),
+            (Stage::Claimed, Stage::Creating | Stage::Closed { .. })
+                | (Stage::Creating, Stage::Located { .. })
+                | (Stage::Located { .. }, Stage::Sending { .. })
+        );
+        if !valid {
+            return Err("action owner cannot advance this stage".into());
+        }
+        if let (Some(before), Some(after)) = (a.progress.chat(), next.chat()) {
+            if before != after {
+                return Err("recorded chat cannot change".into());
+            }
+        }
+        a.progress = next;
+        let action = a.clone();
+        locked.save()?;
+        Ok(action)
+    }
+    fn begin(&self, store: &Store, next: Stage) -> Result<(ActionRecord, SendPermit)> {
+        let step = match &next {
+            Stage::Creating => "create",
+            Stage::Sending { .. } => "turn",
+            _ => return Err("stage is not a mutation intent".into()),
+        };
+        let a = self.advance(store, next)?;
+        let permit = SendPermit {
+            owner: self.token.clone(),
+            session: a.session.clone(),
+            turn_id: a.turn_id.clone(),
+            step,
+        };
+        Ok((a, permit))
+    }
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    serde_json::from_reader(File::open(path).map_err(|_| "cannot open action request")?)
+        .map_err(|_| "invalid action request".into())
+}
+
+pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> Result<Value> {
+    let store = Store::new(root);
+    match command {
+        ActionCommand::Prepare => {
+            let req: Prepare = read(request)?;
+            let keys: BTreeSet<_> = req.keys.iter().cloned().collect();
+            if keys.len() != req.keys.len() {
+                return Err("duplicate expected action key".into());
+            }
+            let record = store.prepare(&req.original, keys)?;
+            Ok(json!({"operation":record.original.id()?,"keys":record.keys}))
+        }
+        ActionCommand::Start => start(&store, read(request)?).await,
+        ActionCommand::Recover => {
+            let req: Recover = read(request)?;
+            recover(&store, &req.original)
+        }
+        ActionCommand::Reconcile => {
+            let req: Reconcile = read(request)?;
+            reconcile(&store, &req.action).await
+        }
+        ActionCommand::Result => {
+            let req: Collect = read(request)?;
+            result(&store, &req.assignment)
+        }
+    }
+}
+
+fn recover(store: &Store, original: &Original) -> Result<Value> {
+    let locked = store.lock(original)?;
+    Ok(Value::Object(
+        locked
+            .record
+            .keys
+            .iter()
+            .map(|key| (key.clone(), locked.record.outcome(key)))
+            .collect(),
+    ))
+}
+
+fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionRecord)>)> {
+    let request = Request {
+        kind: req.kind.clone(),
+        target: req.target.clone(),
+        prompt: req.prompt.clone(),
+    };
+    let request_digest = request.digest()?;
+    let mut locked = store.lock(&req.original)?;
+    if !locked.record.keys.contains(&req.key) {
+        return Err("action key absent from operation manifest".into());
+    }
+    if let Some(a) = locked.record.actions.get(&req.key) {
+        if a.request_digest != request_digest {
+            return Err("action request differs at this address".into());
+        }
+        return Ok((locked.record.outcome(&req.key), None));
+    }
+    // Read the mutable config only for an unclaimed key. It is never a recovery
+    // dependency, and route validation precedes even a session-creation effect.
+    if !req.config.is_absolute() {
+        return Err("action config must be an absolute path".into());
+    }
+    let route: Value = read(&req.config)?;
+    Ahp::validate_route(&route)?;
+    let route_digest = digest(&route)?;
+    let owner = Owner {
+        reference: ActionRef::new(req.original.id()?, req.key.clone()),
+        token: uuid::Uuid::new_v4().to_string(),
+    };
+    let a = ActionRecord {
+        request,
+        request_digest,
+        route,
+        route_digest,
+        owner: owner.token.clone(),
+        session: format!("ahp-session:/{}", uuid::Uuid::new_v4()),
+        turn_id: uuid::Uuid::new_v4().to_string(),
+        client_id: uuid::Uuid::new_v4().to_string(),
+        client_seq: 1,
+        progress: Stage::Claimed,
+        terminal: None,
+    };
+    locked.record.actions.insert(req.key.clone(), a.clone());
+    locked.save()?;
+    Ok((locked.record.outcome(&req.key), Some((owner, a))))
+}
+
+async fn start(store: &Store, req: Start) -> Result<Value> {
+    let (outcome, claimed) = claim(store, &req)?;
+    let Some((owner, a)) = claimed else {
+        return Ok(outcome);
+    };
+    let mut backend = match Ahp::connect(&a, false).await {
+        Ok(backend) => backend,
+        Err(_) => {
+            // Only the original owner can close this claim before any mutation.
+            // A later process finding Claimed must leave it uncertain.
+            owner.advance(
+                store,
+                Stage::Closed {
+                    reason: "The original owner closed before dispatch after preflight failed."
+                        .into(),
+                },
+            )?;
+            return Ok(store.lock_ref(&owner.reference)?.record.outcome(&req.key));
+        }
+    };
+    execute_owner(store, &owner, &mut backend).await
+}
+
+async fn execute_owner<B: AssignmentBackend<Intent = ActionRecord, Locator = String>>(
+    store: &Store,
+    owner: &Owner,
+    backend: &mut B,
+) -> Result<Value> {
+    let (a, permit) = owner.begin(store, Stage::Creating)?;
+    let chat = match backend.create(&a, permit).await {
+        Ok(chat) => chat,
+        Err(_) => return outcome(store, &owner.reference),
+    };
+    if !chat.starts_with("ahp-chat:/") {
+        return outcome(store, &owner.reference);
+    }
+    // If publication fails, the function returns immediately. In particular a
+    // known created chat is never used to send before it has been retained.
+    owner.advance(store, Stage::Located { chat: chat.clone() })?;
+    let (a, permit) = owner.begin(store, Stage::Sending { chat: chat.clone() })?;
+    if backend.start(&a, &chat, permit).await.is_err() {
+        return outcome(store, &owner.reference);
+    }
+    if let Ok(Some(turn)) = backend.observe(&a, &chat).await {
+        // Failure after remote acceptance remains uncertainty, never an
+        // AssignmentRef derived from uncommitted in-memory state.
+        if commit_evidence(store, &owner.reference, &turn).is_err() {
+            return Ok(uncertain(&owner.reference));
+        }
+    }
+    outcome(store, &owner.reference)
+}
+fn uncertain(reference: &ActionRef) -> Value {
+    json!({"status":"uncertain","action":reference,"reason":"Acceptance has not been established."})
+}
+fn outcome(store: &Store, reference: &ActionRef) -> Result<Value> {
+    Ok(store.lock_ref(reference)?.record.outcome(&reference.key))
+}
+
+fn verify_evidence(a: &ActionRecord, turn: &Value) -> Result<bool> {
+    let route =
+        crate::assignment::profile::Config::from_route(a.route.clone()).map_err(str::to_owned)?;
+    if turn["id"] != a.turn_id
+        || turn["message"]["text"] != a.request.prompt
+        || turn["message"]["model"] != route.target.model.selection()
+    {
+        return Err("exact turn evidence differs from recorded request".into());
+    }
+    let terminal = matches!(
+        turn["state"].as_str(),
+        Some("complete" | "error" | "cancelled")
+    );
+    if terminal {
+        let raw = serde_json::value::to_raw_value(turn).map_err(|_| "invalid terminal turn")?;
+        crate::assignment::verify_terminal_turn(
+            &raw,
+            &a.turn_id,
+            &hash(a.request.prompt.as_bytes()),
+            None,
+        )
+        .map_err(str::to_owned)?;
+    } else if turn.get("state").is_some() {
+        return Err("unrecognized turn state".into());
+    }
+    Ok(terminal)
+}
+fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result<()> {
+    let mut locked = store.lock_ref(reference)?;
+    let a = locked.record.actions.get_mut(&reference.key).unwrap();
+    // Once retained, the original terminal result wins over later replay.
+    if a.terminal.is_some() {
+        return Ok(());
+    }
+    if !matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. }) {
+        return Err("turn evidence precedes committed send intent".into());
+    }
+    let terminal = verify_evidence(a, turn)?;
+    let chat = a.progress.chat().unwrap().to_owned();
+    a.progress = Stage::Accepted { chat };
+    if terminal {
+        a.terminal = Some(turn.clone());
+    }
+    locked.save()
+}
+
+async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
+    let a = {
+        let locked = store.lock_ref(reference)?;
+        locked.record.actions[&reference.key].clone()
+    };
+    if a.terminal.is_some() || !matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. })
+    {
+        return outcome(store, reference);
+    }
+    let Some(chat) = a.progress.chat().map(str::to_owned) else {
+        return outcome(store, reference);
+    };
+    if let Ok(mut backend) = Ahp::connect(&a, true).await {
+        if let Ok(Some(turn)) = backend.observe(&a, &chat).await {
+            // Bad/absent/newly unreachable evidence cannot regress acceptance.
+            if commit_evidence(store, reference, &turn).is_err()
+                && !matches!(a.progress, Stage::Accepted { .. })
+            {
+                return Ok(uncertain(reference));
+            }
+        }
+    }
+    outcome(store, reference)
+}
+fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
+    let locked = store.lock_ref(reference)?;
+    let a = &locked.record.actions[&reference.key];
+    let Some(turn) = &a.terminal else {
+        return Ok(json!({"status":"unknown","reason":"No retained terminal result."}));
+    };
+    verify_evidence(a, turn)?;
+    Ok(
+        json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn}),
+    )
+}
+
+#[cfg(test)]
+mod tests;

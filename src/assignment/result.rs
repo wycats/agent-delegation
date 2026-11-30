@@ -112,19 +112,7 @@ pub(crate) fn saved_result(receipt_path: &Path) -> Result<String, &'static str> 
         let snapshot: Snapshot = read(&path)?;
         (path, snapshot.exact_turn(chat, turn_id)?, None)
     };
-    let turn: Turn = serde_json::from_str(raw.get()).map_err(|_| "invalid saved turn")?;
-    let mapped = turn.id != turn_id;
-    if turn.id.is_empty() || (mapped && event_id.as_deref() != Some(&turn.id)) {
-        return Err("missing recorded turn-to-event mapping");
-    }
-    if !matches!(turn.state.as_str(), "complete" | "error" | "cancelled") {
-        return Err("saved turn is not terminal");
-    }
-    // Copilot can omit the submitted file's final newline when restoring a message.
-    let text = turn.message.text;
-    if digest(&text) != prompt_hash && !(mapped && digest(&format!("{text}\n")) == prompt_hash) {
-        return Err("saved turn prompt differs from receipt");
-    }
+    verify_terminal_turn(&raw, turn_id, prompt_hash, event_id.as_deref())?;
     // Forward the archived entry verbatim, including provider-specific numeric fields.
     serde_json::to_string(&SavedResult {
         session,
@@ -135,4 +123,27 @@ pub(crate) fn saved_result(receipt_path: &Path) -> Result<String, &'static str> 
         turn: &raw,
     })
     .map_err(|_| "cannot serialize saved result")
+}
+
+/// Shared exact-turn validation for historical receipts and durable actions.
+pub(crate) fn verify_terminal_turn(
+    raw: &RawValue,
+    turn_id: &str,
+    prompt_hash: &str,
+    event_id: Option<&str>,
+) -> Result<(), &'static str> {
+    let turn: Turn = serde_json::from_str(raw.get()).map_err(|_| "invalid saved turn")?;
+    let mapped = turn.id != turn_id;
+    if turn.id.is_empty() || (mapped && event_id != Some(&turn.id)) {
+        return Err("missing recorded turn-to-event mapping");
+    }
+    if !matches!(turn.state.as_str(), "complete" | "error" | "cancelled") {
+        return Err("saved turn is not terminal");
+    }
+    // Copilot can omit the submitted file's final newline when restoring a message.
+    let text = turn.message.text;
+    if digest(&text) != prompt_hash && !(mapped && digest(&format!("{text}\n")) == prompt_hash) {
+        return Err("saved turn prompt differs from receipt");
+    }
+    Ok(())
 }

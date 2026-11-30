@@ -10,15 +10,26 @@ use std::{
 use tempfile::NamedTempFile;
 
 #[derive(Deserialize, PartialEq)]
-pub(super) struct Model {
+pub(crate) struct Model {
     pub id: String,
     #[serde(rename = "thinkingLevel")]
     pub thinking: Option<String>,
 }
 
+impl Model {
+    /// The same selection is sent to AHP and checked in retained turn evidence.
+    pub fn selection(&self) -> Value {
+        let mut selection = serde_json::json!({"id": self.id});
+        if let Some(level) = &self.thinking {
+            selection["config"] = serde_json::json!({"thinkingLevel": level});
+        }
+        selection
+    }
+}
+
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Target {
+pub(crate) struct Target {
     pub cli: PathBuf,
     pub profile: PathBuf,
     pub instance_id: String,
@@ -33,7 +44,7 @@ pub(super) struct Target {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Config {
+pub(crate) struct Config {
     #[serde(flatten)]
     pub target: Target,
     #[serde(default)]
@@ -53,23 +64,7 @@ impl Config {
         if *t != saved {
             return Err("config and receipt identify different targets");
         }
-        if !t.cli.is_absolute()
-            || !t.profile.is_absolute()
-            || !t.workspace.is_absolute()
-            || t.instance_id.is_empty()
-            || t.model.id.is_empty()
-            || t.model.thinking.as_ref().is_some_and(String::is_empty)
-        {
-            return Err("incomplete assignment target");
-        }
-        if t.plugin_root.as_ref().is_some_and(|p| !p.is_absolute())
-            || (t.plugin_root.is_none() && !config.required_skills.is_empty())
-            || (t.plugin_root.is_some()
-                && config.plugin_revision.as_deref().unwrap_or("").is_empty())
-            || config.required_skills.iter().any(String::is_empty)
-        {
-            return Err("invalid plugin configuration");
-        }
+        config.validate_route()?;
         if !receipt["session"]
             .as_str()
             .is_some_and(|s| s.starts_with("ahp-session:/"))
@@ -85,10 +80,38 @@ impl Config {
                 return Err("invalid saved sequence number");
             }
         }
-        if config.wait_ms == Some(0) {
+        Ok(config)
+    }
+
+    pub fn from_route(value: Value) -> Result<Self> {
+        let config: Self =
+            serde_json::from_value(value).map_err(|_| "invalid assignment config")?;
+        config.validate_route()?;
+        Ok(config)
+    }
+
+    fn validate_route(&self) -> Result<()> {
+        let t = &self.target;
+        if !t.cli.is_absolute()
+            || !t.profile.is_absolute()
+            || !t.workspace.is_absolute()
+            || t.instance_id.is_empty()
+            || t.model.id.is_empty()
+            || t.model.thinking.as_ref().is_some_and(String::is_empty)
+        {
+            return Err("incomplete assignment target");
+        }
+        if t.plugin_root.as_ref().is_some_and(|p| !p.is_absolute())
+            || (t.plugin_root.is_none() && !self.required_skills.is_empty())
+            || (t.plugin_root.is_some() && self.plugin_revision.as_deref().unwrap_or("").is_empty())
+            || self.required_skills.iter().any(String::is_empty)
+        {
+            return Err("invalid plugin configuration");
+        }
+        if self.wait_ms == Some(0) {
             return Err("waitMs must be positive");
         }
-        Ok(config)
+        Ok(())
     }
 
     pub fn verify_workspace(&self, directories: &Value) -> Result<()> {
