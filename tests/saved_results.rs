@@ -35,6 +35,10 @@ fn offline_result_preserves_identity_across_repeated_prompts_and_editor_reload()
     snapshot(json!([turn, other]));
     let answer: Value = serde_json::from_slice(&result().stdout).unwrap();
     assert_eq!(answer["turn"], turn);
+    // Offline result never reads connection metadata, even if repair is needed.
+    let before_binding = result().stdout;
+    fs::write(dir.path().join("receipt.json.connection.json"), "{broken").unwrap();
+    assert_eq!(result().stdout, before_binding);
     // Forward provider metadata even when it exceeds the host's numeric range.
     let literal =
         turn.to_string()

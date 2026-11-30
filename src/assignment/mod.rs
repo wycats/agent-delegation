@@ -1,5 +1,6 @@
 //! Full assignments attach to a saved AHP 1.1 session for the lifetime of its turn.
 use crate::invocation::AssignmentCommand;
+mod binding;
 mod connection;
 mod plugin;
 pub(crate) mod profile;
@@ -7,7 +8,8 @@ mod result;
 
 pub(crate) use result::{saved_result, verify_terminal_turn};
 
-use connection::Connection;
+use binding::Binding;
+use connection::{Connection, InstanceBinding};
 use plugin::Plugin;
 use profile::{Config, ReceiptLock, read_json, save, sidecar};
 use serde_json::{Value, json};
@@ -56,6 +58,71 @@ struct Assignment {
     receipt_path: PathBuf,
     receipt: Value,
     conn: Connection,
+    bound_provider: Option<String>,
+}
+
+async fn observe_scope(
+    config: &Config,
+    conn: &mut Connection,
+    bound_provider: Option<&str>,
+) -> Result<(Value, Value, String)> {
+    let session = conn.session.clone();
+    let chat = conn.chat.clone();
+    let session_state = conn.snapshot(&session).await?;
+    let provider = config.verify_session(&session_state, &chat, bound_provider)?;
+    let state = conn.snapshot(&chat).await?;
+    if !state["workingDirectories"].is_null() {
+        config.verify_workspace(&state["workingDirectories"])?;
+    }
+    Ok((session_state, state, provider))
+}
+
+/// Both check and explicit connection repair use a fresh, read-only observer.
+/// This path never adopts the saved client or opens a client-served plugin.
+async fn observe_fresh(
+    config: &Config,
+    conn: &mut Connection,
+    bound_provider: Option<&str>,
+) -> Result<(Value, String)> {
+    conn.attach(&Uuid::new_v4().to_string(), false).await?;
+    let (_, state, provider) = observe_scope(config, conn, bound_provider).await?;
+    config.verify_model(&conn.snapshot("ahp-root://").await?, &provider)?;
+    let model = config.verify_reported_model(&state)?;
+    Ok((
+        json!({"status":state["status"],"turnActive":!state["activeTurn"].is_null(),
+        "queuedMessages":state["queuedMessages"].as_array().map(Vec::len),"lastModelId":model}),
+        provider,
+    ))
+}
+
+async fn reconnect(
+    config: &Config,
+    receipt: &Value,
+    path: &Path,
+    previous: Option<&Binding>,
+) -> Result<()> {
+    let mut conn = timeout(
+        Duration::from_secs(30),
+        Connection::open(config, receipt, InstanceBinding::Rediscover),
+    )
+    .await
+    .map_err(|_| "editor connection timed out")??;
+    let (summary, provider) =
+        observe_fresh(config, &mut conn, previous.map(|b| b.provider.as_str())).await?;
+    let binding = Binding::verified(receipt, conn.instance_id.clone(), provider)?;
+    // No ordinary assignment persistence occurs on this path, including errors.
+    // Atomic publication is the final fallible operation after verification.
+    binding.publish(path)?;
+    println!(
+        "{}",
+        json!({"outcome":"reconnected","savedInstanceId":config.target.instance_id,
+        "previousInstanceId":previous.map(|b|b.instance_id.as_str()).unwrap_or(&config.target.instance_id),
+        "currentInstanceId":binding.instance_id,"provider":binding.provider,
+        "session":receipt["session"],"chat":receipt["chat"],"connection":Binding::path(path),
+        "preserved":{"config":true,"receipt":true,"status":true,"transcripts":true,"results":true},
+        "check":summary})
+    );
+    Ok(())
 }
 
 impl Assignment {
@@ -233,6 +300,12 @@ impl Assignment {
     }
 
     async fn operate(&mut self, mode: &AssignmentCommand, prompt: Option<String>) -> Result<()> {
+        if matches!(mode, AssignmentCommand::Check) {
+            let (summary, _) =
+                observe_fresh(&self.config, &mut self.conn, self.bound_provider.as_deref()).await?;
+            println!("{summary}");
+            return Ok(());
+        }
         let session = self.conn.session.clone();
         let chat = self.conn.chat.clone();
         let previous = self.receipt["attempt"]["turnId"]
@@ -252,67 +325,10 @@ impl Assignment {
         {
             self.conn.plugin = Some(Plugin::open(path)?);
         }
-        let read_only = matches!(mode, AssignmentCommand::Check);
-        let client_id = if read_only {
-            Uuid::new_v4().to_string()
-        } else {
-            self.receipt["clientId"].as_str().unwrap().to_owned()
-        };
-        self.conn.attach(&client_id, !read_only).await?;
-        let session_state = self.conn.snapshot(&session).await?;
-        self.config
-            .verify_workspace(&session_state["workingDirectories"])?;
-        let target = &self.config.target;
-        let provider = session_state["provider"]
-            .as_str()
-            .ok_or("session provider missing")?;
-        let expected_provider = target
-            .provider
-            .as_deref()
-            .or(target.ws_module.as_ref().map(|_| "copilotcli"));
-        if expected_provider.is_some_and(|p| p != provider) {
-            return Err("saved session provider differs");
-        }
-        let default_chat = session_state["defaultChat"] == chat;
-        if !default_chat
-            && (target.ws_module.is_some()
-                || !session_state["chats"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|c| c["resource"] == chat))
-        {
-            return Err("saved chat is not available in the session");
-        }
-        let mut state = self.conn.snapshot(&chat).await?;
-        if !state["workingDirectories"].is_null() {
-            self.config.verify_workspace(&state["workingDirectories"])?;
-        }
-        if read_only {
-            self.config
-                .verify_model(&self.conn.snapshot("ahp-root://").await?, provider)?;
-            let model = state["activeTurn"]
-                .pointer("/message/model/id")
-                .or_else(|| {
-                    state["turns"]
-                        .as_array()?
-                        .last()?
-                        .pointer("/message/model/id")
-                })
-                .and_then(Value::as_str);
-            if model.is_some_and(|m| m != target.model.id) {
-                return Err("the reported turn model differs from the saved target");
-            }
-            println!(
-                "{}",
-                json!({
-                    "status": state["status"], "turnActive": !state["activeTurn"].is_null(),
-                    "queuedMessages": state["queuedMessages"].as_array().map(Vec::len),
-                    "lastModelId": model
-                })
-            );
-            return Ok(());
-        }
+        let client_id = self.receipt["clientId"].as_str().unwrap().to_owned();
+        self.conn.attach(&client_id, true).await?;
+        let (session_state, mut state, provider) =
+            observe_scope(&self.config, &mut self.conn, self.bound_provider.as_deref()).await?;
         if self.conn.terminal == Some("rejected") {
             self.persist()?;
         } else if !settled(&self.receipt["attempt"])
@@ -363,7 +379,7 @@ impl Assignment {
                 );
             }
         }
-        self.restore(&session, provider).await?;
+        self.restore(&session, &provider).await?;
         if let Some(prompt) = prompt {
             // Another client may have started work while the host loaded the plugin.
             state = self.conn.snapshot(&chat).await?;
@@ -424,19 +440,31 @@ pub(super) async fn run(
     };
     let receipt = read_json(&path)?;
     let config = Config::read(config_path, &receipt)?;
+    let binding = Binding::read(&path, &receipt)?;
+    if matches!(mode, AssignmentCommand::Reconnect) {
+        return reconnect(&config, &receipt, &path, binding.as_ref()).await;
+    }
     let previous_turn = receipt["attempt"]["turnId"].clone();
     if matches!(mode, AssignmentCommand::Watch) && receipt["attempt"]["outcome"] == "rejected" {
         report_rejected(&receipt);
         return Ok(());
     }
-    let conn = timeout(Duration::from_secs(30), Connection::open(&config, &receipt))
-        .await
-        .map_err(|_| "editor connection timed out")??;
+    let instance = binding
+        .as_ref()
+        .map(|b| b.instance_id.as_str())
+        .unwrap_or(&config.target.instance_id);
+    let conn = timeout(
+        Duration::from_secs(30),
+        Connection::open(&config, &receipt, InstanceBinding::Pinned(instance)),
+    )
+    .await
+    .map_err(|_| "editor connection timed out")??;
     let mut assignment = Assignment {
         config,
         receipt,
         receipt_path: path,
         conn,
+        bound_provider: binding.map(|b| b.provider),
     };
     let result = assignment.operate(&mode, prompt).await;
     if !matches!(mode, AssignmentCommand::Check) {

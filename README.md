@@ -44,7 +44,7 @@ agent-delegation --target work-neon submit task.txt
 agent-delegation --target personal-neon run --cwd "$PWD" --task task.txt --run-dir "$PWD/run-1"
 ```
 
-For a saved assignment, point the target at the operator’s existing config and receipt. Relative file paths in `assignment` resolve beside `targets.toml`. All four commands use that receipt. The `check` command observes the chat, `submit` records a turn, `inspect` refreshes its local transcript, and `watch` reconnects to the recorded turn. The low-level chat commands also use the editor, session, chat and model from these files. [Assignment setup](docs/ahp-assignments.md)
+For a saved assignment, point the target at the operator’s existing config and receipt. Relative file paths in `assignment` resolve beside `targets.toml`. The `check` command observes the chat, `submit` records a turn, `inspect` refreshes its local transcript, and `watch` resumes the recorded turn. After an editor restart, `--target work-neon reconnect` verifies the same saved chat and writes a separate connection binding; it preserves the config, receipt, status files, transcripts and results exactly. Ordinary commands never silently rebind to another instance. The low-level chat commands also use the editor, session, chat and model from these files. [Assignment setup and reconnect](docs/ahp-assignments.md)
 
 An AHP target binds an existing chat to its model and owning installation. Omitting `code` selects `code` on PATH. Omitting `user_data_dir` selects that installation's default profile. A named target takes precedence over the shell's editor and profile settings. Use literal paths in TOML. The AHP client obtains fresh endpoint credentials from the editor for each command.
 

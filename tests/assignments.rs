@@ -31,6 +31,19 @@ struct Fixture {
     plugin_uri: String,
     named: bool,
     advertises_reasoning: bool,
+    fault: Option<ObserverFault>,
+}
+
+#[derive(Clone, Copy)]
+enum ObserverFault {
+    Workspace,
+    ChatWorkspace,
+    Provider,
+    Chat,
+    Model,
+    Reasoning,
+    Context,
+    ReportedModel,
 }
 
 fn write(path: impl AsRef<Path>, value: &Value) {
@@ -69,7 +82,7 @@ esac
         fs::create_dir(&plugin).unwrap();
         fs::write(plugin.join("SKILL.md"), "skill").unwrap();
         let plugin_uri = Url::from_file_path(&plugin).unwrap().to_string();
-        let target = json!({"cli":cli,"profile":dir,"instanceId":"editor","workspace":dir,"pluginRoot":plugin,"provider":"example","model":{"id":MODEL,"thinkingLevel":"high"}});
+        let target = json!({"cli":cli,"profile":dir,"instanceId":"editor","workspace":dir,"pluginRoot":plugin,"provider":"example","maxContextWindow":1_000_000,"model":{"id":MODEL,"thinkingLevel":"high"}});
         let mut config = target.clone();
         config["requiredSkills"] = json!(["review"]);
         config["pluginRevision"] = json!("fixture");
@@ -87,6 +100,7 @@ esac
             plugin_uri,
             named: false,
             advertises_reasoning: true,
+            fault: None,
         }
     }
 
@@ -160,6 +174,10 @@ esac
             let p = &m["params"];
             let response = match m["method"].as_str() {
                 Some("reconnect") => {
+                    assert!(
+                        !matches!(mode, "check" | "reconnect"),
+                        "fresh observers must not resume the saved client"
+                    );
                     assert_eq!(p["clientId"], "saved-client");
                     assert_eq!(p["subscriptions"], json!([SESSION, CHAT]));
                     if let End::ReplayRejection(seq) = end {
@@ -181,19 +199,23 @@ esac
                 }
                 Some("initialize") => {
                     assert_eq!(p["protocolVersions"], json!(["1.1.0"]));
-                    assert_eq!(p["clientId"] == "saved-client", mode != "check");
+                    assert_eq!(
+                        p["clientId"] == "saved-client",
+                        !matches!(mode, "check" | "reconnect")
+                    );
                     json!({"protocolVersion":"1.1.0","serverSeq":9})
                 }
                 Some("subscribe") => {
                     let channel = p["channel"].as_str().unwrap();
-                    let state = match channel {
+                    let mut state = match channel {
                         "ahp-root://" => {
                             let id = if matches!(end, End::WrongModel) {
                                 "a-different-model"
                             } else {
                                 MODEL
                             };
-                            let mut model = json!({"id":id,"provider":"example"});
+                            let mut model =
+                                json!({"id":id,"provider":"example","maxContextWindow":1_000_000});
                             if self.advertises_reasoning {
                                 model["configSchema"] =
                                     json!({"properties":{"thinkingLevel":{"enum":["high"]}}});
@@ -236,6 +258,36 @@ esac
                         }
                         _ => panic!("unexpected channel"),
                     };
+                    match (self.fault, channel) {
+                        (Some(ObserverFault::Workspace), SESSION)
+                        | (Some(ObserverFault::ChatWorkspace), CHAT) => {
+                            state["workingDirectories"] =
+                                json!([Url::from_file_path(self.dir.parent().unwrap())
+                                    .unwrap()
+                                    .as_str()]);
+                        }
+                        (Some(ObserverFault::Provider), SESSION) => {
+                            state["provider"] = json!("different-provider")
+                        }
+                        (Some(ObserverFault::Chat), SESSION) => {
+                            state["chats"] = json!([{"resource":"ahp-chat:/other"}])
+                        }
+                        (Some(ObserverFault::Model), "ahp-root://") => {
+                            state["agents"][0]["models"][0]["id"] = json!("other-model")
+                        }
+                        (Some(ObserverFault::Reasoning), "ahp-root://") => {
+                            state["agents"][0]["models"][0]["configSchema"]["properties"]["thinkingLevel"]
+                                ["enum"] = json!(["low"])
+                        }
+                        (Some(ObserverFault::Context), "ahp-root://") => {
+                            state["agents"][0]["models"][0]["maxContextWindow"] = json!(99)
+                        }
+                        (Some(ObserverFault::ReportedModel), CHAT) => {
+                            state["activeTurn"] =
+                                json!({"id":"existing","message":{"model":{"id":"other-model"}}})
+                        }
+                        _ => {}
+                    }
                     json!({"snapshot":{"resource":channel,"state":state}})
                 }
                 Some("dispatchAction") => {
@@ -682,4 +734,291 @@ async fn named_target_uses_one_receipt_from_preflight_through_recovery() {
     assert_eq!(watched.last().unwrap()["turnId"], turn);
     assert_eq!(f.receipt()["attempt"]["outcome"], "complete");
     assert_eq!(f.receipt()["privateExtras"], "preserved");
+}
+
+impl Fixture {
+    fn restart(&self, instance: &str) {
+        let path = self.dir.join("endpoints");
+        let mut endpoints: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        endpoints["endpoints"][0]["instanceId"] = json!(instance);
+        write(path, &endpoints);
+    }
+    fn connection(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.dir.join("receipt.connection.json")).unwrap())
+            .unwrap()
+    }
+    fn seed_preserved_outputs(&self) {
+        for file in [
+            "receipt.status.json",
+            "receipt.chat.json",
+            "receipt.inspect.json",
+        ] {
+            fs::write(self.dir.join(file), format!("  private original {file}\n")).unwrap();
+        }
+        fs::create_dir(self.dir.join("results")).unwrap();
+        fs::write(
+            self.dir.join("results/exact-turn.json"),
+            b" private original archived result\n",
+        )
+        .unwrap();
+    }
+    fn preserved_bytes(&self) -> Vec<Vec<u8>> {
+        [
+            "config",
+            "receipt",
+            "receipt.status.json",
+            "receipt.chat.json",
+            "receipt.inspect.json",
+            "results/exact-turn.json",
+        ]
+        .into_iter()
+        .map(|file| fs::read(self.dir.join(file)).unwrap())
+        .collect()
+    }
+    async fn no_connection(&self, mode: &str) -> std::process::Output {
+        timeout(Duration::from_secs(10), self.command(mode).output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn explicit_reconnect_preserves_original_files_and_check_never_rebinds_silently() {
+    let f = Fixture::named();
+    f.seed_preserved_outputs();
+    let original = f.preserved_bytes();
+    f.restart("restarted-editor");
+    let failed = f.no_connection("check").await;
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(
+        String::from_utf8(failed.stderr)
+            .unwrap()
+            .contains("use reconnect")
+    );
+    assert_eq!(f.preserved_bytes(), original);
+    let (code, records) = f.invoke("reconnect", End::Check, None).await;
+    assert_eq!(code, 0);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["savedInstanceId"], "editor");
+    assert_eq!(records[0]["previousInstanceId"], "editor");
+    assert_eq!(records[0]["currentInstanceId"], "restarted-editor");
+    assert_eq!(
+        records[0]["preserved"],
+        json!({"config":true,"receipt":true,"status":true,"transcripts":true,"results":true})
+    );
+    assert_eq!(f.preserved_bytes(), original);
+    let connection = f.connection();
+    assert_eq!(connection["session"], SESSION);
+    assert_eq!(connection["chat"], CHAT);
+    assert_eq!(connection["provider"], "example");
+    assert_eq!(connection["targetSha256"].as_str().unwrap().len(), 64);
+    assert!(!connection.to_string().contains("fixture-only"));
+    assert_eq!(
+        fs::metadata(f.dir.join("receipt.connection.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(f.invoke("check", End::Check, None).await.0, 0);
+    assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 0);
+    assert_eq!(f.preserved_bytes(), original);
+    let previous = fs::read(f.dir.join("receipt.connection.json")).unwrap();
+    f.restart("restarted-again");
+    assert_eq!(f.no_connection("check").await.status.code(), Some(2));
+    assert_eq!(
+        fs::read(f.dir.join("receipt.connection.json")).unwrap(),
+        previous
+    );
+    let (code, records) = f.invoke("reconnect", End::Check, None).await;
+    assert_eq!(code, 0);
+    assert_eq!(records[0]["previousInstanceId"], "restarted-editor");
+    assert_eq!(records[0]["currentInstanceId"], "restarted-again");
+    assert_eq!(f.invoke("check", End::Check, None).await.0, 0);
+    assert_eq!(f.preserved_bytes(), original);
+    assert!(!f.dir.join("receipt.lock").exists());
+}
+
+#[tokio::test]
+async fn repaired_binding_is_used_by_submit_inspect_and_watch_without_changing_target() {
+    let f = Fixture::new();
+    let target = f.receipt()["target"].clone();
+    let config = fs::read(f.dir.join("config")).unwrap();
+    let original_receipt = fs::read(f.dir.join("receipt")).unwrap();
+    f.restart("new-owner-instance");
+    assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 0);
+    assert_eq!(fs::read(f.dir.join("receipt")).unwrap(), original_receipt);
+    let binding = fs::read(f.dir.join("receipt.connection.json")).unwrap();
+    assert_eq!(f.invoke("submit", End::Disconnect, None).await.0, 2);
+    assert_eq!(f.receipt()["target"], target);
+    let receipt = f.receipt();
+    let turn = receipt["attempt"]["turnId"].as_str().unwrap();
+    assert_eq!(f.invoke("inspect", End::Check, Some(turn)).await.0, 0);
+    assert_eq!(f.invoke("watch", End::Complete, Some(turn)).await.0, 0);
+    assert_eq!(f.receipt()["target"], target);
+    assert_eq!(fs::read(f.dir.join("config")).unwrap(), config);
+    assert_eq!(
+        fs::read(f.dir.join("receipt.connection.json")).unwrap(),
+        binding
+    );
+}
+
+#[tokio::test]
+async fn failed_reconnect_verification_preserves_every_original_and_previous_binding() {
+    for fault in [
+        ObserverFault::Workspace,
+        ObserverFault::ChatWorkspace,
+        ObserverFault::Provider,
+        ObserverFault::Chat,
+        ObserverFault::Model,
+        ObserverFault::Reasoning,
+        ObserverFault::Context,
+        ObserverFault::ReportedModel,
+    ] {
+        let mut f = Fixture::new();
+        f.seed_preserved_outputs();
+        let original = f.preserved_bytes();
+        f.restart("first-restart");
+        assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 0);
+        let sidecar = fs::read(f.dir.join("receipt.connection.json")).unwrap();
+        f.restart("next-restart");
+        f.fault = Some(fault);
+        assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 2);
+        assert_eq!(f.preserved_bytes(), original);
+        assert_eq!(
+            fs::read(f.dir.join("receipt.connection.json")).unwrap(),
+            sidecar
+        );
+    }
+}
+
+#[tokio::test]
+async fn sidecar_provider_binding_is_enforced_even_when_legacy_target_omits_provider() {
+    let mut f = Fixture::new();
+    for file in ["config", "receipt"] {
+        let path = f.dir.join(file);
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let target = if file == "receipt" {
+            &mut saved["target"]
+        } else {
+            &mut saved
+        };
+        target.as_object_mut().unwrap().remove("provider");
+        write(path, &saved);
+    }
+    f.restart("new-instance");
+    assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 0);
+    let sidecar = fs::read(f.dir.join("receipt.connection.json")).unwrap();
+    f.fault = Some(ObserverFault::Provider);
+    assert_eq!(f.invoke("check", End::Check, None).await.0, 2);
+    assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 2);
+    assert_eq!(
+        fs::read(f.dir.join("receipt.connection.json")).unwrap(),
+        sidecar
+    );
+}
+
+#[tokio::test]
+async fn reconnect_rejects_missing_or_ambiguous_discovery_and_respects_receipt_lock() {
+    for case in 0..7 {
+        let f = Fixture::new();
+        f.seed_preserved_outputs();
+        let original = f.preserved_bytes();
+        let hosts = json!([{"host":{"pid":12},"sessions":[{"resource":SESSION}]}]);
+        let endpoint: Value =
+            serde_json::from_slice(&fs::read(f.dir.join("endpoints")).unwrap()).unwrap();
+        match case {
+            0 => write(f.dir.join("hosts"), &json!([])),
+            1 => write(f.dir.join("hosts"), &json!([hosts[0], hosts[0]])),
+            2 => write(f.dir.join("endpoints"), &json!({"endpoints":[]})),
+            3 => write(
+                f.dir.join("endpoints"),
+                &json!({"endpoints":[endpoint["endpoints"][0],endpoint["endpoints"][0]]}),
+            ),
+            4 => f.restart(""),
+            5 => fs::write(f.dir.join("receipt.lock"), b"existing owner").unwrap(),
+            6 => write(
+                f.dir.join("hosts"),
+                &json!([{"host":{"pid":12},"sessions":[{"resource":"ahp-session:/different"}]}]),
+            ),
+            _ => unreachable!(),
+        }
+        assert_eq!(f.no_connection("reconnect").await.status.code(), Some(2));
+        assert_eq!(f.preserved_bytes(), original);
+        assert!(!f.dir.join("receipt.connection.json").exists());
+        if case == 5 {
+            assert_eq!(
+                fs::read(f.dir.join("receipt.lock")).unwrap(),
+                b"existing owner"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_or_mismatched_sidecars_are_not_used_or_repaired_implicitly() {
+    for case in 0..9 {
+        let f = Fixture::new();
+        f.seed_preserved_outputs();
+        f.restart("first-restart");
+        assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 0);
+        let path = f.dir.join("receipt.connection.json");
+        let mut binding = f.connection();
+        match case {
+            0 => binding["version"] = json!(2),
+            1 => binding["instanceId"] = json!(""),
+            2 => binding["provider"] = json!(""),
+            3 => binding["targetSha256"] = json!("bad"),
+            4 => binding["session"] = json!("ahp-session:/other"),
+            5 => binding["chat"] = json!("ahp-chat:/other"),
+            6 => binding["connectionToken"] = json!("must-not-be-supported"),
+            7 => binding["verifiedAt"] = json!("not-a-date"),
+            8 => {}
+            _ => unreachable!(),
+        }
+        if case == 8 {
+            fs::write(&path, b"{broken").unwrap();
+        } else {
+            write(&path, &binding);
+        }
+        let previous = fs::read(&path).unwrap();
+        let original = f.preserved_bytes();
+        for command in ["check", "reconnect", "inspect", "watch", "submit"] {
+            assert_eq!(f.no_connection(command).await.status.code(), Some(2));
+            assert_eq!(f.preserved_bytes(), original);
+            assert_eq!(fs::read(&path).unwrap(), previous);
+        }
+    }
+}
+
+#[tokio::test]
+async fn retained_binding_cannot_redirect_a_changed_receipt_scope() {
+    for field in ["session", "chat", "target"] {
+        let f = Fixture::new();
+        f.restart("new-instance");
+        assert_eq!(f.invoke("reconnect", End::Check, None).await.0, 0);
+        let sidecar = fs::read(f.dir.join("receipt.connection.json")).unwrap();
+        let mut receipt = f.receipt();
+        if field == "target" {
+            receipt["target"]["model"]["id"] = json!("changed-model");
+            let path = f.dir.join("config");
+            let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config["model"]["id"] = json!("changed-model");
+            write(path, &config);
+        } else {
+            receipt[field] = json!(format!("ahp-{field}:/changed"));
+        }
+        write(f.dir.join("receipt"), &receipt);
+        let original = fs::read(f.dir.join("receipt")).unwrap();
+        for command in ["check", "reconnect"] {
+            assert_eq!(f.no_connection(command).await.status.code(), Some(2));
+            assert_eq!(fs::read(f.dir.join("receipt")).unwrap(), original);
+            assert_eq!(
+                fs::read(f.dir.join("receipt.connection.json")).unwrap(),
+                sidecar
+            );
+        }
+    }
 }

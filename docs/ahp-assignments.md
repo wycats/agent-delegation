@@ -9,6 +9,47 @@ agent-delegation ahp submit "$config" "$receipt" "$prompt_file"
 
 `check` uses a fresh observer identity and prints a summary without chat text. `submit` opens the existing session and chat recorded in the receipt, verifies the model and reasoning level against that session provider's catalog, and confirms that the configured plugin skills have loaded before starting the turn. The UTF-8 prompt file is passed through with its whitespace intact. Keep the process running if it reports `waiting`. It continues serving read-only plugin resources and observing the recorded turn.
 
+## Reconnect after an editor restart
+
+If `check` reports that the saved editor instance differs from the session host,
+verify a replacement connection to the same saved chat:
+
+```sh
+agent-delegation ahp reconnect "$config" "$receipt"
+agent-delegation ahp check     "$config" "$receipt"
+# Or, for the saved named pair:
+agent-delegation --target work-neon reconnect
+agent-delegation --target work-neon check
+```
+
+`reconnect` uses the configured editor executable and profile to find the unique
+host of the saved session. It ignores a shell's `VSCODE_IPC_HOOK_CLI`. A fresh
+observer verifies the workspace, provider, saved chat membership, model catalog,
+configured reasoning and context availability, and any reported turn model.
+It does not adopt the assignment owner, activate plugins, select a model, create
+a session, or send a prompt. An existing receipt owner lock blocks reconnect;
+the command never removes another owner's lock.
+
+On success it atomically writes one private `<receipt>.connection.json` sidecar.
+The original configuration, receipt, progress/status files, transcripts and
+archived results remain byte-for-byte unchanged on success and failure. The
+summary reports the originally saved, previous effective, and newly verified
+instance IDs, plus preservation information; it contains no chat text.
+
+The sidecar contains `version: 1`, a `targetSha256` digest of the original saved
+target JSON, the saved `session` and `chat`, the verified `instanceId` and
+`provider`, and `verifiedAt`. It contains no endpoint credentials. Subsequent
+`check`, `inspect`, `watch`, and `submit` validate that scope and use this instance
+binding while retaining the original target. They still perform their ordinary
+session validation and authorized assignment writes. If the editor restarts
+again, they fail until an explicit reconnect verifies the replacement. A prior
+valid sidecar remains untouched when verification fails. Malformed or mismatched
+sidecars fail closed, including during explicit reconnect.
+
+This command repairs a connection binding. `watch` remains the operation for
+resuming observation of an existing turn with its saved owner and skills.
+`result` stays fully offline and does not read the connection sidecar.
+
 ## Run by target name
 
 Give the saved pair a name in the local target registry. The paths can be absolute or relative to the directory containing `targets.toml`.

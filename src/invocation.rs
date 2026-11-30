@@ -75,6 +75,7 @@ pub enum ChatAction {
 #[derive(Debug, PartialEq)]
 pub enum AssignmentCommand {
     Check,
+    Reconnect,
     Inspect,
     Watch,
     Submit(PathBuf),

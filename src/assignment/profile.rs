@@ -163,6 +163,56 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Shared by the ordinary owner path and the fresh check/reconnect observer.
+    pub fn verify_session(
+        &self,
+        state: &Value,
+        chat: &str,
+        bound_provider: Option<&str>,
+    ) -> Result<String> {
+        self.verify_workspace(&state["workingDirectories"])?;
+        let provider = state["provider"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .ok_or("session provider missing")?;
+        let expected = self.target.provider.as_deref().or(self
+            .target
+            .ws_module
+            .as_ref()
+            .map(|_| "copilotcli"));
+        if expected.is_some_and(|p| p != provider) || bound_provider.is_some_and(|p| p != provider)
+        {
+            return Err("saved session provider differs");
+        }
+        if state["defaultChat"] != chat
+            && (self.target.ws_module.is_some()
+                || !state["chats"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["resource"] == chat))
+        {
+            return Err("saved chat is not available in the session");
+        }
+        Ok(provider.into())
+    }
+
+    pub fn verify_reported_model<'a>(&self, state: &'a Value) -> Result<Option<&'a str>> {
+        let model = state["activeTurn"]
+            .pointer("/message/model/id")
+            .or_else(|| {
+                state["turns"]
+                    .as_array()?
+                    .last()?
+                    .pointer("/message/model/id")
+            })
+            .and_then(Value::as_str);
+        if model.is_some_and(|m| m != self.target.model.id) {
+            return Err("the reported turn model differs from the saved target");
+        }
+        Ok(model)
+    }
 }
 
 pub(super) fn read_json(path: &Path) -> Result<Value> {

@@ -7,6 +7,11 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) enum InstanceBinding<'a> {
+    Pinned(&'a str),
+    Rediscover,
+}
+
 pub(super) struct Connection {
     socket: WebSocketStream<LocalStream>,
     request_id: u64,
@@ -23,10 +28,15 @@ pub(super) struct Connection {
     channel_sequences: [Option<u64>; 2],
     pub snapshots: std::collections::BTreeMap<String, u64>,
     pub plugin: Option<Plugin>,
+    pub instance_id: String,
 }
 
 impl Connection {
-    pub async fn open(config: &Config, receipt: &Value) -> Result<Self> {
+    pub async fn open(
+        config: &Config,
+        receipt: &Value,
+        binding: InstanceBinding<'_>,
+    ) -> Result<Self> {
         let target = &config.target;
         let discover = async |args: &[&str]| -> Result<Value> {
             let cli = target.cli.to_str().ok_or("invalid editor CLI path")?;
@@ -49,8 +59,16 @@ impl Connection {
         let pid = session_host(&hosts, session)?;
         let endpoints = discover(&["endpoints"]).await?;
         let endpoint = editor_endpoint(&endpoints, pid)?;
-        if endpoint["instanceId"] != target.instance_id {
-            return Err("saved editor instance differs from session host");
+        let instance_id = endpoint["instanceId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("session host has no editor instance identity")?;
+        if let InstanceBinding::Pinned(expected) = binding {
+            if instance_id != expected {
+                return Err(
+                    "saved editor instance differs from session host; use reconnect to verify the new binding",
+                );
+            }
         }
         let socket = connect_endpoint(endpoint).await?;
         Ok(Self {
@@ -73,6 +91,7 @@ impl Connection {
             server_seq: receipt["serverSeq"].as_u64().unwrap_or(0),
             snapshots: Default::default(),
             plugin: None,
+            instance_id: instance_id.into(),
         })
     }
 

@@ -125,7 +125,10 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
         };
         return Ok(Invocation::SavedResult { receipt });
     }
-    if matches!(verb.as_str(), "check" | "inspect" | "watch" | "submit") {
+    if matches!(
+        verb.as_str(),
+        "check" | "reconnect" | "inspect" | "watch" | "submit"
+    ) {
         return assignment_call(verb, operands, target);
     }
     let saved_chat;
@@ -163,12 +166,13 @@ fn assignment_call(
     };
     let command = match (verb, remaining) {
         ("check", []) => AssignmentCommand::Check,
+        ("reconnect", []) => AssignmentCommand::Reconnect,
         ("inspect", []) => AssignmentCommand::Inspect,
         ("watch", []) => AssignmentCommand::Watch,
         ("submit", [prompt]) => AssignmentCommand::Submit(prompt.into()),
         _ if target.is_some() => {
             return Err(
-                "submit takes one prompt file; check, watch and inspect take no arguments".into(),
+                "submit takes one prompt file; check, reconnect, watch and inspect take no arguments".into(),
             );
         }
         _ => return Err(UsageError::Assignment),
@@ -387,6 +391,23 @@ mod tests {
         let mut prefixed = argv(&["ahp"]);
         prefixed.extend(operands);
         assert_eq!(direct(&prefixed).unwrap(), named);
+
+        let reconnect = saved.resolve(&argv(&["reconnect"]), registry).unwrap();
+        assert_eq!(
+            direct(&argv(&[
+                "ahp",
+                "reconnect",
+                config.to_str().unwrap(),
+                receipt.to_str().unwrap()
+            ]))
+            .unwrap(),
+            reconnect
+        );
+        assert!(
+            saved
+                .resolve(&argv(&["reconnect", "extra"]), registry)
+                .is_err()
+        );
 
         let chat = Target::Ahp(AhpTarget::Chat(ChatTarget {
             code: env::var("AGENT_DELEGATION_CODE").ok(),
