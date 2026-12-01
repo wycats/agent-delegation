@@ -764,3 +764,169 @@ async fn fresh_routes_cannot_commit_without_any_registered_consumer_store() {
     );
     assert!(!f.directory.exists());
 }
+
+fn declare_full_approval(f: &Fixture, key: &str) {
+    for suffix in ["config", "route", "candidate-route"] {
+        let path = f.root.join(format!("{key}-{suffix}.json"));
+        let mut value = read_json(&path).unwrap();
+        value["sessionPolicy"]["autoApprove"] = json!("autoApprove");
+        write(path, &value);
+    }
+    let path = f.receipt(key);
+    let mut receipt = read_json(&path).unwrap();
+    receipt["target"]["sessionPolicy"]["autoApprove"] = json!("autoApprove");
+    write(&path, &receipt);
+    Binding::verified(&receipt, "source".into(), "fixture".into())
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+}
+fn reported_full_approval(peer: &Peer, key: &str) {
+    peer.state.lock().unwrap()[format!("ahp-session:/{key}")]["config"] =
+        json!({"values":{"autoApprove":"autoApprove","effectiveApprovalMode":"autoApprove"}});
+}
+
+#[tokio::test]
+async fn a_different_saved_session_policy_cannot_cover_a_fresh_route() {
+    let f = Fixture::new().await;
+    // Both sides of the fresh route preserve full approval; only its alleged
+    // covering pair still declares the default policy.
+    for suffix in ["route", "candidate-route"] {
+        let path = f.root.join(format!("fable-{suffix}.json"));
+        let mut route = read_json(&path).unwrap();
+        route["sessionPolicy"]["autoApprove"] = json!("autoApprove");
+        write(path, &route);
+    }
+    reported_full_approval(&f.source, "fable");
+    reported_full_approval(&f.candidate, "fable");
+    run(
+        MigrationCommand::Capture(f.request.clone()),
+        &f.root.join("source-capture.json"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.run(MigrationCommand::Plan(f.request.clone()))
+            .await
+            .unwrap_err()
+            .contains("same workspace, provider, model, skills and session policy")
+    );
+    assert!(!f.directory.exists());
+    assert!(!sidecar(&f.receipt("fable"), ".migration.json").exists());
+}
+
+#[tokio::test]
+async fn declared_full_approval_needs_configured_and_effective_observation() {
+    for observed in [
+        json!({}),
+        json!({"autoApprove":"autoApprove"}),
+        json!({"autoApprove":"default","effectiveApprovalMode":"autoApprove"}),
+        json!({"autoApprove":"autoApprove","effectiveApprovalMode":"default"}),
+    ] {
+        let f = Fixture::new().await;
+        declare_full_approval(&f, "fable");
+        f.source.state.lock().unwrap()["ahp-session:/fable"]["config"] = json!({"values":observed});
+        run(
+            MigrationCommand::Capture(f.request.clone()),
+            &f.root.join("source-capture.json"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            f.run(MigrationCommand::Plan(f.request.clone()))
+                .await
+                .unwrap_err()
+                .contains("reported autoApprove and effectiveApprovalMode")
+        );
+        assert!(!f.directory.exists());
+    }
+}
+
+#[tokio::test]
+async fn full_approval_coverage_requires_the_candidate_to_retain_observed_policy() {
+    let f = Fixture::new().await;
+    declare_full_approval(&f, "fable");
+    reported_full_approval(&f.source, "fable");
+    f.plan().await;
+    assert_eq!(
+        f.run(MigrationCommand::Verify).await.unwrap()["ready"],
+        false
+    );
+    assert!(f.run(MigrationCommand::Apply).await.is_err());
+    assert_eq!(f.route("fable")["instanceId"], "source");
+    reported_full_approval(&f.candidate, "fable");
+    assert_eq!(
+        f.run(MigrationCommand::Apply).await.unwrap()["phase"],
+        "committed"
+    );
+    f.unchanged();
+}
+
+#[tokio::test]
+async fn reconnect_refuses_missing_altered_and_legitimately_extended_history() {
+    for fault in ["missing", "response", "tool", "legitimate-new-turn"] {
+        let f = Fixture::new().await;
+        f.plan().await;
+        f.run(MigrationCommand::Apply).await.unwrap();
+        let state_before = fs::read(f.directory.join("state.json")).unwrap();
+        f.candidate.instance("candidate2");
+        {
+            let mut state = f.candidate.state.lock().unwrap();
+            let turns = state["ahp-chat:/fable"]["turns"].as_array_mut().unwrap();
+            match fault {
+                "missing"=>turns.clear(),
+                "response"=>turns[0]["responseParts"][0]["content"]=json!("changed retained response"),
+                "tool"=>turns[0]["responseParts"].as_array_mut().unwrap().push(json!({"kind":"toolCall","toolCallId":"later-tool","result":"changed tool evidence"})),
+                "legitimate-new-turn"=>{let mut next=turns[0].clone();next["id"]=json!("legitimate-followup");turns.push(next);},
+                _=>unreachable!(),
+            }
+        }
+        let plan = Plan::read(&f.directory).unwrap();
+        let (report, guards, actions) = verify(&plan, "candidate2", false).await.unwrap();
+        assert_eq!(report["ready"], false, "{fault}");
+        assert_eq!(report["checks"][0]["historyMatchesLastValidation"], false);
+        assert_eq!(report["checks"][1]["historyMatchesLastValidation"], true);
+        assert_eq!(report["checks"][0]["historyBaselineGeneration"], 1);
+        assert!(
+            report["checks"][0]["diagnostic"]
+                .as_str()
+                .unwrap()
+                .contains("legitimate new same-chat turns")
+        );
+        drop(guards);
+        drop(actions);
+        assert!(
+            f.run(MigrationCommand::Reconnect("candidate2".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(f.directory.join("state.json")).unwrap(),
+            state_before
+        );
+        assert_eq!(f.route("fable")["instanceId"], "candidate");
+        assert_eq!(f.route("neon")["instanceId"], "candidate");
+        f.unchanged();
+    }
+}
+
+#[tokio::test]
+async fn unchanged_reconnect_records_its_last_qualified_generation_without_resending() {
+    let f = Fixture::new().await;
+    f.plan().await;
+    f.run(MigrationCommand::Apply).await.unwrap();
+    for (instance, generation) in [("candidate2", 2), ("candidate3", 3)] {
+        f.candidate.instance(instance);
+        let result = f
+            .run(MigrationCommand::Reconnect(instance.into()))
+            .await
+            .unwrap();
+        assert_eq!(result["generation"], generation);
+        for check in result["validation"]["checks"].as_array().unwrap() {
+            assert_eq!(check["historyMatchesLastValidation"], true);
+            assert_eq!(check["historyBaselineGeneration"], generation - 1);
+            assert_eq!(check["historySha256"], check["lastQualifiedHistorySha256"]);
+        }
+    }
+    f.unchanged();
+}

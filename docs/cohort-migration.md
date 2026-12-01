@@ -18,7 +18,11 @@ private copies of route files do not follow a different route path's overlay.
 Use absolute paths. The pair config and receipt remain the original files.
 Candidate fresh routes must preserve all original route settings except CLI,
 profile, and instance. Each must be covered by a saved pair with the same
-workspace, provider, model, and plugin/skill configuration.
+workspace, provider, model, plugin/skill configuration, and `sessionPolicy`.
+A fresh route requesting full approval also needs a covering saved pair whose
+source capture reports both configured `autoApprove` and `effectiveApprovalMode`
+as `autoApprove`. A matching configuration declaration is not sufficient.
+Candidate verification must preserve those observed values before activation.
 
 ```json
 {
@@ -122,9 +126,22 @@ agent-delegation ahp migration rollback PLAN_DIR
 
 Central reconnect keeps CLI/profile fixed and rechecks the entire cohort before
 publishing the new instance for both saved receipts and fresh routes together.
-It is not an automatic retry or owner takeover. New action claims cannot race
-that checkpoint in registered stores. Saved-chat operations hold their receipt
-gate through actual dispatch, not merely command parsing.
+Every saved chat's full-turn history must exactly match its last qualified
+validation, including messages, response/tool parts, IDs, states and ordering.
+Existing validation artifacts already contain these scoped hashes; no receipt or
+old validation is rewritten to establish the comparison.
+
+This conservative check also refuses legitimate new same-chat turns that occurred
+since the last qualification. There is no fresh pre-restart capture operation for
+an active migration in this slice. A changed history therefore needs separate
+review; reconnect leaves the entire old binding in place instead of treating a
+same-ID chat as proof of continuity. Offline original results remain available
+independently of that refusal. Per-field hashes identify differences without
+printing transcript contents.
+
+Reconnect is not an automatic retry or owner takeover. New action claims cannot
+race that checkpoint in registered stores. Saved-chat operations hold their
+receipt gate through actual dispatch, not merely command parsing.
 
 Rollback requires unchanged original saved artifacts, drained/explicitly retained
 actions, both exact source and candidate hosts available and idle under the

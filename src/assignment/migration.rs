@@ -356,27 +356,52 @@ fn qualification(route: &Value) -> Value {
         "requiredSkills",
         "pluginRevision",
         "pluginName",
+        "sessionPolicy",
     ] {
         result.insert(key.into(), route[key].clone());
     }
     Value::Object(result)
 }
 fn covered_routes(manifest: &Manifest) -> Result<()> {
+    let source = read_json(&manifest.source_snapshot)?;
     for route in &manifest.fresh_routes {
         let target = validate_route(route, &manifest.candidate)?;
         crate::action::validate_migration_route(&target)
             .map_err(|_| "fresh route is not a valid managed route")?;
+        let full_approval =
+            target.pointer("/sessionPolicy/autoApprove") == Some(&json!("autoApprove"));
         let target = qualification(&target);
+        let mut configuration_matches = false;
         let mut covered = false;
-        for pair in &manifest.pairs {
+        for (index, pair) in manifest.pairs.iter().enumerate() {
             if qualification(&read_json(&pair.input.config)?) == target {
-                covered = true;
-                break;
+                configuration_matches = true;
+                // A matching declaration alone cannot establish that the
+                // covering saved session actually received full approval.
+                // verify() also requires the candidate's reported policy to
+                // equal this captured source policy before it can be ready.
+                let observed = &source["checks"][index]["sessionPolicy"];
+                if !full_approval
+                    || ["autoApprove", "effectiveApprovalMode"]
+                        .iter()
+                        .all(|field| {
+                            observed[field]["reported"] == true
+                                && observed[field]["value"] == "autoApprove"
+                        })
+                {
+                    covered = true;
+                    break;
+                }
             }
+        }
+        if !configuration_matches {
+            return Err(
+                "every fresh route needs a saved pair with the same workspace, provider, model, skills and session policy",
+            );
         }
         if !covered {
             return Err(
-                "every fresh route needs a saved pair with the same workspace, provider, model and skills",
+                "full-approval fresh route needs a covering saved pair with reported autoApprove and effectiveApprovalMode both autoApprove",
             );
         }
     }
@@ -896,42 +921,73 @@ async fn verify(
             }
         }
     }
-    if initial {
-        for (check, source) in checks.iter_mut().zip(
-            proof["checks"]
-                .as_array()
-                .ok_or("invalid source capture checks")?,
-        ) {
-            let same = check["historySha256"].is_string()
-                && check["historySha256"] == source["historySha256"];
-            check["sourceHistorySha256"] = source["historySha256"].clone();
-            check["sourceHistoryFieldsSha256"] = source["historyFieldsSha256"].clone();
-            let fields = source["historyFieldsSha256"]
-                .as_object()
-                .into_iter()
-                .flat_map(|m| m.keys())
-                .chain(
-                    check["historyFieldsSha256"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|m| m.keys()),
-                )
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            check["historyDifferenceFields"] = json!(
-                fields
-                    .into_iter()
-                    .filter(|field| source["historyFieldsSha256"][field]
-                        != check["historyFieldsSha256"][field])
-                    .collect::<Vec<_>>()
-            );
+    // Existing validation generations already retain exact history hashes.
+    // Reconnect must not replace that evidence merely because the same IDs
+    // reappear on an idle host after a restart.
+    let history_baseline = if initial {
+        proof.clone()
+    } else {
+        plan.validation()?
+    };
+    let baseline_checks = history_baseline["checks"]
+        .as_array()
+        .ok_or("qualified history checks are missing")?;
+    if baseline_checks.len() != plan.manifest.pairs.len() {
+        return Err("qualified history checks do not cover the planned cohort");
+    }
+    for ((check, baseline), pair) in checks
+        .iter_mut()
+        .zip(baseline_checks)
+        .zip(&plan.manifest.pairs)
+    {
+        if baseline["receipt"] != json!(pair.input.receipt)
+            || baseline["config"] != json!(pair.input.config)
+            || baseline["session"] != pair.scope["session"]
+            || baseline["chat"] != pair.scope["chat"]
+            || baseline["historySha256"].as_str().is_none_or(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err("qualified history evidence does not match the planned saved pair");
+        }
+        let same = check["historySha256"].is_string()
+            && check["historySha256"] == baseline["historySha256"];
+        if initial {
+            check["sourceHistorySha256"] = baseline["historySha256"].clone();
+            check["sourceHistoryFieldsSha256"] = baseline["historyFieldsSha256"].clone();
             check["historyMatchesSource"] = json!(same);
-            if !same {
-                check["ready"] = json!(false);
-                check["diagnostic"] = json!(
-                    "candidate full-turn history differs from source capture; no metadata normalization was applied"
-                );
-            }
+        } else {
+            check["lastQualifiedHistorySha256"] = baseline["historySha256"].clone();
+            check["lastQualifiedHistoryFieldsSha256"] = baseline["historyFieldsSha256"].clone();
+            check["historyMatchesLastValidation"] = json!(same);
+            check["historyBaselineGeneration"] = json!(plan.state.generation);
+        }
+        let fields = baseline["historyFieldsSha256"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .chain(
+                check["historyFieldsSha256"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|m| m.keys()),
+            )
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        check["historyDifferenceFields"] = json!(
+            fields
+                .into_iter()
+                .filter(|field| baseline["historyFieldsSha256"][field]
+                    != check["historyFieldsSha256"][field])
+                .collect::<Vec<_>>()
+        );
+        if !same {
+            check["ready"] = json!(false);
+            check["diagnostic"] = json!(if initial {
+                "candidate full-turn history differs from source capture; no metadata normalization was applied"
+            } else {
+                "candidate full-turn history differs from the last qualified validation; reconnect also refuses legitimate new same-chat turns, and no fresh pre-restart capture is implemented"
+            });
         }
     }
     covered_routes(&plan.manifest)?;
