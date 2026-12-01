@@ -3,6 +3,15 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
 pub enum Invocation {
+    SavedChat {
+        config: PathBuf,
+        receipt: PathBuf,
+        args: Vec<String>,
+    },
+    Migration {
+        command: MigrationCommand,
+        plan: PathBuf,
+    },
     Action {
         command: ActionCommand,
         store: PathBuf,
@@ -24,6 +33,17 @@ pub enum Invocation {
     },
     Claude(ProviderArgs),
     Google(ProviderArgs),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum MigrationCommand {
+    Capture(PathBuf),
+    Plan(PathBuf),
+    Verify,
+    Apply,
+    Status,
+    Rollback,
+    Reconnect(String),
 }
 
 #[derive(Debug, PartialEq)]

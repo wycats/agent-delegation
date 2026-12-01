@@ -19,6 +19,15 @@ pub(super) struct Locked {
     failure: Failure,
 }
 impl Store {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn migration_claim_guard(&self) -> Result<crate::lease::FileLease> {
+        let lock = open_lock(&self.root.join(".migration.lock"))?;
+        lock.try_lock_shared()
+            .map_err(|_| "action admission is paused by migration")?;
+        Ok(crate::lease::FileLease::acquired(lock))
+    }
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),

@@ -1,7 +1,9 @@
 //! Durable, single-owner actions. The journal grants one dispatch claim; taking
 //! its storage lock later never grants another. Recovery only reads evidence.
 mod backend;
+mod migration;
 mod runtime;
+pub(crate) use migration::{MigrationGuard, migration_guard};
 mod store;
 mod types;
 
@@ -232,6 +234,7 @@ fn claim_with_runtime(
     req: &Start,
     managed: bool,
 ) -> Result<(Value, Option<(Owner, ActionRecord)>)> {
+    let _migration_gate = store.migration_claim_guard()?;
     let request = Request {
         kind: req.kind.clone(),
         target: req.target.clone(),
@@ -256,7 +259,7 @@ fn claim_with_runtime(
     }
     // Read the mutable config only for an unclaimed key. It is never a recovery
     // dependency, and route validation precedes even a session-creation effect.
-    let (route, route_digest) = match resolve_route(req.config.as_deref(), managed) {
+    let (route, route_digest) = match resolve_route(req.config.as_deref(), managed, store.root()) {
         Ok(resolved) => resolved,
         Err(rejection) => {
             locked.record.rejections.insert(
@@ -297,6 +300,7 @@ fn claim_with_runtime(
 fn resolve_route(
     path: Option<&Path>,
     managed: bool,
+    store: &Path,
 ) -> std::result::Result<(Value, String), RouteRejection> {
     let path = path.ok_or_else(|| RouteRejection::invalid("target route is not configured"))?;
     if !path.is_absolute() {
@@ -304,9 +308,8 @@ fn resolve_route(
             "action config must be an absolute path",
         ));
     }
-    let file = File::open(path).map_err(|_| RouteRejection::invalid("cannot open action route"))?;
-    let route: Value = serde_json::from_reader(file)
-        .map_err(|_| RouteRejection::invalid("invalid action route JSON"))?;
+    let route =
+        crate::assignment::migration::fresh_route(path, store).map_err(RouteRejection::invalid)?;
     if managed {
         Ahp::validate_managed_route(&route)?;
     } else {
@@ -314,6 +317,10 @@ fn resolve_route(
     }
     let route_digest = digest(&route).map_err(RouteRejection::invalid)?;
     Ok((route, route_digest))
+}
+
+pub(crate) fn validate_migration_route(route: &Value) -> Result<()> {
+    Ahp::validate_managed_route(route).map_err(|rejection| rejection.reason)
 }
 
 async fn start(store: &Store, req: Start) -> Result<Value> {

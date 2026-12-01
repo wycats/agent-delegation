@@ -3,6 +3,7 @@
 mod action;
 mod assignment;
 mod invocation;
+mod lease;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
 use ahp_types::state::PendingMessageKind;
 use invocation::{
@@ -21,7 +22,7 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-const USAGE: &str = "agent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|reconnect|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>\nagent-delegation ahp new-receipt <config> <prior-receipt> <new-receipt>\nagent-delegation ahp result <receipt>";
+const USAGE: &str = "agent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|reconnect|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>\nagent-delegation ahp new-receipt <config> <prior-receipt> <new-receipt>\nagent-delegation ahp result <receipt>\nagent-delegation ahp migration capture <request.json> <snapshot.json>\nagent-delegation ahp migration plan <request.json> <plan-directory>\nagent-delegation ahp migration verify|apply|status|rollback <plan-directory>\nagent-delegation ahp migration reconnect <plan-directory> <expected-instance>";
 
 fn matches_ack(value: &Value, chat: &str, id: &str, client_seq: i64) -> bool {
     value["action"]["id"] == id
@@ -280,6 +281,7 @@ async fn run_chat(
     editor: Editor,
     session_uri: &str,
     command: ChatCommand,
+    expected_instance: Option<&str>,
 ) -> Result<(), &'static str> {
     let Editor { code: cli, profile } = editor;
     let hosts = code_agent(&cli, &["ps", "--all", "--json"], profile.as_deref())?
@@ -302,6 +304,9 @@ async fn run_chat(
     }
     let endpoints = parse_editor_inventory(&output.stdout, InventoryKind::Endpoints)?;
     let ep = editor_endpoint(&endpoints, host_pid)?;
+    if expected_instance.is_some_and(|expected| ep["instanceId"] != expected) {
+        return Err("saved editor instance differs; use the explicit reconnect path");
+    }
     let ws = connect_endpoint(ep).await?;
     let client = Client::connect(LocalWs(ws), ClientConfig::default())
         .await
@@ -470,6 +475,21 @@ async fn main() {
         Err(UsageError::Assignment) => assignment_error(USAGE),
     };
     match call {
+        Invocation::SavedChat {
+            config,
+            receipt,
+            args,
+        } => {
+            if let Err(error) = assignment::run_saved_chat(&config, &receipt, &args).await {
+                assignment_error(error);
+            }
+        }
+        Invocation::Migration { command, plan } => {
+            match assignment::migration::run(command, &plan).await {
+                Ok(value) => println!("{value}"),
+                Err(error) => assignment_error(error),
+            }
+        }
         Invocation::Action {
             command,
             store,
@@ -506,10 +526,12 @@ async fn main() {
             session,
             command,
         } => {
-            if let Err(error) =
-                timeout(Duration::from_secs(45), run_chat(editor, &session, command))
-                    .await
-                    .unwrap_or(Err("operation timed out; reconcile before retry"))
+            if let Err(error) = timeout(
+                Duration::from_secs(45),
+                run_chat(editor, &session, command, None),
+            )
+            .await
+            .unwrap_or(Err("operation timed out; reconcile before retry"))
             {
                 eprintln!("{error}");
                 std::process::exit(1);

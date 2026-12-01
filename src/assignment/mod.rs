@@ -2,6 +2,7 @@
 use crate::invocation::AssignmentCommand;
 mod binding;
 mod connection;
+pub(crate) mod migration;
 pub(crate) mod plugin;
 pub(crate) mod profile;
 mod result;
@@ -159,6 +160,8 @@ async fn new_receipt(
             ".chat.json",
             ".inspect.json",
             ".lock",
+            ".migration.json",
+            ".migration-guard.lock",
         ]
         .map(|suffix| sidecar(receipt, suffix))
     };
@@ -175,6 +178,8 @@ async fn new_receipt(
             ".status.json",
             ".chat.json",
             ".inspect.json",
+            ".migration.json",
+            ".migration-guard.lock",
         ]
         .iter()
         .any(|suffix| sidecar(&destination, suffix).exists())
@@ -537,14 +542,31 @@ pub(super) async fn run(
     let path = receipt_path
         .canonicalize()
         .map_err(|_| "receipt unavailable")?;
+    let _migration_guard = migration::receipt_guard(&path)?;
     let _lock = if !matches!(mode, AssignmentCommand::Check) {
         Some(ReceiptLock::acquire(&path)?)
     } else {
         None
     };
     let receipt = read_json(&path)?;
-    let config = Config::read(config_path, &receipt)?;
+    let mut config = Config::read(config_path, &receipt)?;
     let binding = Binding::read(&path, &receipt)?;
+    let migrated_provider = migration::saved_override(config_path, &path, &mut config, &receipt)?;
+    if migrated_provider.is_some() {
+        match mode {
+            AssignmentCommand::Reconnect => {
+                return Err(
+                    "this receipt belongs to a central migration; use ahp migration reconnect for all bindings",
+                );
+            }
+            AssignmentCommand::NewReceipt(_) => {
+                return Err(
+                    "successor receipts are not yet supported for centrally migrated pairs; central reconnect does not enable a successor; use managed fresh routes for independent new work",
+                );
+            }
+            _ => {}
+        }
+    }
     if matches!(mode, AssignmentCommand::Reconnect) {
         return reconnect(&config, &receipt, &path, binding.as_ref()).await;
     }
@@ -556,10 +578,14 @@ pub(super) async fn run(
         report_rejected(&receipt);
         return Ok(());
     }
-    let instance = binding
-        .as_ref()
-        .map(|b| b.instance_id.as_str())
-        .unwrap_or(&config.target.instance_id);
+    let instance = if migrated_provider.is_some() {
+        &config.target.instance_id
+    } else {
+        binding
+            .as_ref()
+            .map(|b| b.instance_id.as_str())
+            .unwrap_or(&config.target.instance_id)
+    };
     let conn = timeout(
         Duration::from_secs(30),
         Connection::open(&config, &receipt, InstanceBinding::Pinned(instance)),
@@ -571,7 +597,7 @@ pub(super) async fn run(
         receipt,
         receipt_path: path,
         conn,
-        bound_provider: binding.map(|b| b.provider),
+        bound_provider: migrated_provider.or_else(|| binding.map(|b| b.provider)),
     };
     let result = assignment.operate(&mode, prompt).await;
     if !matches!(mode, AssignmentCommand::Check) {
@@ -596,8 +622,14 @@ pub(crate) fn saved_chat(
     config_path: &Path,
     receipt_path: &Path,
 ) -> Result<crate::targets::ChatTarget> {
-    let receipt = read_json(receipt_path)?;
-    let target = Config::read(config_path, &receipt)?.target;
+    let receipt_path = receipt_path
+        .canonicalize()
+        .map_err(|_| "receipt unavailable")?;
+    let _guard = migration::receipt_guard(&receipt_path)?;
+    let receipt = read_json(&receipt_path)?;
+    let mut config = Config::read(config_path, &receipt)?;
+    migration::saved_override(config_path, &receipt_path, &mut config, &receipt)?;
+    let target = config.target;
     Ok(crate::targets::ChatTarget {
         code: Some(
             target
@@ -620,4 +652,44 @@ pub(crate) fn saved_chat(
         chat: receipt["chat"].as_str().ok_or("missing chat")?.to_owned(),
         model: target.model.id,
     })
+}
+
+/// Resolve and execute while holding the same admission gate as migration.
+pub(crate) async fn run_saved_chat(
+    config_path: &Path,
+    receipt_path: &Path,
+    args: &[String],
+) -> Result<()> {
+    let path = receipt_path
+        .canonicalize()
+        .map_err(|_| "receipt unavailable")?;
+    let _guard = migration::receipt_guard(&path)?;
+    let receipt = read_json(&path)?;
+    let mut config = Config::read(config_path, &receipt)?;
+    let binding = Binding::read(&path, &receipt)?;
+    let migrated = migration::saved_override(config_path, &path, &mut config, &receipt)?.is_some();
+    let instance = if migrated {
+        config.target.instance_id.clone()
+    } else {
+        binding
+            .map(|b| b.instance_id)
+            .unwrap_or(config.target.instance_id.clone())
+    };
+    let target = saved_chat(config_path, &path)?;
+    let (verb, operands) = args.split_first().ok_or("missing saved chat command")?;
+    let crate::invocation::Invocation::Chat {
+        editor,
+        session,
+        command,
+    } = crate::targets::chat_call(verb, operands, Some(&target))
+        .map_err(|_| "invalid saved chat command")?
+    else {
+        return Err("invalid saved chat invocation");
+    };
+    timeout(
+        Duration::from_secs(45),
+        crate::run_chat(editor, &session, command, Some(&instance)),
+    )
+    .await
+    .map_err(|_| "saved chat command timed out")?
 }

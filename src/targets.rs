@@ -1,6 +1,6 @@
 use crate::invocation::{
     ActionCommand, AssignmentCommand, ChatAction, ChatCommand, Editor, HelpTopic, Invocation,
-    ProviderArgs, UsageError,
+    MigrationCommand, ProviderArgs, UsageError,
 };
 use ahp_types::state::PendingMessageKind;
 use serde::Deserialize;
@@ -99,6 +99,25 @@ impl AssignmentFiles {
 
 fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocation, UsageError> {
     let (verb, operands) = args.split_first().ok_or(UsageError::Chat)?;
+    if verb == "migration" && target.is_none() {
+        let (command, plan) = match operands {
+            [command, request, snapshot] if command == "capture" => (MigrationCommand::Capture(request.into()), snapshot),
+            [command, request, plan] if command == "plan" => (MigrationCommand::Plan(request.into()), plan),
+            [command, plan, instance] if command == "reconnect" && !instance.is_empty() => (MigrationCommand::Reconnect(instance.clone()), plan),
+            [command, plan] => (match command.as_str() {
+                "verify" => MigrationCommand::Verify,
+                "apply" => MigrationCommand::Apply,
+                "status" => MigrationCommand::Status,
+                "rollback" => MigrationCommand::Rollback,
+                _ => return Err("unknown migration command".into()),
+            }, plan),
+            _ => return Err("use ahp migration capture <request.json> <snapshot.json>; plan <request.json> <plan-directory>; verify|apply|status|rollback <plan-directory>; reconnect <plan-directory> <expected-instance>".into()),
+        };
+        return Ok(Invocation::Migration {
+            command,
+            plan: plan.into(),
+        });
+    }
     if operands.is_empty()
         && (matches!(verb.as_str(), "--help" | "-h") || (target.is_some() && verb == "help"))
     {
@@ -130,6 +149,13 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
         "check" | "reconnect" | "new-receipt" | "inspect" | "watch" | "submit"
     ) {
         return assignment_call(verb, operands, target);
+    }
+    if let Some((AhpTarget::Saved { assignment }, directory)) = target {
+        return Ok(Invocation::SavedChat {
+            config: directory.join(&assignment.config),
+            receipt: directory.join(&assignment.receipt),
+            args: args.to_vec(),
+        });
     }
     let saved_chat;
     let bound = match target {
@@ -185,7 +211,7 @@ fn assignment_call(
     })
 }
 
-fn chat_call(
+pub(crate) fn chat_call(
     verb: &str,
     operands: &[String],
     bound: Option<&ChatTarget>,
