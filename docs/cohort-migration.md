@@ -90,6 +90,25 @@ requires its full-turn history to match source capture before first apply. It
 checks local skill content, but does not claim an actual provider skill load.
 The separate Glade acceptance supplies that live evidence.
 
+The declared plugin manifest and required `SKILL.md` files remain pinned to their
+qualification baseline on every verification and new-instance reconnect, even
+when `pluginRevision` is unchanged. This includes `plugin.json` being absent or
+present, the selected primary/fallback skill path, and the resolved plugin/file
+identities. Drift present at the start fails before observing the candidate; a
+second check follows observation. Neither refusal replaces central state or
+routes. Restoring the original qualified files permits verification.
+These checks do not freeze receipt evidence, retained results, or the drained
+action-store inventory; those may legitimately evolve after the first apply.
+
+New source captures retain this selection evidence inside the already checksummed
+capture JSON; the plan and pointer format remains version 1. Older captures remain
+usable when their existing file hashes identify an unambiguous canonical root and
+selected files. An unrecorded optional `plugin.json` means qualified absence.
+Older aliased or ambiguous selections fail closed when they lack sufficient
+identity evidence; no old capture or plan is rewritten to invent that evidence.
+The gate covers the declared manifest and required skill files, not every resource
+that a skill might reference, and does not change the running skill service.
+
 Every declared managed-action key is inventoried, including keys with a live
 owner that have not yet recorded an action. Live owners and unreviewed unresolved
 actions block cutover. A known historical unresolved action may be retained with

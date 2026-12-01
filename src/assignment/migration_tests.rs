@@ -930,3 +930,251 @@ async fn unchanged_reconnect_records_its_last_qualified_generation_without_resen
     }
     f.unchanged();
 }
+
+async fn capture_legacy_plugin_proof(f: &Fixture) {
+    let snapshot = f.root.join("source-capture.json");
+    run(MigrationCommand::Capture(f.request.clone()), &snapshot)
+        .await
+        .unwrap();
+    let mut proof = read_json(&snapshot).unwrap();
+    for check in proof["checks"].as_array_mut().unwrap() {
+        check.as_object_mut().unwrap().remove("pluginContent");
+    }
+    // v3 captured optional plugin.json only when present. Keep that historical
+    // file set and omit the new source-capture selection metadata.
+    write(&snapshot, &proof);
+}
+
+#[tokio::test]
+async fn reconnect_pins_declared_plugin_bytes_and_optional_manifest_presence() {
+    for legacy in [false, true] {
+        for fault in [
+            "skill-changed",
+            "manifest-changed",
+            "manifest-removed",
+            "manifest-added",
+        ] {
+            let f = Fixture::new().await;
+            let skill = f.root.join("plugin/skills/rule/SKILL.md");
+            let manifest = f.root.join("plugin/plugin.json");
+            if matches!(fault, "manifest-changed" | "manifest-removed") {
+                write(&manifest, &json!({"name":"qualified-plugin"}));
+            }
+            let original_skill = fs::read(&skill).unwrap();
+            let original_manifest = fs::read(&manifest).ok();
+            if legacy {
+                capture_legacy_plugin_proof(&f).await;
+            }
+            f.plan().await;
+            f.run(MigrationCommand::Apply).await.unwrap();
+            f.candidate.instance("candidate2");
+            let state_before = fs::read(f.directory.join("state.json")).unwrap();
+            let messages_before = f.candidate.messages.lock().unwrap().len();
+            match fault {
+                "skill-changed" => {
+                    fs::write(&skill, b"Different instructions under the same revision.").unwrap()
+                }
+                "manifest-changed" | "manifest-added" => {
+                    write(&manifest, &json!({"name":"different-plugin"}))
+                }
+                "manifest-removed" => fs::remove_file(&manifest).unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(
+                f.run(MigrationCommand::Reconnect("candidate2".into()))
+                    .await
+                    .is_err(),
+                "{fault}, legacy={legacy}"
+            );
+            assert_eq!(
+                f.candidate.messages.lock().unwrap().len(),
+                messages_before,
+                "drift must fail before host observation"
+            );
+            assert_eq!(
+                fs::read(f.directory.join("state.json")).unwrap(),
+                state_before
+            );
+            assert_eq!(f.route("fable")["instanceId"], "candidate");
+            assert_eq!(f.route("neon")["instanceId"], "candidate");
+            fs::write(&skill, &original_skill).unwrap();
+            match original_manifest {
+                Some(bytes) => fs::write(&manifest, bytes).unwrap(),
+                None => {
+                    if manifest.exists() {
+                        fs::remove_file(&manifest).unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                f.run(MigrationCommand::Reconnect("candidate2".into()))
+                    .await
+                    .unwrap()["generation"],
+                2
+            );
+            f.unchanged();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnect_pins_primary_or_fallback_required_skill_selection() {
+    for legacy in [false, true] {
+        for primary_before in [false, true] {
+            let f = Fixture::new().await;
+            let primary = f.root.join("plugin/skills/rule/SKILL.md");
+            let fallback = f.root.join("plugin/rule/SKILL.md");
+            let bytes = fs::read(&primary).unwrap();
+            fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+            if !primary_before {
+                fs::rename(&primary, &fallback).unwrap();
+            }
+            if legacy {
+                capture_legacy_plugin_proof(&f).await;
+            }
+            f.plan().await;
+            f.run(MigrationCommand::Apply).await.unwrap();
+            f.candidate.instance("candidate2");
+            let state_before = fs::read(f.directory.join("state.json")).unwrap();
+            if primary_before {
+                fs::rename(&primary, &fallback).unwrap();
+            } else {
+                fs::write(&primary, &bytes).unwrap();
+            }
+            assert!(
+                f.run(MigrationCommand::Reconnect("candidate2".into()))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                fs::read(f.directory.join("state.json")).unwrap(),
+                state_before
+            );
+            assert_eq!(f.route("fable")["instanceId"], "candidate");
+            if primary_before {
+                fs::rename(&fallback, &primary).unwrap();
+            } else {
+                fs::remove_file(&primary).unwrap();
+            }
+            assert_eq!(
+                f.run(MigrationCommand::Reconnect("candidate2".into()))
+                    .await
+                    .unwrap()["generation"],
+                2
+            );
+            f.unchanged();
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugin_guard_allows_new_receipt_evidence_results_and_drained_action_inventory() {
+    let f = Fixture::new().await;
+    f.plan().await;
+    f.run(MigrationCommand::Apply).await.unwrap();
+    let path = f.receipt("fable");
+    let mut receipt = read_json(&path).unwrap();
+    receipt["clientSeq"] = json!(99);
+    write(&path, &receipt);
+    let status = sidecar(&path, ".status.json");
+    write(&status, &json!({"status":"refreshed-local-evidence"}));
+    fs::create_dir(f.root.join("results")).unwrap();
+    let result = f.root.join("results/later.json");
+    write(&result, &json!({"retained":"exact-independent-result"}));
+    let request = f.root.join("prepare-action.json");
+    write(
+        &request,
+        &json!({"original":{"reference":{"runId":"new-run","stepId":"review"},"submissionId":"new-submission","callId":"new-call","recordedInput":{"prompt":"independent"}},"keys":["review"]}),
+    );
+    crate::action::run(
+        crate::invocation::ActionCommand::Prepare,
+        &f.store,
+        &request,
+    )
+    .await
+    .unwrap();
+    let before = [&path, &status, &result].map(|p| fs::read(p).unwrap());
+    f.candidate.instance("candidate2");
+    let migrated = f
+        .run(MigrationCommand::Reconnect("candidate2".into()))
+        .await
+        .unwrap();
+    assert_eq!(migrated["generation"], 2);
+    assert_eq!(
+        migrated["validation"]["actionInventory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        [&path, &status, &result].map(|p| fs::read(p).unwrap()),
+        before
+    );
+    f.candidate.assert_observer_only();
+}
+
+#[tokio::test]
+async fn source_capture_pins_canonical_plugin_and_selected_file_identity() {
+    use std::os::unix::fs::symlink;
+    for alias_kind in ["root", "skill-directory"] {
+        let f = Fixture::new().await;
+        let plugin = f.root.join("plugin");
+        let bytes = fs::read(plugin.join("skills/rule/SKILL.md")).unwrap();
+        let (alias, original, replacement) = if alias_kind == "root" {
+            let alias = f.root.join("plugin-alias");
+            symlink(&plugin, &alias).unwrap();
+            for key in ["fable", "neon"] {
+                for suffix in ["config", "route", "candidate-route"] {
+                    let path = f.root.join(format!("{key}-{suffix}.json"));
+                    let mut value = read_json(&path).unwrap();
+                    value["pluginRoot"] = json!(alias);
+                    write(path, &value);
+                }
+                let path = f.receipt(key);
+                let mut receipt = read_json(&path).unwrap();
+                receipt["target"]["pluginRoot"] = json!(alias);
+                write(&path, &receipt);
+                Binding::verified(&receipt, "source".into(), "fixture".into())
+                    .unwrap()
+                    .publish(&path)
+                    .unwrap();
+            }
+            let replacement = f.root.join("other-plugin");
+            fs::create_dir_all(replacement.join("skills/rule")).unwrap();
+            fs::write(replacement.join("skills/rule/SKILL.md"), &bytes).unwrap();
+            (alias, plugin.clone(), replacement)
+        } else {
+            let alias = plugin.join("skills/rule");
+            let original = plugin.join("content-original");
+            fs::rename(&alias, &original).unwrap();
+            symlink(&original, &alias).unwrap();
+            let replacement = plugin.join("content-other");
+            fs::create_dir(&replacement).unwrap();
+            fs::write(replacement.join("SKILL.md"), &bytes).unwrap();
+            (alias, original, replacement)
+        };
+        f.plan().await;
+        f.run(MigrationCommand::Apply).await.unwrap();
+        f.candidate.instance("candidate2");
+        let before = fs::read(f.directory.join("state.json")).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&replacement, &alias).unwrap();
+        assert!(
+            f.run(MigrationCommand::Reconnect("candidate2".into()))
+                .await
+                .unwrap_err()
+                .contains("content/selection changed")
+        );
+        assert_eq!(fs::read(f.directory.join("state.json")).unwrap(), before);
+        fs::remove_file(&alias).unwrap();
+        symlink(&original, &alias).unwrap();
+        assert_eq!(
+            f.run(MigrationCommand::Reconnect("candidate2".into()))
+                .await
+                .unwrap()["generation"],
+            2
+        );
+        f.unchanged();
+    }
+}

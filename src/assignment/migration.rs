@@ -70,6 +70,14 @@ struct Route {
     from_sha256: String,
     to_sha256: String,
 }
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginContent {
+    root: PathBuf,
+    canonical_root: PathBuf,
+    files: BTreeMap<PathBuf, Option<String>>,
+    resolved_files: BTreeMap<PathBuf, Option<PathBuf>>,
+}
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Manifest {
@@ -310,6 +318,141 @@ fn skill_files(config: &Config) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+fn plugin_content(config: &Config) -> Result<Option<PluginContent>> {
+    let Some(root) = &config.target.plugin_root else {
+        return Ok(None);
+    };
+    let canonical_root = existing(root)?;
+    let mut files = BTreeMap::new();
+    // Absence is part of the qualification too: introducing a manifest may
+    // change what the same plugin revision serves.
+    capture(&mut files, canonical_root.join("plugin.json"))?;
+    for path in skill_files(config)? {
+        capture(&mut files, path)?;
+    }
+    let mut resolved_files = BTreeMap::new();
+    for (path, digest) in &files {
+        let resolved = if digest.is_some() {
+            Some(existing(path)?)
+        } else {
+            None
+        };
+        if resolved
+            .as_ref()
+            .is_some_and(|p| !p.starts_with(&canonical_root))
+        {
+            return Err("qualified plugin content resolves outside its root");
+        }
+        resolved_files.insert(path.clone(), resolved);
+    }
+    Ok(Some(PluginContent {
+        root: root.clone(),
+        canonical_root,
+        files,
+        resolved_files,
+    }))
+}
+fn legacy_plugin_content(
+    config: &Config,
+    files: &BTreeMap<PathBuf, Option<String>>,
+) -> Result<Option<PluginContent>> {
+    let Some(root) = &config.target.plugin_root else {
+        return Ok(None);
+    };
+    if existing(root)? != *root {
+        return Err(
+            "legacy plugin qualification has no unambiguous canonical root; separate requalification is required",
+        );
+    }
+    let manifest = root.join("plugin.json");
+    // Older captures recorded the optional manifest only when it existed.
+    // Missing evidence for this one path therefore means qualified absence.
+    let mut qualified = BTreeMap::from([(
+        manifest.clone(),
+        files.get(&manifest).cloned().unwrap_or(None),
+    )]);
+    for skill in &config.required_skills {
+        let candidates = [
+            root.join("skills").join(skill).join("SKILL.md"),
+            root.join(skill).join("SKILL.md"),
+        ];
+        let selected = candidates
+            .into_iter()
+            .filter_map(|p| {
+                files
+                    .get(&p)
+                    .and_then(|h| h.as_ref())
+                    .map(|h| (p, h.clone()))
+            })
+            .collect::<Vec<_>>();
+        if selected.len() != 1 {
+            return Err(
+                "legacy required-skill selection is missing or ambiguous; separate requalification is required",
+            );
+        }
+        let (path, digest) = &selected[0];
+        qualified.insert(path.clone(), Some(digest.clone()));
+    }
+    let mut resolved_files = BTreeMap::new();
+    for (path, digest) in &qualified {
+        if digest.is_some() && existing(path)? != *path {
+            return Err(
+                "legacy plugin qualification has no unambiguous resolved file identity; separate requalification is required",
+            );
+        }
+        resolved_files.insert(path.clone(), digest.as_ref().map(|_| path.clone()));
+    }
+    Ok(Some(PluginContent {
+        root: root.clone(),
+        canonical_root: root.clone(),
+        files: qualified,
+        resolved_files,
+    }))
+}
+fn qualified_plugin_content(manifest: &Manifest) -> Result<()> {
+    if manifest.files.get(&manifest.source_snapshot) != Some(&file_hash(&manifest.source_snapshot)?)
+    {
+        return Err("source capture changed after planning");
+    }
+    let proof = read_json(&manifest.source_snapshot)?;
+    let checks = proof["checks"]
+        .as_array()
+        .ok_or("source capture has no plugin qualification checks")?;
+    if checks.len() != manifest.pairs.len() {
+        return Err("source plugin qualification does not cover the planned cohort");
+    }
+    for (pair, check) in manifest.pairs.iter().zip(checks) {
+        let (_, config) = validate_pair(pair)?;
+        if check["receipt"] != json!(pair.input.receipt)
+            || check["config"] != json!(pair.input.config)
+        {
+            return Err("source plugin qualification belongs to a different saved pair");
+        }
+        let current = plugin_content(&config)?;
+        let qualified = if let Some(value) = check.get("pluginContent") {
+            serde_json::from_value::<Option<PluginContent>>(value.clone())
+                .map_err(|_| "invalid source plugin qualification")?
+        } else {
+            legacy_plugin_content(&config, &manifest.files)?
+        };
+        if current != qualified {
+            return Err(
+                "declared plugin manifest or required skill content/selection changed after qualification",
+            );
+        }
+        if let Some(qualified) = qualified {
+            for (path, digest) in qualified.files {
+                let absent_manifest = path == qualified.canonical_root.join("plugin.json")
+                    && digest.is_none()
+                    && !manifest.files.contains_key(&path);
+                if !absent_manifest && manifest.files.get(&path) != Some(&digest) {
+                    return Err("plugin content evidence differs from the qualified file baseline");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 fn route_with_candidate(mut route: Value, candidate: &Candidate, instance: &str) -> Value {
     route["cli"] = json!(candidate.cli);
@@ -854,6 +997,8 @@ async fn capture_source(request: &Path, destination: &Path) -> Result<Value> {
         check["editor"] = serde_json::to_value(&source).map_err(|_| "invalid source editor")?;
         check["scope"] = pair.scope.clone();
         check["configSha256"] = json!(pair.config_sha256);
+        check["pluginContent"] = serde_json::to_value(plugin_content(&validate_pair(pair)?.1)?)
+            .map_err(|_| "invalid plugin content qualification")?;
         checks.push(check);
     }
     let mut after = BTreeMap::new();
@@ -884,6 +1029,7 @@ async fn verify(
         return Err("managed action inventory changed after migration planning");
     }
     let before = plan.current_files()?;
+    qualified_plugin_content(&plan.manifest)?;
     if initial && before != plan.manifest.files {
         return Err("migration inputs changed after planning");
     }
@@ -991,6 +1137,7 @@ async fn verify(
         }
     }
     covered_routes(&plan.manifest)?;
+    qualified_plugin_content(&plan.manifest)?;
     if before != plan.current_files()? {
         return Err("migration inputs changed during verification");
     }
@@ -1183,6 +1330,7 @@ fn plan(request: &Path, directory: &Path) -> Result<Value> {
         initial_actions: actions.inventory.clone(),
     };
     validate_source_proof(&manifest)?;
+    qualified_plugin_content(&manifest)?;
     covered_routes(&manifest)?;
     for pair in &manifest.pairs {
         if owned.contains(&pair.input.config) {
