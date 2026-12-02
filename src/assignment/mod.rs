@@ -525,10 +525,42 @@ fn target_plugin_uri(config: &Config) -> Option<String> {
         .map(String::from)
 }
 
+/// Stable identity at an explicitly deployed saved-pair ingress. Attempt and
+/// result bytes may evolve; the conversation and effective route may not.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DeploymentIdentity {
+    pub session: String,
+    pub chat: String,
+    pub cli: PathBuf,
+    pub profile: PathBuf,
+    pub workspace: PathBuf,
+    pub provider: Option<String>,
+    pub model: Value,
+}
+
 pub(super) async fn run(
     config_path: &Path,
     receipt_path: &Path,
     mode: AssignmentCommand,
+) -> Result<()> {
+    run_inner(config_path, receipt_path, mode, None).await
+}
+
+pub(crate) async fn run_deployed(
+    config_path: &Path,
+    receipt_path: &Path,
+    mode: AssignmentCommand,
+    identity: &DeploymentIdentity,
+) -> Result<()> {
+    run_inner(config_path, receipt_path, mode, Some(identity)).await
+}
+
+async fn run_inner(
+    config_path: &Path,
+    receipt_path: &Path,
+    mode: AssignmentCommand,
+    identity: Option<&DeploymentIdentity>,
 ) -> Result<()> {
     let prompt = if let AssignmentCommand::Submit(prompt_path) = &mode {
         let text = fs::read_to_string(prompt_path).map_err(|_| "cannot read UTF-8 prompt file")?;
@@ -552,6 +584,42 @@ pub(super) async fn run(
     let mut config = Config::read(config_path, &receipt)?;
     let binding = Binding::read(&path, &receipt)?;
     let migrated_provider = migration::saved_override(config_path, &path, &mut config, &receipt)?;
+    if let Some(identity) = identity {
+        let declared_provider = config.target.provider.as_deref().or(config
+            .target
+            .ws_module
+            .as_ref()
+            .map(|_| "copilotcli"));
+        let mut effective_provider: Option<&str> = None;
+        for provider in [
+            declared_provider,
+            migrated_provider.as_deref(),
+            binding.as_ref().map(|b| b.provider.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if provider.is_empty() || effective_provider.is_some_and(|known| known != provider) {
+                return Err("saved pair has contradictory deployment provider evidence");
+            }
+            effective_provider = Some(provider);
+        }
+        let actual = DeploymentIdentity {
+            session: receipt["session"]
+                .as_str()
+                .ok_or("missing session")?
+                .to_owned(),
+            chat: receipt["chat"].as_str().ok_or("missing chat")?.to_owned(),
+            cli: config.target.cli.clone(),
+            profile: config.target.profile.clone(),
+            workspace: config.target.workspace.clone(),
+            provider: effective_provider.map(str::to_owned),
+            model: config.target.model.selection(),
+        };
+        if &actual != identity {
+            return Err("saved pair differs from the deployment conversation or effective route");
+        }
+    }
     if migrated_provider.is_some() {
         match mode {
             AssignmentCommand::Reconnect => {

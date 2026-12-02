@@ -78,6 +78,8 @@ pub enum ActionCommand {
     Recover,
     Reconcile,
     Result,
+    /// Offline validation of a pinned literal host reply against its journal.
+    ValidateSaved,
 }
 
 #[derive(Debug, PartialEq)]

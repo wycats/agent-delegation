@@ -249,6 +249,39 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
     }
 }
 
+/// The same validators used by live reconciliation, without publishing any
+/// mapping or changing the terminal slot. Trust in an offline decoder is the
+/// external coordinator's decision; this does not attest to an old host's RPC
+/// capabilities or authorize adoption.
+pub(super) fn validate_literal(action: &ActionRecord, saved: &Value) -> Result<Value> {
+    let chat = action
+        .progress
+        .chat()
+        .ok_or("action has no recorded chat to validate")?;
+    let identity = recovery_identity(saved)?;
+    let resolution = resolve(action, chat, saved)?;
+    let (status, evidence, terminal) = match &resolution {
+        Resolution::Unresolved => ("unresolved", None, None),
+        Resolution::Ambiguous => ("ambiguous", None, None),
+        Resolution::Match(mapping) => (
+            "match",
+            Some(&mapping.accepted_turn["terminalEvidence"]["kind"]),
+            mapping.recorded_terminal.as_ref(),
+        ),
+    };
+    let conflict = match (&action.terminal, terminal) {
+        (Some(retained), Some(recorded)) => retained != recorded,
+        _ => false,
+    };
+    Ok(
+        json!({"validated":true,"session":action.session,"chat":chat,
+        "acceptedTurnId":action.turn_id,"recoveryIdentity":{"version":1,"digest":identity},
+        "acceptedTurnStatus":status,"terminalEvidence":evidence,
+        "nativeTerminalRetained":action.terminal.is_some(),"hostRecordedTerminal":terminal.is_some(),
+        "terminalConflict":conflict,"writesPerformed":false,"terminalSynthesized":false}),
+    )
+}
+
 /// The companion record. It ties the host's answer and the unmodified
 /// returned turn to one action's exact identity, and to the binding the
 /// answer was read through.
