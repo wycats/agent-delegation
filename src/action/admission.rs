@@ -10,6 +10,7 @@ use super::{
     read, store,
     types::{Result, Stage, hash},
 };
+use crate::assignment::shared as saved;
 use crate::{invocation::AdmissionCommand, lease::FileLease};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ struct Scope {
     version: u32,
     scope_id: String,
     stores: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_pairs: Vec<saved::Member>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,6 +97,53 @@ pub(super) struct SharedRuntime {
     pub transport: Transport,
     pub evidence: Evidence,
 }
+
+/// Ordinary saved operations keep one committed transport for their entire
+/// invocation. Coordination must wait for those operators to close; an
+/// observer never acquires permission to create or replay an assignment.
+pub(crate) struct SavedLease {
+    pub control: PathBuf,
+    pub transport: Transport,
+    pub generation: u64,
+    pub provider: String,
+    _gate: FileLease,
+}
+impl SavedLease {
+    pub fn apply(&self, config: &mut crate::assignment::profile::Config) {
+        config.target.cli = self.transport.cli.clone();
+        config.target.profile = self.transport.profile.clone();
+        config.target.instance_id = self.transport.instance_id.clone();
+    }
+}
+pub(crate) fn saved_operation(config: &Path, receipt: &Path) -> Result<Option<SavedLease>> {
+    let Some(declaration) = saved::declaration(receipt)? else {
+        return Ok(None);
+    };
+    let control = declaration.control.clone();
+    let gate = lock_existing(&control, false)?;
+    let state = load(&control)?;
+    coverage(&control, &state)?;
+    let member = state
+        .scope
+        .saved_pairs
+        .iter()
+        .find(|member| member.receipt == receipt && member.config == config)
+        .ok_or("saved pair is not in its declared shared scope")?;
+    if declaration != member.declaration(&control, &state.scope.scope_id)? {
+        return Err("saved-pair declaration differs from its shared scope".into());
+    }
+    if state.pause.is_some() {
+        return Err("shared saved-pair admission is paused".into());
+    }
+    let runtime = state.runtime.ok_or("saved pair has no shared runtime")?;
+    Ok(Some(SavedLease {
+        control,
+        transport: runtime.transport,
+        generation: runtime.generation,
+        provider: member.provider.clone(),
+        _gate: gate,
+    }))
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EnrollRequest {
@@ -105,6 +155,10 @@ struct EnrollRequest {
     runtime: Transport,
     #[serde(default)]
     retained_actions: Vec<Value>,
+    #[serde(default)]
+    saved_pairs: Vec<saved::Request>,
+    #[serde(default)]
+    retained_saved_pairs: Vec<saved::Retained>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -186,6 +240,10 @@ fn load(control: &Path) -> Result<Control> {
         || scope.stores.is_empty()
         || scope.stores.iter().any(|path| !path.is_absolute())
         || scope.stores.windows(2).any(|pair| pair[0] >= pair[1])
+        || scope
+            .saved_pairs
+            .windows(2)
+            .any(|pair| pair[0].receipt >= pair[1].receipt)
         || state
             .pause
             .as_ref()
@@ -206,6 +264,7 @@ fn summary(state: &Control) -> Value {
         // A shared scope also reports its membership and single committed
         // generation. Admission-only scopes keep their original summary.
         value["stores"] = json!(state.scope.stores);
+        value["savedPairs"] = json!(state.scope.saved_pairs);
         value["runtime"] = json!({"generation":runtime.generation,"cli":runtime.transport.cli,"profile":runtime.transport.profile,"instanceId":runtime.transport.instance_id,"evidence":runtime.evidence});
     }
     value
@@ -243,8 +302,28 @@ fn coverage(control: &Path, state: &Control) -> Result<()> {
             return Err("admission registration coverage is incomplete".into());
         }
     }
+    saved::coverage(&state.scope.saved_pairs, control, &state.scope.scope_id)?;
+    committed_saved_population(control, state)
+}
+
+/// Enrollment may repair declarations from an interrupted publication, but it
+/// cannot legitimize a population that differs from the last committed record.
+/// Keep this check separate from declaration coverage so first enrollment and
+/// an interrupted extension can finish publishing their matching declarations.
+fn committed_saved_population(control: &Path, state: &Control) -> Result<()> {
+    if !state.scope.saved_pairs.is_empty() && state.runtime.is_none() {
+        return Err("saved-pair membership requires a shared runtime".into());
+    }
     if let Some(runtime) = &state.runtime {
-        verify_evidence(control, &runtime.evidence)?;
+        let evidence: Value = serde_json::from_slice(&verify_evidence(control, &runtime.evidence)?)
+            .map_err(|_| "invalid shared runtime evidence")?;
+        if evidence.get("savedPairs").cloned().unwrap_or(json!([]))
+            != json!(state.scope.saved_pairs)
+        {
+            return Err(
+                "saved-pair population differs from its committed generation evidence".into(),
+            );
+        }
     }
     Ok(())
 }
@@ -332,6 +411,9 @@ pub(super) fn enter(root: &Path) -> std::result::Result<Option<FileLease>, Refus
 
 fn configure(control: &Path, request: &Path) -> Result<Value> {
     let mut scope: Scope = read(request)?;
+    if !scope.saved_pairs.is_empty() {
+        return Err("saved pairs require explicit shared-runtime enrollment".into());
+    }
     if scope.version != 1 || scope.scope_id.trim().is_empty() || scope.stores.is_empty() {
         return Err("invalid admission scope".into());
     }
@@ -461,7 +543,7 @@ pub(super) fn shared_runtime(root: &Path) -> Result<Option<SharedRuntime>> {
         (Some(runtime), Some(declared)) if declared == binding => {
             // The record that justified this generation must still be the
             // one that was committed. Without it the binding is unavailable.
-            verify_evidence(&control, &runtime.evidence)?;
+            coverage(&control, &state)?;
             Ok(Some(SharedRuntime {
                 generation: runtime.generation,
                 transport: runtime.transport.clone(),
@@ -563,6 +645,9 @@ impl Coordinated {
     }
     pub fn control(&self) -> &Path {
         &self.control
+    }
+    pub fn saved_pairs(&self) -> &[saved::Member] {
+        &self.state.scope.saved_pairs
     }
     pub fn scope_id(&self) -> &str {
         &self.state.scope.scope_id
@@ -778,6 +863,9 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("admission control unavailable".into()),
     };
+    if let Some(state) = &existing {
+        committed_saved_population(&control, state)?;
+    }
     for root in &mut request.stores {
         *root = canonical_store(root)?;
         if root.starts_with(&control) || control.starts_with(&*root) {
@@ -800,6 +888,35 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
     if stores.windows(2).any(|p| p[1].starts_with(&p[0])) {
         return Err("admission stores must be distinct and nonoverlapping".into());
     }
+    let mut saved_pairs = existing
+        .as_ref()
+        .map(|state| state.scope.saved_pairs.clone())
+        .unwrap_or_default();
+    let mut requested_pairs = Vec::new();
+    for input in &request.saved_pairs {
+        let member = saved::Member::prepare(input)?;
+        if member.config.starts_with(&control) || member.receipt.starts_with(&control) {
+            return Err("shared control and saved-pair files must be separate".into());
+        }
+        if requested_pairs
+            .iter()
+            .any(|known: &saved::Member| known.receipt == member.receipt)
+        {
+            return Err("saved pair appears more than once in enrollment".into());
+        }
+        if let Some(known) = saved_pairs
+            .iter()
+            .find(|known| known.receipt == member.receipt)
+        {
+            if known != &member {
+                return Err("registered saved pair cannot be rebound".into());
+            }
+        } else {
+            saved_pairs.push(member.clone());
+        }
+        requested_pairs.push(member);
+    }
+    saved_pairs.sort_by(|a, b| a.receipt.cmp(&b.receipt));
     if let Some(state) = &existing {
         if state.scope.scope_id != request.scope_id {
             return Err("admission scope cannot be rebound".into());
@@ -818,6 +935,7 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
         // its own result already committed and complete.
         let committed = state.runtime.is_some()
             && state.scope.stores == stores
+            && state.scope.saved_pairs == saved_pairs
             && coverage(&control, state).is_ok();
         match request.expected_revision {
             Some(expected) if expected == state.revision => {}
@@ -842,7 +960,20 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
         version: 1,
         scope_id: request.scope_id.clone(),
         stores,
+        saved_pairs,
     };
+    // Pair operators take their original receipt guard before opening any
+    // transport. No sidecar is published until all pairs are locked/validated.
+    let _saved_guards = saved::guards(&scope.saved_pairs)?;
+    for (input, member) in request.saved_pairs.iter().zip(&requested_pairs) {
+        if &saved::Member::prepare(input)? != member {
+            return Err("saved pair changed during enrollment".into());
+        }
+    }
+    let saved_inventory = saved::inventory(&scope.saved_pairs, &request.retained_saved_pairs)?;
+    for member in &scope.saved_pairs {
+        saved::check_existing(member, &member.declaration(&control, &scope.scope_id)?)?;
+    }
     let binding = Binding {
         version: 1,
         control: control.clone(),
@@ -905,6 +1036,8 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
             "runtime":{"generation":generation,"transport":request.runtime},
             "previous":existing.as_ref().and_then(|state| state.runtime.as_ref()).map(|runtime| &runtime.evidence),
             "inventory":guard.inventory,"retainedActions":request.retained_actions,
+            "savedPairs":scope.saved_pairs,"savedPairInventory":saved_inventory,
+            "retainedSavedPairs":request.retained_saved_pairs,
             "blockers":guard.blockers,"records":records,
             "legacyProcessesRespectGate":false,
         }),
@@ -918,6 +1051,12 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
                 store::save(&root.join(name), &binding)?;
             }
         }
+    }
+    for member in &scope.saved_pairs {
+        saved::publish(member, &member.declaration(&control, &scope.scope_id)?)?;
+    }
+    if saved::inventory(&scope.saved_pairs, &request.retained_saved_pairs)? != saved_inventory {
+        return Err("registered saved artifacts changed during enrollment".into());
     }
     if super::migration::record_digests(&scope.stores)? != records {
         return Err("a registered journal changed during enrollment".into());

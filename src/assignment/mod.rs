@@ -6,6 +6,7 @@ pub(crate) mod migration;
 pub(crate) mod plugin;
 pub(crate) mod profile;
 mod result;
+pub(crate) mod shared;
 
 pub(crate) use result::{saved_result, verify_terminal_turn};
 
@@ -544,7 +545,7 @@ pub(super) async fn run(
     receipt_path: &Path,
     mode: AssignmentCommand,
 ) -> Result<()> {
-    run_inner(config_path, receipt_path, mode, None).await
+    run_inner(config_path, receipt_path, mode, None, None).await
 }
 
 pub(crate) async fn run_deployed(
@@ -552,8 +553,16 @@ pub(crate) async fn run_deployed(
     receipt_path: &Path,
     mode: AssignmentCommand,
     identity: &DeploymentIdentity,
+    shared_control: Option<&Path>,
 ) -> Result<()> {
-    run_inner(config_path, receipt_path, mode, Some(identity)).await
+    run_inner(
+        config_path,
+        receipt_path,
+        mode,
+        Some(identity),
+        shared_control,
+    )
+    .await
 }
 
 async fn run_inner(
@@ -561,6 +570,7 @@ async fn run_inner(
     receipt_path: &Path,
     mode: AssignmentCommand,
     identity: Option<&DeploymentIdentity>,
+    shared_control: Option<&Path>,
 ) -> Result<()> {
     let prompt = if let AssignmentCommand::Submit(prompt_path) = &mode {
         let text = fs::read_to_string(prompt_path).map_err(|_| "cannot read UTF-8 prompt file")?;
@@ -620,11 +630,24 @@ async fn run_inner(
             return Err("saved pair differs from the deployment conversation or effective route");
         }
     }
-    if migrated_provider.is_some() {
+    let shared = crate::action::admission::saved_operation(config_path, &path)
+        .map_err(|_| "shared saved-pair binding is unavailable, incomplete, or paused")?;
+    if let Some(control) = shared_control {
+        if shared
+            .as_ref()
+            .is_none_or(|binding| binding.control != control)
+        {
+            return Err("deployment requires this saved pair in its declared shared runtime");
+        }
+    }
+    if let Some(shared) = &shared {
+        shared.apply(&mut config);
+    }
+    if migrated_provider.is_some() || shared.is_some() {
         match mode {
             AssignmentCommand::Reconnect => {
                 return Err(
-                    "this receipt belongs to a central migration; use ahp migration reconnect for all bindings",
+                    "this receipt belongs to central routing; use its coordinator to replace the shared binding",
                 );
             }
             AssignmentCommand::NewReceipt(_) => {
@@ -646,7 +669,7 @@ async fn run_inner(
         report_rejected(&receipt);
         return Ok(());
     }
-    let instance = if migrated_provider.is_some() {
+    let instance = if migrated_provider.is_some() || shared.is_some() {
         &config.target.instance_id
     } else {
         binding
@@ -665,7 +688,9 @@ async fn run_inner(
         receipt,
         receipt_path: path,
         conn,
-        bound_provider: migrated_provider.or_else(|| binding.map(|b| b.provider)),
+        bound_provider: migrated_provider
+            .or_else(|| shared.as_ref().map(|s| s.provider.clone()))
+            .or_else(|| binding.map(|b| b.provider)),
     };
     let result = assignment.operate(&mode, prompt).await;
     if !matches!(mode, AssignmentCommand::Check) {
@@ -697,6 +722,11 @@ pub(crate) fn saved_chat(
     let receipt = read_json(&receipt_path)?;
     let mut config = Config::read(config_path, &receipt)?;
     migration::saved_override(config_path, &receipt_path, &mut config, &receipt)?;
+    let shared = crate::action::admission::saved_operation(config_path, &receipt_path)
+        .map_err(|_| "shared saved-pair binding is unavailable, incomplete, or paused")?;
+    if let Some(shared) = &shared {
+        shared.apply(&mut config);
+    }
     let target = config.target;
     Ok(crate::targets::ChatTarget {
         code: Some(
@@ -736,7 +766,12 @@ pub(crate) async fn run_saved_chat(
     let mut config = Config::read(config_path, &receipt)?;
     let binding = Binding::read(&path, &receipt)?;
     let migrated = migration::saved_override(config_path, &path, &mut config, &receipt)?.is_some();
-    let instance = if migrated {
+    let shared = crate::action::admission::saved_operation(config_path, &path)
+        .map_err(|_| "shared saved-pair binding is unavailable, incomplete, or paused")?;
+    if let Some(shared) = &shared {
+        shared.apply(&mut config);
+    }
+    let instance = if migrated || shared.is_some() {
         config.target.instance_id.clone()
     } else {
         binding

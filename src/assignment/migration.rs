@@ -253,6 +253,9 @@ fn lock(path: &Path, exclusive: bool) -> Result<FileLease> {
 pub(super) fn receipt_guard(path: &Path) -> Result<FileLease> {
     lock(&sidecar(path, ".migration-guard.lock"), false)
 }
+pub(super) fn receipt_guard_exclusive(path: &Path) -> Result<FileLease> {
+    lock(&sidecar(path, ".migration-guard.lock"), true)
+}
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {

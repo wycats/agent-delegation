@@ -85,8 +85,8 @@ struct Manifest {
     control: PathBuf,
     stores: Vec<PathBuf>,
     future_stores: Vec<FutureStores>,
-    /// Saved receipts are not members of the action-store control. Only their
-    /// local retained-result command is permitted after passthrough ends.
+    /// Saved operations are either local-result-only or explicitly scoped.
+    /// A shared pair must also belong to this deployment's central control.
     saved_receipts: SavedReceipts,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +101,8 @@ struct SavedPair {
     config: PathBuf,
     receipt: PathBuf,
     identity: crate::assignment::DeploymentIdentity,
+    #[serde(default, rename = "sharedRuntime")]
+    shared_runtime: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -509,7 +511,8 @@ async fn saved_or_help(manifest: &Manifest, args: &[String]) -> Result<i32> {
                 return Err("saved pair or new receipt is not declared by this deployment".into());
             }
             physical_path(&config)?; physical_path(&receipt)?;
-            crate::assignment::run_deployed(&config, &receipt, command, &permitted.unwrap().identity).await.map_err(str::to_owned)?;
+            let pair = permitted.unwrap();
+            crate::assignment::run_deployed(&config, &receipt, command, &pair.identity, pair.shared_runtime.then_some(manifest.control.as_path())).await.map_err(str::to_owned)?;
             Ok(0)
         },
         _ => Err("deployment does not expose low-level sends, internal owners, coordinator or migration commands; use the separately coordinated operator".into()),
@@ -907,6 +910,128 @@ mod tests {
         assert!(!unlisted.exists());
     }
     #[tokio::test]
+    #[cfg(unix)]
+    async fn declared_shared_saved_pair_refuses_missing_markers_and_wrong_control_without_dispatch()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fixture::new(Mode::Active);
+        let config = f.base.join("shared-config.json");
+        let receipt = f.base.join("shared-receipt.json");
+        let cli = f.base.join("must-not-run");
+        let dispatched = f.base.join("unexpected-dispatch");
+        fs::write(
+            &cli,
+            format!("#!/bin/sh\ntouch '{}'\nexit 91\n", dispatched.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = json!({"cli":cli,"profile":f.base.join("old-profile"),"workspace":f.base,"instanceId":"old-instance","provider":"fixture","model":{"id":"fixture-model","thinkingLevel":"high"}});
+        write(&config, &target);
+        let value = json!({"target":target,"session":"ahp-session:/shared","chat":"ahp-chat:/shared","clientId":"original-client","attempt":{"turnId":"original-turn","outcome":"complete","promptSha256":digest(b"original prompt")}});
+        write(&receipt, &value);
+        write(
+            &f.base.join("shared-receipt.json.chat.json"),
+            &json!({"resource":value["chat"],"turns":[{"id":"original-turn","state":"complete","message":{"text":"original prompt"},"responseParts":[{"kind":"markdown","content":"retained exact result"}]}]}),
+        );
+        let result = crate::assignment::saved_result(&receipt).unwrap();
+        f.manifest.saved_receipts = SavedReceipts::Declared {
+            pairs: vec![SavedPair {
+                config: config.clone(),
+                receipt: receipt.clone(),
+                shared_runtime: true,
+                identity: crate::assignment::DeploymentIdentity {
+                    session: "ahp-session:/shared".into(),
+                    chat: "ahp-chat:/shared".into(),
+                    cli: cli.clone(),
+                    profile: f.base.join("old-profile"),
+                    workspace: f.base.clone(),
+                    provider: Some("fixture".into()),
+                    model: json!({"id":"fixture-model","config":{"thinkingLevel":"high"}}),
+                },
+            }],
+        };
+        let enroll = f.base.join("saved-enroll.json");
+        write(
+            &enroll,
+            &json!({"version":1,"scopeId":"shared-saved","stores":f.manifest.stores,"runtime":{"cli":cli,"profile":f.base.join("new-profile"),"instanceId":"new-instance"},"savedPairs":[{"config":config,"receipt":receipt,"configSha256":digest(&fs::read(&config).unwrap()),"receiptSha256":digest(&fs::read(&receipt).unwrap()),"provider":"fixture"}]}),
+        );
+        let enrolled = action::coordinate(AdmissionCommand::Enroll(enroll), &f.manifest.control)
+            .await
+            .unwrap();
+        let resume = f.base.join("resume.json");
+        write(
+            &resume,
+            &json!({"expectedRevision":enrolled["revision"],"pauseId":enrolled["pause"]["id"]}),
+        );
+        action::coordinate(AdmissionCommand::Resume(resume), &f.manifest.control)
+            .await
+            .unwrap();
+        let store_files = || {
+            let mut files: Vec<_> = fs::read_dir(&f.manifest.stores[0])
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (path.clone(), fs::read(path).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let original_store = store_files();
+        let original_receipt = fs::read(&receipt).unwrap();
+        let original_config = fs::read(&config).unwrap();
+        let original_control = f.manifest.control.clone();
+        let control_bytes = fs::read(original_control.join("control.json")).unwrap();
+        let args = vec![
+            "ahp".into(),
+            "check".into(),
+            config.display().to_string(),
+            receipt.display().to_string(),
+        ];
+        // A fully declared pair in a different valid scope is still refused.
+        f.manifest.control = f.base.join("wrong-control");
+        write(&f.file, &serde_json::to_value(&f.manifest).unwrap());
+        assert!(
+            invoke(&f.file, "f1", &args)
+                .await
+                .unwrap_err()
+                .contains("declared shared runtime")
+        );
+        assert!(!dispatched.exists());
+        // Losing both sidecars must not turn an installed shared pair into legacy.
+        f.manifest.control = original_control.clone();
+        write(&f.file, &serde_json::to_value(&f.manifest).unwrap());
+        fs::remove_file(f.base.join("shared-receipt.json.shared-runtime.json")).unwrap();
+        fs::remove_file(
+            f.base
+                .join("shared-receipt.json.shared-runtime-required.json"),
+        )
+        .unwrap();
+        assert!(
+            invoke(&f.file, "f1", &args)
+                .await
+                .unwrap_err()
+                .contains("declared shared runtime")
+        );
+        assert!(!dispatched.exists());
+        assert_eq!(fs::read(&receipt).unwrap(), original_receipt);
+        assert_eq!(fs::read(&config).unwrap(), original_config);
+        assert_eq!(
+            fs::read(original_control.join("control.json")).unwrap(),
+            control_bytes
+        );
+        assert_eq!(store_files(), original_store);
+        assert_eq!(crate::assignment::saved_result(&receipt).unwrap(), result);
+        invoke(
+            &f.file,
+            "f1",
+            &["ahp".into(), "result".into(), receipt.display().to_string()],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn declared_saved_identity_preserves_future_attempt_updates_but_refuses_other_chats() {
         let mut f = Fixture::new(Mode::Active);
         let config = f.base.join("saved-config.json");
@@ -920,6 +1045,7 @@ mod tests {
             pairs: vec![SavedPair {
                 config: config.clone(),
                 receipt: receipt.clone(),
+                shared_runtime: false,
                 identity: crate::assignment::DeploymentIdentity {
                     session: "ahp-session:/saved".into(),
                     chat: "ahp-chat:/saved".into(),

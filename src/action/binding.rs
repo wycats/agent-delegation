@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// replacing it cannot change what an action asked for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Transport {
+pub(crate) struct Transport {
     pub cli: PathBuf,
     pub profile: PathBuf,
     pub instance_id: String,

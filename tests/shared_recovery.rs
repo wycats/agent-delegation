@@ -100,6 +100,8 @@ struct State {
     initial_subscriptions: Vec<Value>,
     defer_saved_read: bool,
     deferred_saved_reply: Option<(mpsc::UnboundedSender<Value>, Value)>,
+    complete_saved_submissions: bool,
+    recovery_version: Option<u64>,
 }
 
 impl State {
@@ -186,7 +188,7 @@ impl State {
             "turns":Self::presented(session),
             "workspace":{"kind":"folder","workingDirectories":session.workspace},
             // Independent of public replay IDs: it follows durable history.
-            "recoveryIdentity":{"version":1,"digest":format!("{:x}", Sha256::digest(format!("{}#{}", session.chat, session.durable)))},
+            "recoveryIdentity":{"version":self.recovery_version.unwrap_or(1),"digest":format!("{:x}", Sha256::digest(format!("{}#{}", session.chat, session.durable)))},
         });
         if let Some(accepted) = params["acceptedTurnId"].as_str() {
             saved["acceptedTurn"] = match &session.turn {
@@ -260,7 +262,7 @@ impl State {
                     json!({"protocolVersion":"1.1.0","serverSeq":1,"snapshots":snapshots,"_meta":{
                         "vscode.readSavedChat":true,
                         "vscode.readSavedChat.acceptedTurn":1,
-                        "vscode.readSavedChat.recoveryIdentity":1,
+                        "vscode.readSavedChat.recoveryIdentity":self.recovery_version.unwrap_or(1),
                     }}),
                 )
             }
@@ -327,11 +329,25 @@ impl State {
                             .values_mut()
                             .find(|s| s.chat == channel)
                             .unwrap();
-                        assert!(session.turn.is_none(), "one prompt per conversation");
+                        if self.complete_saved_submissions {
+                            if let Some(prior) = session.turn.take() {
+                                session.later.push(prior);
+                            }
+                        } else {
+                            assert!(session.turn.is_none(), "one prompt per conversation");
+                        }
                         session.turn = Some(
                             json!({"id":action["turnId"],"message":action["message"],"responseParts":[]}),
                         );
                         session.durable += 1;
+                        if self.complete_saved_submissions {
+                            let turn = session.turn.as_mut().unwrap();
+                            turn["state"] = json!("complete");
+                            turn["responseParts"] =
+                                json!([{"kind":"markdown","content":"synthetic saved follow-up"}]);
+                            session.recorded = Some(turn.clone());
+                            let _=sender.send(json!({"jsonrpc":"2.0","method":"action","params":{"channel":channel,"serverSeq":100+self.sends,"action":{"type":"chat/turnComplete","turnId":action["turnId"]}}}));
+                        }
                     }
                     "session/activeClientSet" => {
                         let published = &action["activeClient"]["customizations"][0];
@@ -1711,5 +1727,281 @@ async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_co
     assert_eq!(
         collected(fixture, &fresh).await["turn"]["id"],
         fresh.action["turnId"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_pairs_follow_one_shared_generation_through_later_work_and_distinct_transport_rollback()
+ {
+    let fixture = Fixture::new();
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let config = fixture.route("saved-original", Some("old"), false);
+    let route = journal(&config);
+    let session = "ahp-session:/saved-pair";
+    let chat = "ahp-chat:/saved-pair";
+    let original_turn = json!({"id":"original-saved-turn","state":"complete","message":{"text":"original question","model":{"id":MODEL,"config":{"thinkingLevel":"high"}}},"responseParts":[{"kind":"markdown","content":"original exact result"}]});
+    let mut saved = Saved::default();
+    saved.sessions.insert(session.into(), Session {chat:chat.into(),workspace:json!([url::Url::from_directory_path(&fixture.dir).unwrap().as_str()]),config:json!({"isolation":"folder","mode":"interactive","autoApprove":"autoApprove","effectiveApprovalMode":"autoApprove"}),turn:Some(original_turn.clone()),recorded:Some(original_turn.clone()),durable:1,..Default::default()});
+    let source = fixture.host("old", saved);
+    let original = fixture.dir.join("original-receipt.json");
+    let followup = fixture.dir.join("followup-receipt.json");
+    let later_followup = fixture.dir.join("later-followup-receipt.json");
+    for (receipt, client, attempt) in [
+        (
+            &original,
+            "original-client",
+            json!({"turnId":"original-saved-turn","outcome":"complete","promptSha256":digest(b"original question")}),
+        ),
+        (&followup, "followup-client", Value::Null),
+        (&later_followup, "later-followup-client", Value::Null),
+    ] {
+        fs::write(receipt,json!({"target":route,"session":session,"chat":chat,"clientId":client,"clientSeq":0,"serverSeq":0,"attempt":attempt}).to_string()).unwrap();
+    }
+    fs::write(
+        fixture.dir.join("original-receipt.json.chat.json"),
+        json!({"resource":chat,"turns":[original_turn]}).to_string(),
+    )
+    .unwrap();
+    let original_bytes = fs::read(&original).unwrap();
+    let config_bytes = fs::read(&config).unwrap();
+    let original_result = fixture
+        .native(&["ahp", "result", original.to_str().unwrap()], None)
+        .await
+        .unwrap();
+    let install_runtime = |cli: &Path, profile: &Path, host: &Host| {
+        fs::create_dir_all(profile).unwrap();
+        fs::write(cli,"#!/bin/sh\nfor arg do profile=\"$arg\"; done\ncase \"$2\" in\nps) exec /bin/cat \"$profile/hosts.json\" ;;\nendpoints) exec /bin/cat \"$profile/endpoints.json\" ;;\n*) exit 1 ;;\nesac\n").unwrap();
+        fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            profile.join("hosts.json"),
+            json!([{"host":{"pid":1},"sessions":[{"resource":session}]}]).to_string(),
+        )
+        .unwrap();
+        fs::write(profile.join("endpoints.json"),json!({"endpoints":[{"type":"editor","pid":1,"instanceId":host.instance,"connectionToken":"fixture","endpoint":{"type":"socket","path":host.socket}}]}).to_string()).unwrap();
+        json!({"cli":cli,"profile":profile,"instanceId":host.instance})
+    };
+    let old_runtime = install_runtime(&fixture.cli, &fixture.profile, &source);
+    let store = fixture.dir.join("managed-store");
+    let pairs = [&original,&followup,&later_followup].map(|receipt|json!({"config":config,"receipt":receipt,"configSha256":digest(&config_bytes),"receiptSha256":digest(&fs::read(receipt).unwrap()),"provider":PROVIDER}));
+    fixture.admission("enroll",json!({"version":1,"scopeId":"saved-and-managed","expectedRevision":null,"stores":[store],"runtime":old_runtime,"savedPairs":pairs})).await.unwrap();
+    assert!(
+        fixture
+            .native(
+                &[
+                    "ahp",
+                    "check",
+                    config.to_str().unwrap(),
+                    original.to_str().unwrap()
+                ],
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture
+            .native(&["ahp", "result", original.to_str().unwrap()], None)
+            .await
+            .unwrap(),
+        original_result
+    );
+    fixture.resume().await;
+    fixture
+        .native(
+            &[
+                "ahp",
+                "check",
+                config.to_str().unwrap(),
+                original.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    fixture.pause().await;
+    let checkpoint = || async {
+        let state = fixture.scope().await;
+        fixture
+            .admission(
+                "checkpoint",
+                json!({"version":1,"expectedRevision":state["revision"]}),
+            )
+            .await
+            .unwrap()
+    };
+    for unsupported in [0, 2] {
+        source.with(|state| state.recovery_version = Some(unsupported));
+        assert_eq!(checkpoint().await["ready"], false);
+    }
+    source.with(|state| state.recovery_version = None);
+    let first = checkpoint().await;
+    assert_eq!(first["ready"], true);
+    assert_eq!(first["chats"], 1, "all saved receipts cover the same chat");
+    let replacement = fixture.host("forward", source.saved());
+    replacement.with(|state| state.complete_saved_submissions = true);
+    let central_cli = fixture.dir.join("central-cli");
+    let central_profile = fixture.dir.join("central-profile");
+    let forward_runtime = install_runtime(&central_cli, &central_profile, &replacement);
+    let switch = |checkpoint: Value, destination: Value| {
+        let fixture = &fixture;
+        async move {
+            let state = fixture.scope().await;
+            fixture.admission("switch",json!({"version":1,"expectedRevision":state["revision"],"expectedGeneration":state["runtime"]["generation"],"checkpoint":checkpoint["checkpoint"],"destination":destination,"purpose":"synthetic distinct package"})).await
+        }
+    };
+    assert_eq!(
+        switch(first.clone(), forward_runtime).await.unwrap()["committed"],
+        true
+    );
+    fixture.resume().await;
+    // Any accidental fallback to the captured CLI/profile now fails discovery.
+    fs::remove_file(fixture.profile.join("endpoints.json")).unwrap();
+    fixture
+        .native(
+            &[
+                "ahp",
+                "check",
+                config.to_str().unwrap(),
+                original.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let prompt = fixture.dir.join("later.txt");
+    fs::write(&prompt, "A synthetic later question").unwrap();
+    let l1 = fixture
+        .native(
+            &[
+                "ahp",
+                "submit",
+                config.to_str().unwrap(),
+                followup.to_str().unwrap(),
+                prompt.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(l1["outcome"], "complete");
+    fixture
+        .native(
+            &[
+                "ahp",
+                "watch",
+                config.to_str().unwrap(),
+                followup.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replacement.with(|state| state.sends),
+        1,
+        "watch must not submit again"
+    );
+    let followup_at_checkpoint = fs::read(&followup).unwrap();
+    let l1_result = fixture
+        .native(&["ahp", "result", followup.to_str().unwrap()], None)
+        .await
+        .unwrap();
+    assert_eq!(l1_result["turnId"], l1["turnId"]);
+    fixture.pause().await;
+    let latest = checkpoint().await;
+    let rollback = fixture.host("rollback", source.saved());
+    rollback.with(|state| state.complete_saved_submissions = true);
+    let rollback_runtime = install_runtime(&central_cli, &central_profile, &rollback);
+    assert!(switch(first, rollback_runtime.clone()).await.is_err());
+    assert_eq!(
+        switch(latest.clone(), rollback_runtime.clone())
+            .await
+            .unwrap()["committed"],
+        false,
+        "old history cannot replace later work"
+    );
+    rollback.with(|state| state.saved = replacement.saved());
+    let rolled = switch(latest, rollback_runtime).await.unwrap();
+    assert_eq!(rolled["committed"], true);
+    assert_eq!(rolled["runtime"]["generation"], 3);
+    assert_eq!(
+        fs::read(&followup).unwrap(),
+        followup_at_checkpoint,
+        "switch preserves current receipt bytes"
+    );
+    fixture.resume().await;
+    fixture
+        .native(
+            &[
+                "ahp",
+                "check",
+                config.to_str().unwrap(),
+                original.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let l2 = fixture
+        .native(
+            &[
+                "ahp",
+                "submit",
+                config.to_str().unwrap(),
+                later_followup.to_str().unwrap(),
+                prompt.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(l2["outcome"], "complete");
+    assert_ne!(l1["turnId"], l2["turnId"]);
+    assert_eq!(fs::read(&followup).unwrap(), followup_at_checkpoint);
+    assert_eq!(
+        fixture
+            .native(&["ahp", "result", followup.to_str().unwrap()], None)
+            .await
+            .unwrap(),
+        l1_result
+    );
+    assert_eq!(
+        fixture
+            .native(&["ahp", "result", later_followup.to_str().unwrap()], None)
+            .await
+            .unwrap()["turnId"],
+        l2["turnId"]
+    );
+    assert_eq!(source.with(|state| state.sends), 0);
+    assert_eq!(replacement.with(|state| state.sends), 1);
+    assert_eq!(rollback.with(|state| state.sends), 1);
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
+    assert_eq!(fs::read(&config).unwrap(), config_bytes);
+    fs::remove_file(
+        fixture
+            .dir
+            .join("original-receipt.json.shared-runtime.json"),
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .native(
+                &[
+                    "ahp",
+                    "check",
+                    config.to_str().unwrap(),
+                    original.to_str().unwrap()
+                ],
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture
+            .native(&["ahp", "result", original.to_str().unwrap()], None)
+            .await
+            .unwrap(),
+        original_result
     );
 }

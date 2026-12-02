@@ -6,8 +6,8 @@
 //! record, settled or not. It therefore includes work finished since the last
 //! checkpoint, new actions and new chats, and it is bound to the exact paused
 //! revision and generation it describes. A destination is compared with that
-//! checkpoint, never with an earlier generation's history. Saved receipt
-//! pairs are outside this population and keep their own migration path.
+//! checkpoint, never with an earlier generation's history. Explicit saved
+//! receipt members share this population without rewriting original identities.
 //!
 //! Both sides are read through the same passive surface: the host's
 //! `vscode/readSavedChat`, whose `recoveryIdentity` is the host's own complete
@@ -38,6 +38,7 @@ use super::{
     *,
 };
 use crate::assignment::profile::Config;
+use crate::assignment::shared as saved;
 use serde::Deserialize;
 
 const KIND: &str = "shared-runtime-checkpoint";
@@ -51,6 +52,8 @@ struct CheckpointRequest {
     // Exact reviewed uncertainties, in the migration guard's own form.
     #[serde(default)]
     retained_actions: Vec<Value>,
+    #[serde(default)]
+    retained_saved_pairs: Vec<saved::Retained>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,7 +82,7 @@ struct Chat {
 
 /// Every chat the guarded stores record, settled or not, in the guard's
 /// deterministic order.
-fn population(members: &[Member]) -> Result<Vec<Chat>> {
+fn population(members: &[Member], saved_pairs: &[saved::Member]) -> Result<Vec<Chat>> {
     let mut chats: Vec<Chat> = Vec::new();
     for member in members {
         let Some(action) = &member.action else {
@@ -106,6 +109,33 @@ fn population(members: &[Member]) -> Result<Vec<Chat>> {
                     actions: vec![source],
                 });
             }
+        }
+    }
+    for member in saved_pairs {
+        let route = member.route()?;
+        let config = Config::from_route(route.clone()).map_err(str::to_owned)?;
+        let source = json!({"savedReceipt":member.receipt,"config":member.config});
+        match chats
+            .iter_mut()
+            .find(|known| known.session == member.session() && known.chat == member.chat())
+        {
+            Some(known) => {
+                if known.config.target.workspace != config.target.workspace
+                    || known.config.target.model != config.target.model
+                    || known.provider.as_deref() != Some(&member.provider)
+                {
+                    return Err("shared chat has contradictory managed and saved scope".into());
+                }
+                known.actions.push(source);
+            }
+            None => chats.push(Chat {
+                session: member.session().into(),
+                chat: member.chat().into(),
+                provider: Some(member.provider.clone()),
+                config,
+                route,
+                actions: vec![source],
+            }),
         }
     }
     Ok(chats)
@@ -187,11 +217,13 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
         return Err("invalid checkpoint request".into());
     }
     let scope = Coordinated::open(control, request.expected_revision)?;
+    let _saved_guards = saved::guards(scope.saved_pairs())?;
+    let saved_inventory = saved::inventory(scope.saved_pairs(), &request.retained_saved_pairs)?;
     migration::canonical_retained(&mut request.retained_actions)?;
     let guard = migration_guard(scope.stores(), &request.retained_actions)?;
     let records = migration::record_digests(scope.stores())?;
     let mut blockers = guard.blockers.clone();
-    let chats = population(&guard.members)?;
+    let chats = population(&guard.members, scope.saved_pairs())?;
     let (mut entries, mut reads) = (Vec::new(), Vec::new());
     let mut activity_reads =
         json!({"basis":"initialize-session-cache","snapshots":[],"queue":"unreported"});
@@ -220,6 +252,9 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     if migration::record_digests(scope.stores())? != records {
         return Err("a registered journal changed during capture".into());
     }
+    if saved::inventory(scope.saved_pairs(), &request.retained_saved_pairs)? != saved_inventory {
+        return Err("registered saved artifacts changed during capture".into());
+    }
     let generation = scope.runtime().generation;
     if !blockers.is_empty() {
         return Ok(
@@ -237,6 +272,8 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
             "stores":scope.stores(),
             "inventory":guard.inventory,
             "retainedActions":request.retained_actions,
+            "savedPairs":scope.saved_pairs(),"savedPairInventory":saved_inventory,
+            "retainedSavedPairs":request.retained_saved_pairs,
             "chats":entries,
             // The complete passive reads these entries summarize.
             "reads":reads,
@@ -268,6 +305,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
     }
     request.destination.validate()?;
     let scope = Coordinated::open(control, request.expected_revision)?;
+    let _saved_guards = saved::guards(scope.saved_pairs())?;
     let runtime = scope.runtime().clone();
     if runtime.generation != request.expected_generation {
         return Err("runtime generation differs".into());
@@ -287,6 +325,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
         || checkpoint["runtime"]
             != json!({"generation":runtime.generation,"transport":runtime.transport})
         || checkpoint["stores"] != json!(scope.stores())
+        || checkpoint.get("savedPairs").cloned().unwrap_or(json!([])) != json!(scope.saved_pairs())
     {
         return Err(
             "the checkpoint does not describe the current paused generation; capture a fresh checkpoint"
@@ -297,12 +336,28 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
         || String::from("registered work changed after the checkpoint; capture a fresh checkpoint");
     let retained: Vec<Value> = serde_json::from_value(checkpoint["retainedActions"].clone())
         .map_err(|_| "invalid checkpoint")?;
+    let retained_saved: Vec<saved::Retained> = serde_json::from_value(
+        checkpoint
+            .get("retainedSavedPairs")
+            .cloned()
+            .unwrap_or(json!([])),
+    )
+    .map_err(|_| "invalid saved-pair checkpoint retention")?;
+    let saved_inventory = saved::inventory(scope.saved_pairs(), &retained_saved)?;
+    if saved_inventory
+        != checkpoint
+            .get("savedPairInventory")
+            .cloned()
+            .unwrap_or(json!([]))
+    {
+        return Err(stale());
+    }
     let guard = migration_guard(scope.stores(), &retained)?;
     if !guard.blockers.is_empty() || guard.inventory != checkpoint["inventory"] {
         return Err(stale());
     }
     let records = migration::record_digests(scope.stores())?;
-    let chats = population(&guard.members)?;
+    let chats = population(&guard.members, scope.saved_pairs())?;
     let expected = checkpoint["chats"].as_array().ok_or("invalid checkpoint")?;
     if expected.len() != chats.len()
         || expected
@@ -349,6 +404,9 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
     if migration::record_digests(scope.stores())? != records {
         return Err("a registered journal changed during verification".into());
     }
+    if saved::inventory(scope.saved_pairs(), &retained_saved)? != saved_inventory {
+        return Err("registered saved artifacts changed during verification".into());
+    }
     if checks.iter().any(|check| check["ready"] != true) {
         // Nothing was published: every store still resolves the old generation.
         return Ok(
@@ -370,6 +428,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
             // The complete passive reads of the destination.
             "reads":reads,
             "inventory":guard.inventory,
+            "savedPairs":scope.saved_pairs(),"savedPairInventory":saved_inventory,
             "comparison":COMPARISON,
             "remoteActivity":remote_activity(&checks),
             "historyTransfer":"not-performed-by-native",
