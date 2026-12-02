@@ -14,7 +14,33 @@ export interface ActionRef {
   key: string;
   kind: "start";
 }
-export type Submission =
+/**
+ * What one reconciliation read through, reported only where it adds
+ * something: the shared runtime generation an enrolled store resolved, or the
+ * host's answer about the accepted turn in saved history. It is provenance,
+ * never authority: nothing here starts a service or sends a prompt.
+ */
+export interface Observed {
+  binding: { shared: true; generation: number } | { shared: false };
+  /**
+   * `direct` is the exact turn ID seen in the chat. `match` is the host's
+   * saved mapping without recorded terminal evidence; `recorded-terminal` is
+   * that mapping with the host's recorded original turn, which is retained as
+   * the result. Every other word left the action as it was.
+   */
+  acceptedTurn:
+    | "direct"
+    | "match"
+    | "recorded-terminal"
+    | "unresolved"
+    | "ambiguous"
+    | "unsupported"
+    | "unavailable"
+    | "invalid"
+    | "unretained"
+    | null;
+}
+export type Submission = (
   | { status: "accepted"; action: ActionRef; assignment: ActionRef }
   | { status: "uncertain"; action: ActionRef; reason: string }
   | { status: "not-dispatched"; action: ActionRef; reason: string }
@@ -24,7 +50,50 @@ export type Submission =
       code: "unsupported-capability" | "invalid-route" | "host-rejected";
       reason: string;
     }
-  | { status: "not-recorded"; action: ActionRef };
+  | { status: "not-recorded"; action: ActionRef }
+) & { observed?: Observed };
+/** The durable boundary by which the host tied a saved turn to the accepted ID. */
+export type Provenance =
+  | { kind: "direct" }
+  | { kind: "root-event"; eventId: string };
+/**
+ * How the accepted turn appears in the host's saved history. `replayTurnId`
+ * is the saved replay's own ID and can differ from the accepted ID. A replay
+ * can show an interrupted turn as cancelled, failed or complete, so
+ * `replayState` is never a result by itself.
+ */
+export interface SavedRelation {
+  replayTurnId: string;
+  provenance: Provenance;
+  terminalEvidence: "unconfirmed" | "recorded-accepted-terminal";
+  replayState: string | null;
+}
+/** A recovered service, apart from the submission's original dispatch identity. */
+export interface ServiceGeneration {
+  generation: number;
+  startedAt: string;
+  /** Null while a reserved generation has not yet served anything. */
+  readyAt: string | null;
+  /** `unrecorded` means the served plugin content could not be verified. */
+  pluginBaseline: "original" | "unrecorded" | "not-required";
+}
+export interface RecoveryAttempt {
+  at: string;
+  outcome:
+    | "restored"
+    | "uncertain"
+    | "turn-unobserved"
+    | "terminal-unconfirmed"
+    | "unrelated-active-client"
+    | "skill-binding-changed"
+    | "approval-policy-changed"
+    | "plugin-content-changed"
+    | "plugin-content-unrecorded"
+    | "skills-unavailable"
+    | "binding-unavailable"
+    | "host-unavailable"
+    | "session-mismatch";
+}
 export type Recoveries = Record<string, Submission>;
 export interface SetupFailure {
   phase: "create-session" | "verify-session" | "load-skills" | "admission";
@@ -63,6 +132,12 @@ export interface AssignmentStatus {
     resourceReads: number;
     lastResourceReadAt: string | null;
     setupFailure?: SetupFailure | null;
+    /** Present only after a coordinator recovered this action's service. */
+    service?: ServiceGeneration;
+    /** The last coordinator recovery attempt. Authors cannot start one. */
+    recovery?: RecoveryAttempt;
+    /** The shared runtime generation the owner last connected through. */
+    bindingGeneration?: number;
   };
   provider: {
     state: "unknown";
@@ -79,6 +154,8 @@ export interface AssignmentStatus {
     inputNeeded: boolean | null;
     /** Absent on older clients; null when no supported evidence was reported. */
     localSettlement?: LocalSettlement | null;
+    /** Present when the host identified the accepted turn in saved history. */
+    acceptedTurn?: SavedRelation & { source: "saved-chat"; status: "match" };
   };
 }
 interface ExpectedStart {
@@ -100,6 +177,30 @@ export interface TerminalResult {
       model: { id: string; config?: Record<string, unknown> };
     };
     responseParts?: { kind: string; [field: string]: unknown }[];
+  };
+  /**
+   * Present when `turn` is the original accepted turn the host recorded when
+   * it ended. `turn.id` is still the accepted ID. The saved replay of that
+   * turn keeps its own ID and state here, which can differ from the result's.
+   */
+  evidence?: SavedRelation & {
+    source: "recorded-accepted-terminal";
+    terminalEvidence: "recorded-accepted-terminal";
+    digest: string;
+  };
+}
+/**
+ * No result is retained. `savedReplay` is an observation: the accepted turn
+ * as the host's saved history replays it, with any partial output, when the
+ * host recorded no terminal evidence for it. Its turn has its own ID. It does
+ * not say the turn finished and is not permission to send again.
+ */
+export interface UnknownResult {
+  status: "unknown";
+  reason: string;
+  savedReplay?: SavedRelation & {
+    terminalEvidence: "unconfirmed";
+    turn: { id: string; [field: string]: unknown };
   };
 }
 
@@ -135,6 +236,9 @@ function validateResponse(verb: string, value: unknown): void {
     a.key === b.key;
   const submission = (value: unknown, field: string): void => {
     const saved = object(value, field);
+    // Provenance belongs to a reconciliation's own response, checked there.
+    if (field !== "response" && Object.hasOwn(saved, "observed"))
+      invalid(`${field}.observed is unsupported here`);
     switch (saved.status) {
       case "not-recorded":
         reference(saved.action, `${field}.action`);
@@ -189,6 +293,85 @@ function validateResponse(verb: string, value: unknown): void {
       invalid(`${field} contains unsupported settlement evidence`);
     return true;
   };
+  const exactly = (
+    value: Record<string, unknown>,
+    field: string,
+    required: string[],
+    optional: string[] = [],
+  ): void => {
+    if (
+      required.some((key) => !Object.hasOwn(value, key)) ||
+      Object.keys(value).some(
+        (key) => !required.includes(key) && !optional.includes(key),
+      )
+    )
+      invalid(`${field} has missing or unsupported fields`);
+  };
+  const positive = (value: unknown, field: string): void => {
+    if (!Number.isSafeInteger(value) || (value as number) < 1)
+      invalid(`${field} must be a positive integer`);
+  };
+  // The host's relation between the accepted turn and its saved replay.
+  // Native validated it against the exact action; this checks the closed wire
+  // shape. Only the two provenance kinds a managed action can have are valid.
+  const relation = (
+    value: unknown,
+    field: string,
+    extra: string[],
+  ): Record<string, unknown> => {
+    const saved = object(value, field);
+    exactly(saved, field, [
+      "replayTurnId",
+      "provenance",
+      "terminalEvidence",
+      "replayState",
+      ...extra,
+    ]);
+    text(saved.replayTurnId, `${field}.replayTurnId`);
+    const provenance = object(saved.provenance, `${field}.provenance`);
+    if (provenance.kind === "direct")
+      exactly(provenance, `${field}.provenance`, ["kind"]);
+    else if (provenance.kind === "root-event") {
+      exactly(provenance, `${field}.provenance`, ["kind", "eventId"]);
+      text(provenance.eventId, `${field}.provenance.eventId`);
+    } else invalid(`${field}.provenance.kind is unsupported`);
+    if (
+      !["unconfirmed", "recorded-accepted-terminal"].includes(
+        saved.terminalEvidence as string,
+      )
+    )
+      invalid(`${field}.terminalEvidence is unsupported`);
+    if (saved.replayState !== null)
+      text(saved.replayState, `${field}.replayState`);
+    return saved;
+  };
+  const observed = (value: unknown, field: string): void => {
+    if (value === undefined) return;
+    const seen = object(value, field);
+    exactly(seen, field, ["binding", "acceptedTurn"]);
+    const binding = object(seen.binding, `${field}.binding`);
+    if (binding.shared === true) {
+      exactly(binding, `${field}.binding`, ["shared", "generation"]);
+      positive(binding.generation, `${field}.binding.generation`);
+    } else if (binding.shared === false)
+      exactly(binding, `${field}.binding`, ["shared"]);
+    else invalid(`${field}.binding.shared must be boolean`);
+    if (
+      seen.acceptedTurn !== null &&
+      ![
+        "direct",
+        "match",
+        "recorded-terminal",
+        "unresolved",
+        "ambiguous",
+        "unsupported",
+        "unavailable",
+        "invalid",
+        "unretained",
+      ].includes(seen.acceptedTurn as string)
+    )
+      invalid(`${field}.acceptedTurn is unsupported`);
+  };
   const response = object(value, "response");
   switch (verb) {
     case "prepare": {
@@ -203,8 +386,14 @@ function validateResponse(verb: string, value: unknown): void {
     }
     case "start":
     case "launch":
+      submission(response, "response");
+      // Only an observation can carry provenance; a start never observes.
+      if (Object.hasOwn(response, "observed"))
+        invalid("response.observed is unsupported for this operation");
+      return;
     case "reconcile":
       submission(response, "response");
+      observed(response.observed, "response.observed");
       return;
     case "status": {
       submission(response.submission, "response.submission");
@@ -288,6 +477,50 @@ function validateResponse(verb: string, value: unknown): void {
             "response.owner.setupFailure has inconsistent admission evidence",
           );
       }
+      if (owner.service !== undefined) {
+        const service = object(owner.service, "response.owner.service");
+        exactly(service, "response.owner.service", [
+          "generation",
+          "startedAt",
+          "readyAt",
+          "pluginBaseline",
+        ]);
+        positive(service.generation, "response.owner.service.generation");
+        text(service.startedAt, "response.owner.service.startedAt");
+        if (service.readyAt !== null)
+          text(service.readyAt, "response.owner.service.readyAt");
+        if (
+          !["original", "unrecorded", "not-required"].includes(
+            service.pluginBaseline as string,
+          )
+        )
+          invalid("response.owner.service.pluginBaseline is unsupported");
+      }
+      if (owner.recovery !== undefined) {
+        const recovery = object(owner.recovery, "response.owner.recovery");
+        exactly(recovery, "response.owner.recovery", ["at", "outcome"]);
+        text(recovery.at, "response.owner.recovery.at");
+        if (
+          ![
+            "restored",
+            "uncertain",
+            "turn-unobserved",
+            "terminal-unconfirmed",
+            "unrelated-active-client",
+            "skill-binding-changed",
+            "approval-policy-changed",
+            "plugin-content-changed",
+            "plugin-content-unrecorded",
+            "skills-unavailable",
+            "binding-unavailable",
+            "host-unavailable",
+            "session-mismatch",
+          ].includes(recovery.outcome as string)
+        )
+          invalid("response.owner.recovery.outcome is unsupported");
+      }
+      if (owner.bindingGeneration !== undefined)
+        positive(owner.bindingGeneration, "response.owner.bindingGeneration");
       const provider = object(response.provider, "response.provider");
       if (
         Object.keys(provider).some(
@@ -343,6 +576,15 @@ function validateResponse(verb: string, value: unknown): void {
         invalid(
           "response.observation.localSettlement requires a terminal error",
         );
+      if (observation.acceptedTurn !== undefined) {
+        const accepted = relation(
+          observation.acceptedTurn,
+          "response.observation.acceptedTurn",
+          ["source", "status"],
+        );
+        if (accepted.source !== "saved-chat" || accepted.status !== "match")
+          invalid("response.observation.acceptedTurn is unsupported");
+      }
       return;
     }
     case "recover": {
@@ -360,11 +602,42 @@ function validateResponse(verb: string, value: unknown): void {
     }
     case "result": {
       if (response.status === "unknown") {
+        exactly(response, "response", ["status", "reason"], ["savedReplay"]);
         text(response.reason, "response.reason");
+        if (response.savedReplay !== undefined) {
+          // An observation of the saved replay, never a result: it exists
+          // only where the host recorded no terminal evidence.
+          const replay = relation(
+            response.savedReplay,
+            "response.savedReplay",
+            ["turn"],
+          );
+          if (replay.terminalEvidence !== "unconfirmed")
+            invalid("response.savedReplay requires unconfirmed evidence");
+          const turn = object(replay.turn, "response.savedReplay.turn");
+          if (turn.id !== replay.replayTurnId)
+            invalid("response.savedReplay.turn.id differs from replayTurnId");
+        }
         return;
       }
       if (response.status !== "terminal")
         invalid("response.status must be terminal or unknown");
+      if (Object.hasOwn(response, "savedReplay"))
+        invalid("response.savedReplay is not a terminal result");
+      if (response.evidence !== undefined) {
+        // The result is still the accepted turn. This says the host recorded
+        // it, and how the separate saved replay of that turn reads.
+        const evidence = relation(response.evidence, "response.evidence", [
+          "source",
+          "digest",
+        ]);
+        if (
+          evidence.source !== "recorded-accepted-terminal" ||
+          evidence.terminalEvidence !== "recorded-accepted-terminal"
+        )
+          invalid("response.evidence is unsupported");
+        text(evidence.digest, "response.evidence.digest");
+      }
       reference(response.assignment, "response.assignment");
       text(response.session, "response.session");
       text(response.chat, "response.chat");
@@ -419,23 +692,48 @@ export class NativeProcessInterrupted extends Error {
   }
 }
 
+/**
+ * Everything an author's tools can ask the native executable to do. Service
+ * recovery, enrollment, checkpoints and endpoint switches are coordinator
+ * operations on another surface and cannot be reached through this bridge.
+ */
+const AUTHOR_VERBS: ReadonlySet<string> = new Set([
+  "prepare",
+  "start",
+  "launch",
+  "status",
+  "recover",
+  "reconcile",
+  "result",
+]);
+
 /** The host owns this private store and authorizes access to its references. */
 export class NativeDelegation {
   readonly binary: string;
   readonly store: string;
   private readonly targets: Readonly<Record<string, string>>;
+  /**
+   * The coordinator's control directory for a shared runtime. With it, this
+   * caller's new, empty store joins on its first start. Nothing joins when a
+   * product is imported, inspected, reconciled or collected.
+   */
+  readonly sharedControl: string | undefined;
 
   constructor(
     binary: string,
     store: string,
     targets: Readonly<Record<string, string>>,
+    sharedControl?: string,
   ) {
     this.binary = binary;
     this.store = store;
     this.targets = targets;
+    this.sharedControl = sharedControl;
   }
 
   async invoke<T>(verb: string, request: unknown): Promise<T> {
+    if (!AUTHOR_VERBS.has(verb))
+      throw new Error(`Delegation ${verb} is not an author operation`);
     const encoded = encodeRequest(request);
     const directory = await fs.mkdtemp(
       path.join(os.tmpdir(), "delegation-call-"),
@@ -523,7 +821,13 @@ export class NativeDelegation {
     };
     return {
       prepare: (keys: readonly string[]) =>
-        this.invoke("prepare", { original, keys }),
+        this.invoke("prepare", {
+          original,
+          keys,
+          ...(this.sharedControl === undefined
+            ? {}
+            : { sharedControl: this.sharedControl }),
+        }),
       start: (key: string, request: { target: string; prompt: string }) =>
         submit("start", key, request),
       launch: (key: string, request: { target: string; prompt: string }) =>
@@ -549,9 +853,7 @@ export class NativeDelegation {
     return this.invoke("reconcile", { action });
   }
 
-  result(
-    assignment: ActionRef,
-  ): Promise<TerminalResult | { status: "unknown"; reason: string }> {
+  result(assignment: ActionRef): Promise<TerminalResult | UnknownResult> {
     return this.invoke("result", { assignment });
   }
 }

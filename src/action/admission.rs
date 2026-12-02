@@ -31,6 +31,7 @@ const STATE: &str = "control.json";
 const GATE: &str = ".admission.lock";
 const SHARED_WAIT: Duration = Duration::from_millis(250);
 const SHARED_RETRY: Duration = Duration::from_millis(10);
+const JOIN_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -545,6 +546,117 @@ impl Coordinated {
         store::save(&self.control.join(STATE), &self.state)?;
         Ok(summary(&self.state))
     }
+}
+
+/// A configured caller's first use brings its new, empty store into the
+/// shared runtime. This is the only enrollment that is not a coordinator
+/// request, and it is deliberately narrow: an empty store has no work to
+/// validate or drain, so joining cannot change what any reference means.
+/// A populated store is refused here and needs explicit enrollment.
+///
+/// The gate is taken before any store lock, in the coordinator's own order.
+/// Declarations are written before the scope that names the store, so an
+/// interruption leaves this store refusing admission while every existing
+/// member keeps working. Joining is allowed during a pause: the store becomes
+/// a member, and its first start is then refused like any member's. The
+/// revision advances, so a checkpoint taken before the join no longer
+/// describes the scope.
+pub(super) fn join(root: &Path, control: &Path) -> Result<()> {
+    if !control.is_absolute() || !root.is_absolute() {
+        return Err("admission paths must be absolute".into());
+    }
+    let control = canonical(control)?;
+    // A complete member needs no gate and is left exactly as it is.
+    if let Some(binding) = artifact(root, BINDING)? {
+        if binding.control != control {
+            return Err("store is registered with a different admission control".into());
+        }
+        if shared_runtime(root).ok().flatten().is_some() {
+            return Ok(());
+        }
+    }
+    // Owners hold this gate only for a bounded socket write, and another
+    // first use of the same store may be joining it right now.
+    let deadline = Instant::now() + JOIN_WAIT;
+    let _gate = loop {
+        match lock_existing(&control, true) {
+            Ok(lease) => break lease,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(SHARED_RETRY),
+            Err(error) => return Err(error),
+        }
+    };
+    let mut state = load(&control)?;
+    if state.runtime.is_none() {
+        return Err("this scope has no shared runtime; enroll its stores first".into());
+    }
+    // A damaged existing member is not repaired by adding another.
+    coverage(&control, &state)?;
+    let root = match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err("registered stores must be directories, not links".into());
+        }
+        Ok(_) => canonical(root)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            canonical(root.parent().ok_or("invalid registered store path")?)?
+                .join(root.file_name().ok_or("invalid registered store path")?)
+        }
+        Err(_) => return Err("registered store unavailable".into()),
+    };
+    if state.scope.stores.contains(&root) {
+        // Another first use of this store finished while this one waited.
+        return Ok(());
+    }
+    if root.starts_with(&control)
+        || control.starts_with(&root)
+        || state
+            .scope
+            .stores
+            .iter()
+            .any(|member| root.starts_with(member) || member.starts_with(&root))
+    {
+        return Err("admission stores must be distinct and nonoverlapping".into());
+    }
+    fs::create_dir_all(&root).map_err(|_| "cannot create registered action store")?;
+    let lock = store::open_lock(&root.join(".migration.lock"))?;
+    lock.try_lock()
+        .map_err(|_| "action store has active admission or migration")?;
+    let _store = FileLease::acquired(lock);
+    for entry in fs::read_dir(&root).map_err(|_| "cannot inspect registration store")? {
+        let name = entry
+            .map_err(|_| "cannot inspect registration store")?
+            .file_name();
+        // A never-used store holds only lock files, and perhaps the
+        // declarations of an earlier join that was interrupted.
+        if name != ".migration.lock"
+            && name != ".prepare.lock"
+            && name != RUNTIME
+            && name != REQUIRED
+            && name != BINDING
+        {
+            return Err(
+                "only a new, empty store joins on first use; a populated store needs coordinator enrollment"
+                    .into(),
+            );
+        }
+    }
+    let binding = expected_binding(&control, &state);
+    for name in [RUNTIME, REQUIRED, BINDING] {
+        match artifact(&root, name)? {
+            Some(found) if found != binding => {
+                return Err("action store already belongs to another admission scope".into());
+            }
+            Some(_) => {}
+            None => store::save(&root.join(name), &binding)?,
+        }
+    }
+    state.scope.stores.push(root);
+    state.scope.stores.sort();
+    state.revision = state
+        .revision
+        .checked_add(1)
+        .ok_or("admission revision exhausted")?;
+    store::save(&control.join(STATE), &state)?;
+    coverage(&control, &state)
 }
 
 /// Bring populated or new stores into one shared runtime. Only sidecars at

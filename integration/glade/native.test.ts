@@ -641,3 +641,390 @@ test("target routing ignores inherited property names", async () => {
     await native.forCall(call).launch("review", { target, prompt: "review" });
   assert.deepEqual(configs, [null, null, null, null, "/intended-route"]);
 });
+
+test("bridge reaches only author operations and joins a shared runtime only on a start", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-author-"));
+  try {
+    const executable = path.join(root, "fixture.cjs");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env node
+const fs = require('node:fs')
+const [, , namespace, verb, store, request] = process.argv
+fs.appendFileSync(store + '/calls.jsonl', JSON.stringify({ namespace, verb, request: JSON.parse(fs.readFileSync(request, 'utf8')) }) + '\\n')
+process.stdout.write(fs.readFileSync(store + '/reply-' + verb + '.json'))
+`,
+      { mode: 0o700 },
+    );
+    const reference = {
+      version: 1,
+      operation: "saved",
+      key: "review",
+      kind: "start",
+    };
+    const accepted = {
+      status: "accepted",
+      action: reference,
+      assignment: reference,
+    };
+    await fs.writeFile(
+      path.join(root, "reply-prepare.json"),
+      JSON.stringify({ operation: "saved", keys: ["review"] }),
+    );
+    for (const verb of ["launch", "reconcile"])
+      await fs.writeFile(
+        path.join(root, `reply-${verb}.json`),
+        JSON.stringify(accepted),
+      );
+    await fs.writeFile(
+      path.join(root, "reply-result.json"),
+      JSON.stringify({ status: "unknown", reason: "No retained terminal result." }),
+    );
+    const native = new NativeDelegation(executable, root, {}, "/shared/control");
+    // The coordinator's operations and the detached workers are not here.
+    for (const verb of [
+      "service",
+      "owner",
+      "enroll",
+      "checkpoint",
+      "switch",
+      "admission",
+      "",
+    ])
+      await assert.rejects(
+        native.invoke(verb, {}),
+        /is not an author operation/,
+      );
+    const call = {
+      reference: { runId: "run", stepId: "step" },
+      submissionId: "submission",
+      callId: "call",
+      recordedInput: { target: "work-fable", prompt: "Review" },
+    } as unknown as ProductToolInvocation;
+    const review = native.forCall(call);
+    await review.prepare(["review"]);
+    await review.launch("review", { target: "work-fable", prompt: "Review" });
+    await native.reconcile(reference as any);
+    await native.result(reference as any);
+    const calls = (await fs.readFile(path.join(root, "calls.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      calls.map(({ namespace, verb }) => [namespace, verb]),
+      [
+        ["action", "prepare"],
+        ["action", "launch"],
+        ["action", "reconcile"],
+        ["action", "result"],
+      ],
+    );
+    // Only the first use of a start names the shared control. A read never does.
+    assert.equal(calls[0].request.sharedControl, "/shared/control");
+    for (const { request } of calls.slice(1))
+      assert.equal(Object.hasOwn(request, "sharedControl"), false);
+    // A caller without a shared runtime sends exactly the earlier request.
+    await fs.rm(path.join(root, "calls.jsonl"));
+    await new NativeDelegation(executable, root, {}).forCall(call).prepare(["review"]);
+    const [legacy] = (await fs.readFile(path.join(root, "calls.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(Object.keys(legacy.request).sort(), ["keys", "original"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bridge accepts only the explicit recovery and saved-evidence variants", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-evidence-"));
+  try {
+    const executable = path.join(root, "fixture.cjs");
+    await fs.writeFile(
+      executable,
+      `#!/usr/bin/env node
+const fs = require('node:fs')
+process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
+`,
+      { mode: 0o700 },
+    );
+    const native = new NativeDelegation(executable, root, {});
+    const reply = (value: unknown) =>
+      fs.writeFile(path.join(root, "reply.json"), JSON.stringify(value));
+    const reference = {
+      version: 1,
+      operation: "saved",
+      key: "review",
+      kind: "start",
+    };
+    const accepted = {
+      status: "accepted",
+      action: reference,
+      assignment: reference,
+    };
+    const relation = {
+      replayTurnId: "replay-7",
+      provenance: { kind: "root-event", eventId: "event-7" },
+      terminalEvidence: "unconfirmed",
+      replayState: "cancelled",
+    };
+    const status = {
+      submission: accepted,
+      owner: {
+        state: "running",
+        connected: true,
+        transportConnected: true,
+        skills: "serving",
+        pid: 123,
+        updatedAt: "2026-12-01T00:00:00Z",
+        detail: null,
+        resourceReads: 4,
+        lastResourceReadAt: "2026-12-01T00:00:00Z",
+        service: {
+          generation: 2,
+          startedAt: "2026-12-01T00:00:00Z",
+          readyAt: "2026-12-01T00:00:01Z",
+          pluginBaseline: "original",
+        },
+        recovery: { at: "2026-12-01T00:00:01Z", outcome: "restored" },
+        bindingGeneration: 3,
+      },
+      provider: { state: "unknown", reason: "no-provider-health-signal" },
+      observation: {
+        state: "active",
+        source: "host-snapshot",
+        observedAt: "2026-12-01T00:00:02Z",
+        lastChangedAt: "2026-12-01T00:00:02Z",
+        turnId: "accepted-turn",
+        terminalState: null,
+        pendingApprovals: 0,
+        inputNeeded: false,
+        acceptedTurn: { ...relation, source: "saved-chat", status: "match" },
+      },
+    };
+    const replayTurn = {
+      id: "replay-7",
+      state: "cancelled",
+      message: { text: "Review", model: { id: "fixture" } },
+      responseParts: [{ kind: "markdown", content: "partial answer" }],
+      providerOwned: { synthetic: [1, 2] },
+    };
+    const unknown = {
+      status: "unknown",
+      reason:
+        "The accepted turn is identified in saved history, but the host recorded no terminal evidence for it.",
+      savedReplay: { ...relation, turn: replayTurn },
+    };
+    const terminal = {
+      status: "terminal",
+      assignment: reference,
+      session: "ahp-session:/saved",
+      chat: "ahp-chat:/saved",
+      turnId: "accepted-turn",
+      localSettlement: null,
+      turn: {
+        id: "accepted-turn",
+        state: "complete",
+        message: { text: "Review", model: { id: "fixture" } },
+        responseParts: [{ kind: "markdown", content: "the review" }],
+      },
+      evidence: {
+        ...relation,
+        terminalEvidence: "recorded-accepted-terminal",
+        source: "recorded-accepted-terminal",
+        digest: "a".repeat(64),
+      },
+    };
+    const reconciled = {
+      ...accepted,
+      observed: {
+        binding: { shared: true, generation: 3 },
+        acceptedTurn: "recorded-terminal",
+      },
+    };
+
+    // Each variant arrives unchanged: no field is stripped or reinterpreted.
+    for (const [verb, value] of [
+      ["status", status],
+      ["result", unknown],
+      ["result", terminal],
+      ["reconcile", reconciled],
+      [
+        "reconcile",
+        {
+          ...accepted,
+          observed: { binding: { shared: false }, acceptedTurn: "match" },
+        },
+      ],
+      [
+        "reconcile",
+        {
+          status: "uncertain",
+          action: reference,
+          reason: "Acceptance has not been established.",
+          observed: {
+            binding: { shared: true, generation: 1 },
+            acceptedTurn: null,
+          },
+        },
+      ],
+      [
+        "status",
+        {
+          ...status,
+          owner: {
+            ...status.owner,
+            state: "needs-recovery",
+            connected: false,
+            transportConnected: false,
+            skills: "unavailable",
+            service: { ...status.owner.service, readyAt: null },
+            recovery: {
+              at: "2026-12-01T00:00:03Z",
+              outcome: "terminal-unconfirmed",
+            },
+          },
+        },
+      ],
+    ] as const) {
+      await reply(value);
+      assert.deepEqual(await native.invoke(verb, {}), value);
+    }
+    // The saved replay keeps its own ID; the result keeps the accepted one.
+    assert.notEqual(unknown.savedReplay.turn.id, terminal.turnId);
+    assert.equal(terminal.turn.id, terminal.turnId);
+    assert.equal(terminal.turn.state, "complete");
+    assert.equal(terminal.evidence.replayState, "cancelled");
+
+    const invalid: [string, unknown][] = [
+      // A replayed turn is never a result, whatever state it shows.
+      ["result", { ...terminal, turn: { ...terminal.turn, id: "replay-7" } }],
+      ["result", { ...terminal, savedReplay: unknown.savedReplay }],
+      ["result", { ...unknown, turn: replayTurn }],
+      [
+        "result",
+        {
+          ...unknown,
+          savedReplay: {
+            ...unknown.savedReplay,
+            terminalEvidence: "recorded-accepted-terminal",
+          },
+        },
+      ],
+      [
+        "result",
+        {
+          ...unknown,
+          savedReplay: {
+            ...unknown.savedReplay,
+            turn: { ...replayTurn, id: "accepted-turn" },
+          },
+        },
+      ],
+      ["result", { ...unknown, savedReplay: { ...relation } }],
+      [
+        "result",
+        {
+          ...terminal,
+          evidence: { ...terminal.evidence, terminalEvidence: "unconfirmed" },
+        },
+      ],
+      [
+        "result",
+        { ...terminal, evidence: { ...terminal.evidence, source: "replay" } },
+      ],
+      ["result", { ...terminal, evidence: { ...terminal.evidence, digest: "" } }],
+      [
+        "result",
+        {
+          ...terminal,
+          evidence: { ...terminal.evidence, inferredFrom: "prompt" },
+        },
+      ],
+      // Provenance is one of the two durable boundaries a managed action has.
+      ...[
+        { kind: "child-event", eventId: "e", parentChat: "c", spawnToolCallId: "t" },
+        { kind: "root-event" },
+        { kind: "root-event", eventId: "" },
+        { kind: "direct", eventId: "event-7" },
+        { kind: "prompt-equality" },
+      ].flatMap((provenance): [string, unknown][] => [
+        [
+          "result",
+          { ...unknown, savedReplay: { ...unknown.savedReplay, provenance } },
+        ],
+        [
+          "status",
+          {
+            ...status,
+            observation: {
+              ...status.observation,
+              acceptedTurn: { ...status.observation.acceptedTurn, provenance },
+            },
+          },
+        ],
+      ]),
+      [
+        "status",
+        {
+          ...status,
+          observation: {
+            ...status.observation,
+            acceptedTurn: {
+              ...status.observation.acceptedTurn,
+              status: "ambiguous",
+            },
+          },
+        },
+      ],
+      ...[
+        { ...status.owner.service, generation: 0 },
+        { ...status.owner.service, pluginBaseline: "assumed" },
+        { ...status.owner.service, clientSeq: 2 },
+        { generation: 2 },
+      ].map((service): [string, unknown] => [
+        "status",
+        { ...status, owner: { ...status.owner, service } },
+      ]),
+      ...[
+        { at: "2026-12-01T00:00:01Z", outcome: "retried" },
+        { at: "2026-12-01T00:00:01Z", outcome: "restored", resent: true },
+        { outcome: "restored" },
+      ].map((recovery): [string, unknown] => [
+        "status",
+        { ...status, owner: { ...status.owner, recovery } },
+      ]),
+      ["status", { ...status, owner: { ...status.owner, bindingGeneration: 0 } }],
+      // Provenance belongs to an observation's own response.
+      ["status", { ...status, submission: reconciled }],
+      ["launch", reconciled],
+      ["start", reconciled],
+      ["recover", { review: reconciled }],
+      ...[
+        { binding: { shared: true }, acceptedTurn: "direct" },
+        { binding: { shared: false, generation: 2 }, acceptedTurn: "direct" },
+        { binding: { shared: true, generation: 0 }, acceptedTurn: "direct" },
+        { binding: { shared: true, generation: 3 }, acceptedTurn: "resent" },
+        { binding: { shared: true, generation: 3 } },
+        {
+          binding: { shared: true, generation: 3 },
+          acceptedTurn: "direct",
+          service: "restarted",
+        },
+      ].map((observed): [string, unknown] => [
+        "reconcile",
+        { ...accepted, observed },
+      ]),
+    ];
+    for (const [verb, value] of invalid) {
+      await reply(value);
+      await assert.rejects(
+        native.invoke(verb, {}),
+        /returned an invalid response/,
+        `${verb}: ${JSON.stringify(value)}`,
+      );
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

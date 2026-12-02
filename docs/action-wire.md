@@ -48,7 +48,10 @@ no action yet):
 ```
 
 The route config uses the existing AHP fields `cli`, `profile`, `instanceId`,
-`workspace`, `provider`, `model` and optional `sessionPolicy`. A supplied
+`workspace`, `provider`, `model` and optional `sessionPolicy`. In a store
+enrolled in a [shared runtime](shared-recovery.md#routes) the three editor
+fields may be replaced by `"runtime":"shared"`; either way the committed
+binding is captured and used. A supplied
 `sessionPolicy` must be an object; its optional `autoApprove` value must be
 exactly `default`, `assisted`, or `autoApprove`. Invalid policies are rejected
 before setup. For `start`,
@@ -88,7 +91,10 @@ checks can also outlast the launcher's wait. An uncertain return leaves the
 original owner running and does not authorize another send.
 The child holds a separate OS lifetime lock, detaches its process group and
 stdio, and continues serving and observing until an exact terminal result is
-retained. There is no `ensure`, owner restart, cancellation or adoption command.
+retained. No `action` command restarts an owner, cancels work or adopts a
+session. A dead owner's service is restored only by the coordinator's
+`ahp admission recover`, which takes that same lifetime lock as a service-only
+lease and cannot dispatch. See [shared recovery](shared-recovery.md#service-recovery).
 
 Recover (offline; returns every expected key):
 
@@ -160,6 +166,11 @@ Reconcile (read-only toward AHP; it may commit newly verified evidence locally):
 {"action":{"version":1,"operation":"<hash>","key":"neon","kind":"start"}}
 ```
 
+It returns the single-key outcome. When it read through a shared binding, or
+asked the host about the accepted turn in saved history, it also returns
+`observed`. A legacy store on a host without that lookup returns exactly what
+it did before. See [what a saved chat can establish](shared-recovery.md#what-a-saved-chat-can-establish).
+
 Status takes the same reference and reads the local journal and owner health:
 
 ```json
@@ -217,6 +228,10 @@ Response when terminal:
 ```
 
 Otherwise: `{"status":"unknown","reason":"No retained terminal result."}`.
+A terminal result that is the host's recorded turn also carries `evidence`, and
+an unknown result for a turn the host identified but did not confirm carries
+`savedReplay`. Both are described in [shared recovery](shared-recovery.md#what-authors-see).
+`turn.id` always equals `turnId`.
 The server's exact turn is checked with the existing saved-result verifier;
 result does not discover an editor or consult a mutable target/configuration.
 An accepted active turn may have no retained terminal result yet. Call reconcile
@@ -262,8 +277,10 @@ agent-delegation ahp admission pause CONTROL pause.json
 agent-delegation ahp admission resume CONTROL resume.json
 ```
 
-Configure only new empty stores, before launching any callers. All paths are
-absolute. The scope file is:
+Configure only new empty stores, before launching any callers. Populated
+stores join with [`enroll`](shared-recovery.md#enrolling-stores-in-a-shared-runtime),
+which also gives the scope a shared runtime. All paths are absolute. The scope
+file is:
 
 ```json
 {"version":1,"scopeId":"shared-provider-qualification","stores":["/absolute/fable-store","/absolute/neon-store"]}
@@ -326,9 +343,10 @@ not a protection boundary against arbitrary filesystem writers or old binaries.
 Registration across separate directories is not atomic. Configuration keeps the
 central state paused while publishing registrations and resume verifies every
 member. An interrupted configuration must be completed before launching callers;
-a store not yet marked cannot infer the intended registration. Active production
-retrofit, automatic session replacement, and provider generation management are
-outside this slice.
+a store not yet marked cannot infer the intended registration. Enrollment of
+populated stores writes its declarations before the control state, so an
+interrupted enrollment fails closed. Automatic session replacement and provider
+generation management are outside this client.
 
 ## Scripted AHP host requirements
 
@@ -381,9 +399,10 @@ server sequence and recorded session/chat subscriptions. Only host error
 `-32008` permits an initialize fallback with that same ID. Reconnect verifies
 the original session and required skills; it never creates a session, sends
 the prompt again, or republishes customizations. If the host has forgotten its
-service, status remains disconnected/unavailable. A new process cannot recover
-the old owner's service in this slice. Retained exact terminal evidence allows
-the owner to exit even if an observer collected it while the owner was offline.
+service, status remains disconnected/unavailable. A new process recovers the
+old owner's service only through the coordinator's service recovery, never
+through an `action` command. Retained exact terminal evidence allows the owner
+to exit even if an observer collected it while the owner was offline.
 
 Store layout: `<store>/<operation>/record.json`, protected by a separate OS lock
 file. The manifest includes the action map; the server can inspect it to assert
@@ -393,8 +412,9 @@ action's single dispatch claim.
 
 Managed status lives alongside the journal as `owner-<key-hash>.json`; its
 separate `owner-<key-hash>.lock` is held for the service lifetime. Private
-diagnostics go to `owner-<key-hash>.log`. These files never grant dispatch
-authority. The owner request is passed through a private pipe, not a request
+diagnostics go to `owner-<key-hash>.log`. Saved accepted-turn evidence, when
+the host supplied it, is `evidence-<key-hash>.json`. These files never grant
+dispatch authority. The owner request is passed through a private pipe, not a request
 file that must outlive the Glade caller.
 
 Checkpoints flush the file and publish it atomically. Directory flushing is

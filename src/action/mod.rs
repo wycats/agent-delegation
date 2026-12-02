@@ -37,6 +37,10 @@ use types::*;
 struct Prepare {
     original: Original,
     keys: Vec<String>,
+    // A caller configured for a shared runtime names its control here. Its
+    // new, empty store joins on this first use; nothing joins on a read.
+    #[serde(default, rename = "sharedControl")]
+    shared_control: Option<PathBuf>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +73,25 @@ struct Reconcile {
 #[serde(deny_unknown_fields)]
 struct Collect {
     assignment: ActionRef,
+}
+
+/// How much an observation of the exact turn may establish.
+#[derive(Clone, Copy, PartialEq)]
+enum Trust {
+    /// May retain a terminal state. Either the host has no accepted-turn
+    /// lookup, which is the original contract, or the observing process
+    /// dispatched or watched the turn on the same editor instance.
+    Terminal,
+    /// Shows the turn exists, which settles acceptance. How it ended is the
+    /// host's recorded terminal evidence to state, not a replayed state's.
+    Identity,
+}
+
+fn terminal_state(turn: &Value) -> bool {
+    matches!(
+        turn["state"].as_str(),
+        Some("complete" | "error" | "cancelled")
+    )
 }
 
 /// Non-cloneable authority held only by the process that created the claim.
@@ -262,6 +285,9 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
             if keys.len() != req.keys.len() {
                 return Err("duplicate expected action key".into());
             }
+            if let Some(control) = &req.shared_control {
+                admission::join(root, control)?;
+            }
             let record = store.prepare(&req.original, keys)?;
             Ok(json!({"operation":record.original.id()?,"keys":record.keys}))
         }
@@ -281,7 +307,7 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
             }
             let req: service::Handoff =
                 serde_json::from_reader(std::io::stdin()).map_err(|_| "invalid service handoff")?;
-            service::serve_recovered(&store, &req.action).await
+            service::serve_recovered(&store, &req).await
         }
         ActionCommand::Status => {
             let req: Reconcile = read(request)?;
@@ -528,7 +554,7 @@ async fn execute_owner<B: AssignmentBackend<Intent = ActionRecord, Locator = Str
     if let Ok(Some(turn)) = backend.observe(&a, &chat).await {
         // Failure after remote acceptance remains uncertainty, never an
         // AssignmentRef derived from uncommitted in-memory state.
-        if commit_evidence(store, &owner.reference, &turn).is_err() {
+        if commit_observed(store, &owner.reference, &turn, backend.trust()).is_err() {
             return Ok(uncertain(&owner.reference));
         }
     }
@@ -571,7 +597,15 @@ fn verify_evidence(a: &ActionRecord, turn: &Value) -> Result<bool> {
     }
     Ok(terminal)
 }
+/// Evidence from a process entitled to say how the turn ended.
 fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result<()> {
+    commit_observed(store, reference, turn, Trust::Terminal)
+}
+/// Commit what one observation of the exact turn establishes. Acceptance
+/// follows from the turn existing. A terminal result is retained only at
+/// `Trust::Terminal`; otherwise a terminal-looking state is left for the
+/// host's recorded evidence to confirm.
+fn commit_observed(store: &Store, reference: &ActionRef, turn: &Value, trust: Trust) -> Result<()> {
     let mut locked = store.lock_ref(reference)?;
     let a = locked
         .record
@@ -588,7 +622,7 @@ fn commit_evidence(store: &Store, reference: &ActionRef, turn: &Value) -> Result
     let terminal = verify_evidence(a, turn)?;
     let chat = a.progress.chat().unwrap().to_owned();
     a.progress = Stage::Accepted { chat };
-    if terminal {
+    if terminal && trust == Trust::Terminal {
         a.terminal = Some(turn.clone());
     }
     locked.save()
@@ -615,13 +649,20 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     if let Ok((mut backend, resolved)) = connect(store, &a, Role::Observer).await {
         let accepted_turn = match backend.observe(&a, &chat).await {
             Ok(Some(turn)) => {
+                let trust = backend.trust();
                 // Bad/absent/newly unreachable evidence cannot regress acceptance.
-                if commit_evidence(store, reference, &turn).is_err()
+                if commit_observed(store, reference, &turn, trust).is_err()
                     && !matches!(a.progress, Stage::Accepted { .. })
                 {
                     return Ok(uncertain(reference));
                 }
-                Some("direct")
+                if trust == Trust::Identity && terminal_state(&turn) {
+                    // This observer did not watch the turn run. Its terminal
+                    // state needs the host's recorded evidence.
+                    evidence::lookup(store, reference, &a, &chat, &mut backend, &resolved).await
+                } else {
+                    Some("direct")
+                }
             }
             // The exact ID is absent from this view of the chat. Only the
             // host's own accepted-turn mapping may say which saved turn it is.
@@ -651,24 +692,6 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     }
     Ok(outcome)
 }
-/// A validated saved mapping is exact evidence that the host accepted this
-/// turn. It moves a send intent to acceptance and nothing else: it retains no
-/// result and leaves the recorded turn identity as captured.
-fn commit_mapped_acceptance(store: &Store, reference: &ActionRef) -> Result<()> {
-    let mut locked = store.lock_ref(reference)?;
-    let a = locked
-        .record
-        .actions
-        .get_mut(&reference.key)
-        .ok_or("rejected action cannot receive turn evidence")?;
-    let chat = match &a.progress {
-        Stage::Accepted { .. } => return Ok(()),
-        Stage::Sending { chat } => chat.clone(),
-        _ => return Err("turn evidence precedes committed send intent".into()),
-    };
-    a.progress = Stage::Accepted { chat };
-    locked.save()
-}
 fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
     let locked = store.lock_manifest_ref(reference)?;
     let Some(a) = locked.record.actions.get(&reference.key) else {
@@ -679,22 +702,33 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
         };
         return Ok(json!({"status":"unknown","reason":reason}));
     };
-    // The original direct terminal result is authoritative whenever it exists.
+    // Saved identity evidence is validated against this exact action on
+    // every use. Evidence that fails validation is simply not shown.
+    let mapping = evidence::load(store, reference, a).ok().flatten();
+    // One retained terminal turn serves every reader. It always carries the
+    // accepted ID: observed directly, or recorded by the host when the turn
+    // ended. A replayed turn is never stored here.
     let Some(turn) = &a.terminal else {
-        // A retained mapping identifies the accepted turn in saved history. It
-        // is validated before use and, by itself, is never a terminal result.
-        let reason = match evidence::load(store, reference, a) {
-            Ok(Some(_)) => {
-                "The accepted turn is identified in saved history, but no qualified terminal evidence is retained."
-            }
-            _ => "No retained terminal result.",
+        let Some(mapping) = mapping else {
+            return Ok(json!({"status":"unknown","reason":"No retained terminal result."}));
         };
-        return Ok(json!({"status":"unknown","reason":reason}));
+        // The turn is identified in saved history, but the host recorded no
+        // terminal evidence for it. Its replay is shown as an observation,
+        // with whatever partial output it holds; it is not a result.
+        return Ok(json!({
+            "status":"unknown",
+            "reason":"The accepted turn is identified in saved history, but the host recorded no terminal evidence for it.",
+            "savedReplay":mapping.replay(),
+        }));
     };
     verify_evidence(a, turn)?;
-    Ok(
-        json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn,"localSettlement":settlement::local_settlement(turn)}),
-    )
+    let mut value = json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn,"localSettlement":settlement::local_settlement(turn)});
+    // Say so when this result is the host's recorded terminal turn, and how
+    // the saved replay of that turn currently reads.
+    if let Some(evidence) = mapping.and_then(|mapping| mapping.recorded(turn)) {
+        value["evidence"] = evidence;
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

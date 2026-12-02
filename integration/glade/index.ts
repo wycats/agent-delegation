@@ -8,4 +8,9 @@ export {
   type SetupFailure,
   type LocalSettlement,
   type TerminalResult,
+  type UnknownResult,
+  type Observed,
+  type SavedRelation,
+  type ServiceGeneration,
+  type RecoveryAttempt,
 } from "./native.ts";

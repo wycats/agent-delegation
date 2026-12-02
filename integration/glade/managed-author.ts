@@ -75,7 +75,7 @@ export function managedReviewTools(
         type: "function",
         name: "inspect_review",
         description:
-          "Read saved transport, skill-service, and exact-turn evidence without taking over or making a fresh remote query. owner.state concerns the local service process; owner.updatedAt is only local publication. observation.observedAt is the last matching turn snapshot and lastChangedAt is its last content change. An active snapshot or connected transport does not prove inference is running. Provider health stays unknown without a direct signal.",
+          "Read saved transport, skill-service, and exact-turn evidence without taking over or making a fresh remote query. owner.state concerns the local service process; owner.updatedAt is only local publication. observation.observedAt is the last matching turn snapshot and lastChangedAt is its last content change. An active snapshot or connected transport does not prove inference is running. Provider health stays unknown without a direct signal. owner.state needs-recovery is repaired only by the host's coordinator; owner.service and owner.recovery report what it did. observation.acceptedTurn is how saved history replays the accepted turn, not a result.",
         inputSchema: inputSchema(actionInput),
       },
       executionMode: "parallel",
@@ -87,7 +87,7 @@ export function managedReviewTools(
         type: "function",
         name: "reconcile_review",
         description:
-          "Read the original remote turn to resolve uncertain acceptance. Returns the same action and an assignment reference if accepted; never starts, adopts, or resends work.",
+          "Read the original remote turn to resolve uncertain acceptance. Returns the same action and an assignment reference if accepted; never starts, adopts, or resends work, and never restores a skill service. observed, when present, says which shared runtime generation was read and what the host knows about the accepted turn in saved history.",
         inputSchema: inputSchema(actionInput),
       },
       executionMode: "parallel",
@@ -99,7 +99,7 @@ export function managedReviewTools(
         type: "function",
         name: "collect_review",
         description:
-          "Collect one exact review, including a result retained after its owner exits. If no result is available, includes any unresolved or refused submission learned during reconciliation. An error with localSettlement closes the host turn while remote outcome remains unconfirmed and session reuse is quarantined; preserve partial output and do not resend.",
+          "Collect one exact review, including a result retained after its owner exits. If no result is available, includes any unresolved or refused submission learned during reconciliation. An error with localSettlement closes the host turn while remote outcome remains unconfirmed and session reuse is quarantined; preserve partial output and do not resend. An unknown result with savedReplay shows the accepted turn as saved history replays it, including partial output: the host recorded no terminal evidence, so it is not a finished review and not a reason to resend.",
         inputSchema: inputSchema(collectionInput),
       },
       executionMode: "parallel",

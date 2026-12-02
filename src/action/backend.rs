@@ -1,6 +1,6 @@
 //! The service owns durable state. Backends can mutate only with a permit that
 //! the service issues after committing the corresponding pre-send checkpoint.
-use super::{SendPermit, binding::Transport, service::ServiceLease, types::*};
+use super::{SendPermit, Trust, binding::Transport, service::Reserved, types::*};
 use crate::{
     LocalStream,
     assignment::{plugin::Plugin, profile::Config},
@@ -33,6 +33,10 @@ pub(super) trait AssignmentBackend {
         action: &Self::Intent,
         chat: &Self::Locator,
     ) -> impl Future<Output = Result<Option<Value>>>;
+    /// What the last observation may establish about how the turn ended.
+    fn trust(&self) -> Trust {
+        Trust::Terminal
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -147,18 +151,22 @@ pub(super) enum Role {
     /// Read-only: a fresh client identity that never serves or adopts.
     Observer,
     /// Serves the original client's plugin for accepted work. It holds no
-    /// send permit, so `create` and `start` are unreachable for it.
-    Service,
+    /// send permit, so `create` and `start` are unreachable for it. Each
+    /// service generation publishes under its own nonce, so a load left
+    /// behind by a dead owner can never pass for this one's.
+    Service { generation: u64 },
 }
 
 /// What the exact session says about who serves this action's plugin.
 pub(super) enum ServiceClaim {
-    /// No other client is active, and any entry of ours is the captured one.
+    /// No other client is active, and any entry of ours is one we published.
     Free,
     /// Another client is the session's active client or serves this plugin.
     Unrelated,
     /// Our client's entry names a different plugin, revision or format.
     Changed,
+    /// The session no longer reports the approval policy the route captured.
+    PolicyChanged,
 }
 
 pub(super) struct Ahp {
@@ -168,6 +176,10 @@ pub(super) struct Ahp {
     // Where the editor is. Chosen by the store's binding, never by `config`.
     transport: Transport,
     saved_accepted_turn: bool,
+    recovery_identity: bool,
+    // This process dispatched the exact turn, or watched it run, on the
+    // editor instance it is connected to now.
+    causal: bool,
     config: Config,
     route: Value,
     sequence: u64,
@@ -184,6 +196,22 @@ pub(super) struct Ahp {
     pub input_needed: Option<bool>,
     rpc_failure: Option<RpcFailure>,
     pub setup_failure: Option<SetupDiagnostic>,
+}
+
+/// A route that explicitly requests full approval is satisfied only by a
+/// session reporting it as both configured and effective.
+fn approval_granted(route: &Value, session: &Value) -> bool {
+    !route
+        .pointer("/sessionPolicy/autoApprove")
+        .is_some_and(|value| value == "autoApprove")
+        || (session.pointer("/config/values/autoApprove") == Some(&json!("autoApprove"))
+            && session.pointer("/config/values/effectiveApprovalMode")
+                == Some(&json!("autoApprove")))
+}
+
+/// The nonce one recovered service generation publishes under.
+fn service_nonce(captured: &str, generation: u64) -> String {
+    format!("{captured}:service-{generation}")
 }
 
 /// Cancelling SinkExt::send does not remove a buffered frame from the sink.
@@ -288,40 +316,20 @@ impl Ahp {
         let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
         let plugin = match role {
             Role::Observer => None,
-            Role::Owner | Role::Service => config
+            Role::Owner | Role::Service { .. } => config
                 .target
                 .plugin_root
                 .as_ref()
                 .map(|path| Plugin::open(path).map_err(str::to_owned))
                 .transpose()?,
         };
-        let client_id = match role {
-            Role::Observer => uuid::Uuid::new_v4().to_string(),
-            Role::Owner | Role::Service => action.client_id.clone(),
-        };
-        let mut ahp = Self {
-            socket: None,
-            connected: false,
-            role,
-            transport,
-            saved_accepted_turn: false,
-            config,
-            route: action.route.clone(),
-            sequence: 0,
-            plugin,
-            skills_ready: false,
-            client_id,
-            turn_id: action.turn_id.clone(),
-            client_seq: action.client_seq,
-            server_seq: 0,
-            resource_reads: 0,
-            last_resource_read: None,
-            rejected: false,
-            pending_approvals: None,
-            input_needed: None,
-            rpc_failure: None,
-            setup_failure: None,
-        };
+        let mut ahp = Self::unconnected(config, action.route.clone(), role, transport, plugin);
+        // Only an observer keeps its fresh identity.
+        if role != Role::Observer {
+            ahp.client_id = action.client_id.clone();
+        }
+        ahp.turn_id = action.turn_id.clone();
+        ahp.client_seq = action.client_seq;
         match role {
             Role::Owner => {
                 ahp.open().await?;
@@ -337,12 +345,56 @@ impl Ahp {
             }
             // A service resumes the original client on its recorded session,
             // exactly as that client's own reconnect would.
-            Role::Service => {
+            Role::Service { .. } => {
                 let transport = ahp.transport.clone();
                 ahp.reconnect(action, transport).await?;
             }
         }
         Ok(ahp)
+    }
+    /// A read-only connection for passive saved reads that belong to no
+    /// single action, such as a checkpoint's. `route` supplies only a valid
+    /// configuration; each read is checked against its own chat's scope.
+    pub async fn observer(route: &Value, transport: Transport) -> Result<Self> {
+        let config = Config::from_route(route.clone()).map_err(str::to_owned)?;
+        let mut ahp = Self::unconnected(config, route.clone(), Role::Observer, transport, None);
+        ahp.open().await?;
+        ahp.initialize().await?;
+        Ok(ahp)
+    }
+    fn unconnected(
+        config: Config,
+        route: Value,
+        role: Role,
+        transport: Transport,
+        plugin: Option<Plugin>,
+    ) -> Self {
+        Self {
+            socket: None,
+            connected: false,
+            role,
+            transport,
+            saved_accepted_turn: false,
+            recovery_identity: false,
+            causal: false,
+            config,
+            route,
+            sequence: 0,
+            plugin,
+            skills_ready: false,
+            // A fresh identity that matches no recorded turn or sequence.
+            client_id: uuid::Uuid::new_v4().to_string(),
+            turn_id: String::new(),
+            client_seq: 0,
+            server_seq: 0,
+            resource_reads: 0,
+            last_resource_read: None,
+            rejected: false,
+            pending_approvals: None,
+            input_needed: None,
+            rpc_failure: None,
+            setup_failure: None,
+        }
     }
     async fn open(&mut self) -> Result<()> {
         self.socket = Some(Self::socket(&self.transport).await?);
@@ -355,11 +407,14 @@ impl Ahp {
             return Err("actions require AHP 1.1.0".into());
         }
         self.server_seq = init["serverSeq"].as_u64().unwrap_or(0);
-        // The accepted-turn lookup is advertised separately from saved-chat
-        // reads, as the literal number 1. Neither capability implies the other.
+        // Each saved-chat extension is advertised separately, as the literal
+        // number 1. None is inferred from another or from saved-chat reads.
         let meta = &init["_meta"];
-        self.saved_accepted_turn = meta["vscode.readSavedChat"] == true
-            && meta["vscode.readSavedChat.acceptedTurn"].as_u64() == Some(1);
+        let saved_chat = meta["vscode.readSavedChat"] == true;
+        self.saved_accepted_turn =
+            saved_chat && meta["vscode.readSavedChat.acceptedTurn"].as_u64() == Some(1);
+        self.recovery_identity =
+            saved_chat && meta["vscode.readSavedChat.recoveryIdentity"].as_u64() == Some(1);
         Ok(())
     }
     /// Return to the runtime the store's binding names now. The caller resolves
@@ -368,6 +423,10 @@ impl Ahp {
         self.skills_ready = false;
         self.connected = false;
         drop(self.socket.take());
+        // What was watched on one editor instance says nothing about another.
+        if transport.instance_id != self.transport.instance_id {
+            self.causal = false;
+        }
         self.transport = transport;
         self.open().await?;
         let reply = self.rpc_envelope("reconnect", json!({"channel":"ahp-root://","clientId":self.client_id,"lastSeenServerSeq":self.server_seq,"subscriptions":[action.session,action.progress.chat()]})).await?;
@@ -407,7 +466,29 @@ impl Ahp {
         self.plugin.is_some() && !self.skills_ready
     }
     fn nonce(&self) -> String {
-        crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &self.client_id)
+        let captured = crate::assignment::plugin::nonce(
+            self.config.plugin_revision.as_deref(),
+            &self.client_id,
+        );
+        match self.role {
+            Role::Service { generation } => service_nonce(&captured, generation),
+            Role::Owner | Role::Observer => captured,
+        }
+    }
+    /// A recovery worker carries what its own read-only observer learned
+    /// about this editor instance into the service connection that follows.
+    pub fn witness(&mut self, causal: bool, saved_accepted_turn: bool) {
+        self.causal = causal;
+        self.saved_accepted_turn = saved_accepted_turn;
+    }
+    pub fn watched(&self) -> bool {
+        self.causal
+    }
+    pub fn looks_up_accepted_turns(&self) -> bool {
+        self.saved_accepted_turn
+    }
+    pub fn compares_recovery(&self) -> bool {
+        self.recovery_identity
     }
     fn customizations(&self) -> Value {
         let Some(plugin) = &self.plugin else {
@@ -639,14 +720,7 @@ impl Ahp {
         reason
     }
     fn verify_requested_approval(&mut self, session: &Value) -> Result<()> {
-        if self
-            .route
-            .pointer("/sessionPolicy/autoApprove")
-            .is_some_and(|value| value == "autoApprove")
-            && (session.pointer("/config/values/autoApprove") != Some(&json!("autoApprove"))
-                || session.pointer("/config/values/effectiveApprovalMode")
-                    != Some(&json!("autoApprove")))
-        {
+        if !approval_granted(&self.route, session) {
             return Err(self.setup_error(
                 SetupPhase::VerifySession,
                 SetupCode::ApprovalPolicyUnavailable,
@@ -692,8 +766,17 @@ impl Ahp {
     }
     /// Whether the exact session can take this action's plugin service back.
     /// Asked with a fresh identity, before the original client is presented.
-    pub async fn service_claim(&mut self, a: &ActionRecord, chat: &str) -> Result<ServiceClaim> {
+    /// `generations` is how many recovered services have published before.
+    pub async fn service_claim(
+        &mut self,
+        a: &ActionRecord,
+        chat: &str,
+        generations: u64,
+    ) -> Result<ServiceClaim> {
         let session = self.recorded_session(a, chat).await?;
+        if !approval_granted(&self.route, &session) {
+            return Ok(ServiceClaim::PolicyChanged);
+        }
         if session["activeClient"]["clientId"]
             .as_str()
             .is_some_and(|id| id != a.client_id.as_str())
@@ -704,8 +787,15 @@ impl Ahp {
             return Ok(ServiceClaim::Free);
         };
         let uri = Plugin::open(root).map_err(str::to_owned)?.uri;
-        let nonce =
+        let captured =
             crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &a.client_id);
+        // Our client may still show the original owner's publication or an
+        // earlier recovered service's. Anything else is not this binding.
+        let published = |nonce: &Value| {
+            *nonce == captured
+                || (1..=generations)
+                    .any(|generation| *nonce == service_nonce(&captured, generation))
+        };
         for item in session["customizations"].as_array().into_iter().flatten() {
             let ours = item["clientId"] == a.client_id;
             if !ours && (item["id"] == uri || item["uri"] == uri) {
@@ -713,7 +803,7 @@ impl Ahp {
             }
             if ours
                 && item["type"] == "plugin"
-                && (item["id"] != uri || item["uri"] != uri || item["nonce"] != nonce)
+                && (item["id"] != uri || item["uri"] != uri || !published(&item["nonce"]))
             {
                 return Ok(ServiceClaim::Changed);
             }
@@ -722,23 +812,24 @@ impl Ahp {
     }
     /// Republish the original client's captured plugin on its exact session
     /// through the host's active-client action, then wait for the required
-    /// skills. This needs the service lease. It creates no session and starts
-    /// no turn, and its sequence belongs to the service, not the journal.
+    /// skills under this generation's own nonce. The sequence is already
+    /// durable in the service record. This creates no session and starts no
+    /// turn.
     pub async fn restore_customizations(
         &mut self,
         a: &ActionRecord,
-        lease: &mut ServiceLease,
+        reserved: Reserved,
     ) -> Result<()> {
-        if self.role != Role::Service || self.plugin.is_none() {
+        if !matches!(self.role, Role::Service { .. }) || self.plugin.is_none() {
             return Err("only a plugin service can restore customizations".into());
         }
-        let sequence = lease.next_sequence(a)?;
+        self.skills_ready = false;
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "dispatchAction",
             "params": {
                 "channel": a.session,
-                "clientSeq": sequence,
+                "clientSeq": reserved.sequence(),
                 "action": {
                     "type": "session/activeClientSet",
                     "activeClient": {
@@ -752,6 +843,14 @@ impl Ahp {
         }))
         .await?;
         self.wait_skills(&a.session).await
+    }
+    /// One chat's passive saved read: no provider restore, nothing started.
+    pub async fn saved_chat(&mut self, session: &str, chat: &str) -> Result<Value> {
+        self.rpc(
+            "vscode/readSavedChat",
+            json!({"session":session,"chat":chat}),
+        )
+        .await
     }
     /// The host's separate, capability-gated answer about one accepted turn.
     /// `None` means the host does not advertise version 1 of that lookup; the
@@ -796,6 +895,8 @@ mod tests {
             },
             transport: Transport::captured(&route).unwrap(),
             saved_accepted_turn: false,
+            recovery_identity: false,
+            causal: false,
             config: Config::from_route(route.clone()).unwrap(),
             route,
             sequence: 0,
@@ -1160,6 +1261,8 @@ impl AssignmentBackend for Ahp {
     }
     async fn start(&mut self, a: &ActionRecord, chat: &String, permit: SendPermit) -> Result<()> {
         let admission = permit.check(a, "turn")?;
+        // Whatever becomes of this write, the turn runs on this instance.
+        self.causal = true;
         let model = self.config.target.model.selection();
         let result = self
             .send(json!({
@@ -1223,6 +1326,7 @@ impl AssignmentBackend for Ahp {
         }
         if state["activeTurn"]["id"] == a.turn_id {
             matches.push(&state["activeTurn"]);
+            self.causal = true;
         }
         if matches.len() > 1 {
             return Err("duplicate exact turn evidence".into());
@@ -1236,6 +1340,17 @@ impl AssignmentBackend for Ahp {
             return Err("exact turn request differs from action".into());
         }
         Ok(Some((*turn).clone()))
+    }
+    fn trust(&self) -> Trust {
+        // A host that records terminal evidence is the authority on how a
+        // turn ended, unless this process itself dispatched or watched the
+        // turn on this instance. A terminal state seen cold may be a replay's
+        // projection of an interrupted turn.
+        if self.saved_accepted_turn && !self.causal {
+            Trust::Identity
+        } else {
+            Trust::Terminal
+        }
     }
 }
 

@@ -1,0 +1,1067 @@
+#![cfg(unix)]
+//! Shared recovery at the process boundary. Every native command here is the
+//! real executable, and owners and recovery workers are its real detached
+//! processes, so the per-action lifetime lock is contended across processes.
+//!
+//! The host is a controlled AHP peer inside this test. It is not an editor:
+//! what it shows is that native keeps its own promises against a peer that
+//! behaves as the frozen saved-chat contract describes. It proves nothing
+//! about a real host's customization or history-transfer behavior.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    net::{UnixListener, UnixStream},
+    process::Command,
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+const PROVIDER: &str = "fixture";
+const MODEL: &str = "fixture-model";
+const SKILL: &str = "Prefer the narrowest change that keeps the promise.\n";
+
+/// One saved session as a host durably holds it.
+#[derive(Clone, Default)]
+struct Session {
+    /// The session's active client.
+    owner: String,
+    chat: String,
+    workspace: Value,
+    config: Value,
+    /// `{uri, nonce, clientId, loaded}` for the published plugin.
+    plugin: Option<Value>,
+    /// The accepted turn under its accepted ID. Active while it has no state.
+    turn: Option<Value>,
+    /// The original terminal turn, if this host recorded it when it ended.
+    recorded: Option<Value>,
+    /// The public ID a cold replay presents instead of the accepted ID.
+    replay_id: Option<String>,
+    /// Later turns in the same chat.
+    later: Vec<Value>,
+    /// Advances with every durable change to this chat's history.
+    durable: u64,
+}
+
+#[derive(Clone, Default)]
+struct Saved {
+    sessions: BTreeMap<String, Session>,
+}
+
+impl Saved {
+    /// The same durable history on a host that only replays it. Public turn
+    /// IDs differ, and a turn that was still running is projected as
+    /// cancelled, with no recorded terminal evidence.
+    fn cold_copy(&self) -> Self {
+        let mut copy = self.clone();
+        for (index, session) in copy.sessions.values_mut().enumerate() {
+            session.plugin = None;
+            if let Some(turn) = &mut session.turn {
+                session.replay_id = Some(format!("replay-{index}"));
+                if turn.get("state").is_none() {
+                    turn["state"] = json!("cancelled");
+                }
+            }
+        }
+        copy
+    }
+}
+
+#[derive(Default)]
+struct State {
+    saved: Saved,
+    creates: usize,
+    sends: usize,
+    /// Every `session/activeClientSet` this host received.
+    publications: Vec<Value>,
+    /// Every resource read a client answered.
+    reads: Vec<Value>,
+    connections: BTreeMap<String, mpsc::UnboundedSender<Value>>,
+    pending: BTreeMap<String, (String, String, String)>,
+    requests: u64,
+}
+
+impl State {
+    /// Ask whichever connection currently speaks for the plugin's client.
+    fn read(&mut self, session: &str, purpose: &str, path: &str) {
+        let plugin = self.saved.sessions[session].plugin.clone().unwrap();
+        let uri = format!("{}/{path}", plugin["uri"].as_str().unwrap());
+        self.requests += 1;
+        let id = format!("read-{}", self.requests);
+        self.pending.insert(
+            id.clone(),
+            (session.to_owned(), purpose.to_owned(), uri.clone()),
+        );
+        let client = plugin["clientId"].as_str().unwrap();
+        let _ = self.connections[client]
+            .send(json!({"jsonrpc":"2.0","id":id,"method":"resourceRead","params":{"uri":uri}}));
+    }
+
+    fn presented(session: &Session) -> Vec<Value> {
+        let mut turns = Vec::new();
+        if let Some(turn) = &session.turn {
+            let mut turn = turn.clone();
+            if let Some(replay) = &session.replay_id {
+                turn["id"] = json!(replay);
+            }
+            turns.push(turn);
+        }
+        turns.extend(session.later.iter().cloned());
+        turns
+    }
+
+    fn snapshot(&self, channel: &str) -> Option<Value> {
+        if channel == "ahp-root://" {
+            return Some(
+                json!({"agents":[{"provider":PROVIDER,"models":[{"id":MODEL,"provider":PROVIDER,"configSchema":{"properties":{"thinkingLevel":{"enum":["high"]}}}}]}]}),
+            );
+        }
+        if let Some(session) = self.saved.sessions.get(channel) {
+            let customizations = session.plugin.iter().map(|plugin| {
+                json!({"type":"plugin","id":plugin["uri"],"uri":plugin["uri"],"clientId":plugin["clientId"],"nonce":plugin["nonce"],"load":{"kind":if plugin["loaded"] == true {"loaded"} else {"loading"}},"children":[{"type":"skill","name":"rule"}]})
+            }).collect::<Vec<_>>();
+            return Some(
+                json!({"resource":channel,"provider":PROVIDER,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat}],"activeClient":{"clientId":session.owner},"customizations":customizations,"inputNeeded":[]}),
+            );
+        }
+        let session = self.saved.sessions.values().find(|s| s.chat == channel)?;
+        let turns = Self::presented(session);
+        let (active, ended): (Vec<_>, Vec<_>) = turns
+            .into_iter()
+            .partition(|turn| turn.get("state").is_none());
+        Some(
+            json!({"resource":channel,"activeTurn":active.first(),"queuedMessages":[],"workingDirectories":session.workspace,"turns":ended}),
+        )
+    }
+
+    /// The passive saved read, with the accepted-turn answer when asked.
+    fn saved_chat(&self, params: &Value) -> Option<Value> {
+        let session = self.saved.sessions.get(params["session"].as_str()?)?;
+        if params["chat"] != session.chat.as_str() {
+            return None;
+        }
+        let mut saved = json!({
+            "session":params["session"],"chat":session.chat,"provider":PROVIDER,
+            "identity":format!("identity-{}", session.durable),
+            "availability":{"kind":"available"},"title":"fixture",
+            "turns":Self::presented(session),
+            "workspace":{"kind":"folder","workingDirectories":session.workspace},
+            // Independent of public replay IDs: it follows durable history.
+            "recoveryIdentity":{"version":1,"digest":format!("{}#{}", session.chat, session.durable)},
+        });
+        if let Some(accepted) = params["acceptedTurnId"].as_str() {
+            saved["acceptedTurn"] = match &session.turn {
+                Some(turn) if turn["id"] == accepted => json!({
+                    "version":1,"acceptedTurnId":accepted,"status":"match",
+                    "replayTurnId":session.replay_id.as_deref().unwrap_or(accepted),
+                    "provenance":if session.replay_id.is_some() {
+                        json!({"kind":"root-event","eventId":"event-1"})
+                    } else {
+                        json!({"kind":"direct"})
+                    },
+                    "terminalEvidence":match &session.recorded {
+                        Some(turn) => json!({"kind":"recorded-accepted-terminal","digest":"d".repeat(64),"turn":turn}),
+                        None => json!({"kind":"unconfirmed"}),
+                    },
+                }),
+                _ => json!({"version":1,"acceptedTurnId":accepted,"status":"unresolved"}),
+            };
+        }
+        Some(saved)
+    }
+
+    fn respond(
+        &mut self,
+        client: &mut String,
+        sender: &mpsc::UnboundedSender<Value>,
+        request: &Value,
+    ) -> Option<Value> {
+        let id = &request["id"];
+        let params = &request["params"];
+        let result = |value: Value| Some(json!({"jsonrpc":"2.0","id":id,"result":value}));
+        let Some(method) = request["method"].as_str() else {
+            // A client's answer to one of this host's resource reads.
+            let (session, purpose, uri) = self.pending.remove(id.as_str()?)?;
+            let body = String::from_utf8(
+                STANDARD
+                    .decode(request["result"]["data"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            if purpose == "manifest" {
+                self.saved
+                    .sessions
+                    .get_mut(&session)
+                    .unwrap()
+                    .plugin
+                    .as_mut()
+                    .unwrap()["loaded"] = json!(true);
+            }
+            self.reads
+                .push(json!({"clientId":client,"purpose":purpose,"uri":uri,"body":body}));
+            return None;
+        };
+        match method {
+            "initialize" => {
+                *client = params["clientId"].as_str().unwrap().to_owned();
+                self.connections.insert(client.clone(), sender.clone());
+                result(json!({"protocolVersion":"1.1.0","serverSeq":1,"_meta":{
+                    "vscode.readSavedChat":true,
+                    "vscode.readSavedChat.acceptedTurn":1,
+                    "vscode.readSavedChat.recoveryIdentity":1,
+                }}))
+            }
+            "reconnect" => {
+                let known = params["clientId"].as_str().unwrap();
+                if !self.saved.sessions.values().any(|s| s.owner == known) {
+                    return Some(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32008,"message":"unknown client"}}),
+                    );
+                }
+                *client = known.to_owned();
+                self.connections.insert(client.clone(), sender.clone());
+                result(json!({"type":"replay","serverSeq":1,"actions":[],"missing":[]}))
+            }
+            "subscribe" => {
+                let channel = params["channel"].as_str().unwrap();
+                match self.snapshot(channel) {
+                    Some(state) => {
+                        result(json!({"snapshot":{"resource":channel,"state":state},"serverSeq":1}))
+                    }
+                    None => Some(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unknown channel"}}),
+                    ),
+                }
+            }
+            "createSession" => {
+                let session = params["channel"].as_str().unwrap().to_owned();
+                assert!(!self.saved.sessions.contains_key(&session));
+                self.creates += 1;
+                let mut config = params["config"].clone();
+                config["effectiveApprovalMode"] = config["autoApprove"].clone();
+                let plugin = params["activeClient"]["customizations"]
+                    .as_array()
+                    .and_then(|published| published.first())
+                    .map(|published| {
+                        json!({"uri":published["uri"],"nonce":published["nonce"],"clientId":client,"loaded":false})
+                    });
+                self.saved.sessions.insert(
+                    session.clone(),
+                    Session {
+                        owner: client.clone(),
+                        chat: session.replace("ahp-session:", "ahp-chat:"),
+                        workspace: params["workingDirectories"].clone(),
+                        config,
+                        plugin: plugin.clone(),
+                        ..Default::default()
+                    },
+                );
+                if plugin.is_some() {
+                    self.read(&session, "manifest", "plugin.json");
+                }
+                result(Value::Null)
+            }
+            "dispatchAction" => {
+                let action = &params["action"];
+                let channel = params["channel"].as_str().unwrap();
+                match action["type"].as_str().unwrap() {
+                    "chat/turnStarted" => {
+                        self.sends += 1;
+                        let session = self
+                            .saved
+                            .sessions
+                            .values_mut()
+                            .find(|s| s.chat == channel)
+                            .unwrap();
+                        assert!(session.turn.is_none(), "one prompt per conversation");
+                        session.turn = Some(
+                            json!({"id":action["turnId"],"message":action["message"],"responseParts":[]}),
+                        );
+                        session.durable += 1;
+                    }
+                    "session/activeClientSet" => {
+                        let published = &action["activeClient"]["customizations"][0];
+                        self.publications.push(json!({"connection":client,"clientId":action["activeClient"]["clientId"],"nonce":published["nonce"],"clientSeq":params["clientSeq"]}));
+                        let session = self.saved.sessions.get_mut(channel).unwrap();
+                        // Only the session's own client may publish for it.
+                        if session.owner == *client
+                            && action["activeClient"]["clientId"] == client.as_str()
+                        {
+                            session.plugin = Some(
+                                json!({"uri":published["uri"],"nonce":published["nonce"],"clientId":client,"loaded":false}),
+                            );
+                            self.read(channel, "manifest", "plugin.json");
+                        }
+                    }
+                    other => panic!("unexpected mutation: {other}"),
+                }
+                None
+            }
+            "vscode/readSavedChat" => match self.saved_chat(params) {
+                Some(saved) => result(saved),
+                None => Some(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unknown saved chat"}}),
+                ),
+            },
+            other => panic!("unexpected request: {other}"),
+        }
+    }
+}
+
+struct Host {
+    instance: String,
+    socket: PathBuf,
+    state: Arc<Mutex<State>>,
+    accept: JoinHandle<()>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+impl Host {
+    fn start(directory: &Path, instance: &str, saved: Saved) -> Self {
+        let socket = directory.join(format!("{instance}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Mutex::new(State {
+            saved,
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(connection(stream, shared.clone()));
+            }
+        });
+        Self {
+            instance: instance.to_owned(),
+            socket,
+            state,
+            accept,
+        }
+    }
+
+    fn with<T>(&self, read: impl FnOnce(&mut State) -> T) -> T {
+        read(&mut self.state.lock().unwrap())
+    }
+
+    fn saved(&self) -> Saved {
+        self.with(|state| state.saved.clone())
+    }
+
+    /// The accepted turn ends. `record` says whether this host captured the
+    /// original terminal turn, as a real host does for new work.
+    fn finish(&self, session: &str, record: bool) {
+        self.with(|state| {
+            let session = state.saved.sessions.get_mut(session).unwrap();
+            let turn = session.turn.as_mut().unwrap();
+            turn["state"] = json!("complete");
+            turn["responseParts"] = json!([{"kind":"markdown","content":"the review"}]);
+            if record {
+                session.recorded = Some(turn.clone());
+            }
+            session.durable += 1;
+        });
+    }
+
+    /// Ordinary later work in an existing chat.
+    fn append(&self, session: &str) {
+        self.with(|state| {
+            let session = state.saved.sessions.get_mut(session).unwrap();
+            let id = format!("later-{}", session.later.len());
+            session.later.push(json!({"id":id,"state":"complete","message":{"text":"A later question","model":{"id":MODEL}},"responseParts":[]}));
+            session.durable += 1;
+        });
+    }
+}
+
+async fn connection(stream: UnixStream, state: Arc<Mutex<State>>) {
+    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    let (sender, mut outgoing) = mpsc::unbounded_channel::<Value>();
+    let mut client = String::new();
+    loop {
+        let frame = tokio::select! {
+            frame = socket.next() => frame,
+            Some(request) = outgoing.recv() => {
+                if socket.send(Message::text(request.to_string())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(Ok(frame)) = frame else { break };
+        let request: Value = match frame {
+            Message::Text(text) => serde_json::from_str(&text).unwrap(),
+            Message::Close(_) => break,
+            _ => continue,
+        };
+        let reply = state
+            .lock()
+            .unwrap()
+            .respond(&mut client, &sender, &request);
+        if let Some(reply) = reply {
+            if socket.send(Message::text(reply.to_string())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct Fixture {
+    _temp: TempDir,
+    dir: PathBuf,
+    cli: PathBuf,
+    profile: PathBuf,
+    plugin: PathBuf,
+    control: PathBuf,
+    /// Detached native processes this test started and must not leave behind.
+    processes: Mutex<Vec<i32>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for pid in self.processes.lock().unwrap().drain(..) {
+            // A recorded PID may have exited and been reused. Only a process
+            // that is still this test's native executable is stopped.
+            let ours = std::process::Command::new("/bin/ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .is_ok_and(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains(env!("CARGO_BIN_EXE_agent-delegation"))
+                });
+            if ours {
+                // SAFETY: kill takes plain integers and has no memory preconditions.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = TempDir::new_in("/tmp").unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let cli = dir.join("code");
+        fs::write(
+            &cli,
+            "#!/bin/sh\n[ \"$1 $2 $3\" = \"agent endpoints --user-data-dir\" ] || exit 1\nexec /bin/cat \"$4/endpoints.json\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = dir.join("profile");
+        let plugin = dir.join("plugin");
+        fs::create_dir_all(plugin.join("skills/rule")).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::write(plugin.join("plugin.json"), r#"{"name":"reviews"}"#).unwrap();
+        fs::write(plugin.join("skills/rule/SKILL.md"), SKILL).unwrap();
+        Self {
+            control: dir.join("control"),
+            _temp: temp,
+            dir,
+            cli,
+            profile,
+            plugin,
+            processes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn host(&self, instance: &str, saved: Saved) -> Host {
+        Host::start(&self.dir, instance, saved)
+    }
+
+    /// What the editor CLI reports for this profile.
+    fn publish(&self, hosts: &[&Host]) {
+        let endpoints = hosts.iter().map(|host| {
+            json!({"type":"editor","pid":1,"instanceId":host.instance,"connectionToken":"fixture","endpoint":{"type":"socket","path":host.socket}})
+        }).collect::<Vec<_>>();
+        fs::write(
+            self.profile.join("endpoints.json"),
+            json!({"endpoints":endpoints}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn runtime(&self, instance: &str) -> Value {
+        json!({"cli":self.cli,"profile":self.profile,"instanceId":instance})
+    }
+
+    /// A route file. `instance` names a per-chat editor, as routes did before
+    /// a shared runtime; without it the route declares the shared runtime.
+    fn route(&self, name: &str, instance: Option<&str>, skills: bool) -> PathBuf {
+        let mut route = json!({"workspace":self.dir,"provider":PROVIDER,"model":{"id":MODEL,"thinkingLevel":"high"},"sessionPolicy":{"isolation":"folder","mode":"interactive","autoApprove":"autoApprove"}});
+        match instance {
+            Some(instance) => {
+                route["cli"] = json!(self.cli);
+                route["profile"] = json!(self.profile);
+                route["instanceId"] = json!(instance);
+            }
+            None => route["runtime"] = json!("shared"),
+        }
+        if skills {
+            route["pluginRoot"] = json!(self.plugin);
+            route["pluginRevision"] = json!("r1");
+            route["requiredSkills"] = json!(["rule"]);
+        }
+        let path = self.dir.join(format!("{name}.json"));
+        fs::write(&path, route.to_string()).unwrap();
+        path
+    }
+
+    async fn native(&self, arguments: &[&str], request: Option<&Value>) -> Result<Value, String> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
+        command.args(arguments).kill_on_drop(true);
+        if let Some(request) = request {
+            let path = self
+                .dir
+                .join(format!("request-{}.json", uuid::Uuid::new_v4()));
+            fs::write(&path, request.to_string()).unwrap();
+            command.arg(path);
+        }
+        let output = command.output().await.unwrap();
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        Ok(serde_json::from_slice(&output.stdout).unwrap())
+    }
+
+    async fn admission(&self, verb: &str, request: Value) -> Result<Value, String> {
+        self.native(
+            &["ahp", "admission", verb, self.control.to_str().unwrap()],
+            Some(&request),
+        )
+        .await
+    }
+
+    async fn scope(&self) -> Value {
+        self.native(
+            &["ahp", "admission", "status", self.control.to_str().unwrap()],
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn resume(&self) -> Value {
+        let scope = self.scope().await;
+        self.admission(
+            "resume",
+            json!({"expectedRevision":scope["revision"],"pauseId":scope["pause"]["id"]}),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn pause(&self) -> Value {
+        let scope = self.scope().await;
+        self.admission(
+            "pause",
+            json!({"expectedRevision":scope["revision"],"pauseId":uuid::Uuid::new_v4().to_string(),"reason":"coordinator checkpoint"}),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn action(&self, verb: &str, store: &Path, request: Value) -> Value {
+        self.native(&["action", verb, store.to_str().unwrap()], Some(&request))
+            .await
+            .unwrap()
+    }
+
+    async fn status(&self, store: &Path, reference: &Value) -> Value {
+        let status = self
+            .action("status", store, json!({"action":reference}))
+            .await;
+        if let Some(pid) = status["owner"]["pid"].as_i64().filter(|pid| *pid > 1) {
+            self.processes.lock().unwrap().push(pid as i32);
+        }
+        status
+    }
+
+    /// One start through the same commands the Glade bridge issues.
+    async fn start(&self, store: &Path, call: &str, route: &Path, join: bool) -> Work {
+        let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":call,"recordedInput":{"prompt":"Review the change"}});
+        let mut prepare = json!({"original":original,"keys":["review"]});
+        if join {
+            prepare["sharedControl"] = json!(self.control);
+        }
+        self.action("prepare", store, prepare).await;
+        let outcome = self
+            .action("launch", store, json!({"original":original,"key":"review","kind":"start","target":"work","config":route,"prompt":"Review the change"}))
+            .await;
+        assert_eq!(outcome["status"], "accepted", "{outcome}");
+        let reference = outcome["action"].clone();
+        let record = store
+            .join(reference["operation"].as_str().unwrap())
+            .join("record.json");
+        let action = journal(&record)["actions"]["review"].clone();
+        self.status(store, &reference).await;
+        Work {
+            store: store.to_owned(),
+            reference,
+            record,
+            action,
+        }
+    }
+}
+
+/// One started review: its reference and what the journal captured for it.
+struct Work {
+    store: PathBuf,
+    reference: Value,
+    record: PathBuf,
+    action: Value,
+}
+
+impl Work {
+    fn session(&self) -> &str {
+        self.action["session"].as_str().unwrap()
+    }
+}
+
+fn journal(record: &Path) -> Value {
+    serde_json::from_slice(&fs::read(record).unwrap()).unwrap()
+}
+
+fn kill(pid: &Value) {
+    // SAFETY: kill takes plain integers and has no memory preconditions.
+    assert_eq!(
+        unsafe { libc::kill(pid.as_i64().unwrap() as i32, libc::SIGKILL) },
+        0
+    );
+}
+
+/// Poll until `read` yields a value, or fail with what was last seen.
+async fn eventually<T, F: Future<Output = Result<T, String>>>(
+    what: &str,
+    mut read: impl FnMut() -> F,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match read().await {
+            Ok(value) => return value,
+            Err(seen) if Instant::now() >= deadline => panic!("{what}: {seen}"),
+            Err(_) => sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
+
+async fn owner_state(fixture: &Fixture, work: &Work, wanted: &str) -> Value {
+    eventually(wanted, || async move {
+        let status = fixture.status(&work.store, &work.reference).await;
+        if status["owner"]["state"] == wanted {
+            Ok(status)
+        } else {
+            Err(status.to_string())
+        }
+    })
+    .await
+}
+
+async fn collected(fixture: &Fixture, work: &Work) -> Value {
+    eventually("terminal result", || async move {
+        let result = fixture
+            .action("result", &work.store, json!({"assignment":work.reference}))
+            .await;
+        if result["status"] == "terminal" {
+            Ok(result)
+        } else {
+            Err(result.to_string())
+        }
+    })
+    .await
+}
+
+fn decisions(report: &Value) -> Vec<&str> {
+    report["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["decision"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
+    let owned = Fixture::new();
+    let fixture = &owned;
+    let host = fixture.host("g1", Saved::default());
+    fixture.publish(&[&host]);
+    let store = fixture.dir.join("reviews");
+    let enrolled = fixture
+        .admission(
+            "enroll",
+            json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[store],"runtime":fixture.runtime("g1")}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enrolled["state"], "paused");
+    fixture.resume().await;
+
+    let route = fixture.route("skilled", None, true);
+    let work = fixture.start(&store, "call-1", &route, false).await;
+    let running = owner_state(fixture, &work, "running").await;
+    assert_eq!(running["owner"]["skills"], "serving");
+    assert_eq!(running["owner"]["bindingGeneration"], 1);
+    assert!(running["owner"].get("service").is_none());
+    let original_nonce = host.with(|state| {
+        state.saved.sessions[work.session()].plugin.clone().unwrap()["nonce"].clone()
+    });
+
+    // The caller is gone. Now only the service owner dies.
+    kill(&running["owner"]["pid"]);
+    owner_state(fixture, &work, "needs-recovery").await;
+    // An author's reads observe. They repair nothing and publish nothing.
+    let reconciled = fixture
+        .action("reconcile", &work.store, json!({"action":work.reference}))
+        .await;
+    assert_eq!(reconciled["status"], "accepted");
+    assert_eq!(reconciled["observed"]["binding"]["generation"], 1);
+    assert_eq!(
+        fixture
+            .action("result", &work.store, json!({"assignment":work.reference}))
+            .await["status"],
+        "unknown"
+    );
+    let dead = fixture.status(&work.store, &work.reference).await;
+    assert_eq!(dead["owner"]["state"], "needs-recovery");
+    assert_eq!(dead["owner"]["skills"], "unavailable");
+    assert!(host.with(|state| state.publications.is_empty()));
+
+    // Two coordinator requests at once, one scoped to the exact reference.
+    let scoped =
+        json!({"version":1,"actions":[{"store":enrolled["stores"][0],"action":work.reference}]});
+    let (first, second) = tokio::join!(
+        fixture.admission("recover", json!({"version":1})),
+        fixture.admission("recover", scoped.clone())
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let both = [decisions(&first), decisions(&second)].concat();
+    assert!(both.contains(&"restored"), "{first} {second}");
+    assert!(
+        both.iter()
+            .all(|decision| matches!(*decision, "restored" | "running")),
+        "{first} {second}"
+    );
+    let serving = owner_state(fixture, &work, "running").await;
+    assert_eq!(serving["owner"]["service"]["generation"], 1);
+    assert_eq!(serving["owner"]["service"]["pluginBaseline"], "original");
+    assert!(serving["owner"]["service"]["readyAt"].is_string());
+    assert_eq!(serving["owner"]["skills"], "serving");
+    assert_ne!(serving["owner"]["pid"], running["owner"]["pid"]);
+    // At most one service: one publication, as the original client, under
+    // this generation's own nonce and a sequence the journal never used.
+    let publications = host.with(|state| state.publications.clone());
+    assert_eq!(publications.len(), 1, "{publications:?}");
+    assert_eq!(publications[0]["clientId"], work.action["clientId"]);
+    assert_eq!(
+        publications[0]["nonce"],
+        format!("{}:service-1", original_nonce.as_str().unwrap())
+    );
+    assert_eq!(publications[0]["clientSeq"], 2);
+    // Asking again finds the live service and leaves it alone.
+    let again = fixture.admission("recover", scoped.clone()).await.unwrap();
+    assert_eq!(decisions(&again), ["running"]);
+    assert_eq!(host.with(|state| state.publications.len()), 1);
+
+    // A skill read made only now is answered by the replacement.
+    let late = |host: &Host, purpose: &'static str| {
+        host.with(|state| state.read(work.session(), purpose, "skills/rule/SKILL.md"));
+    };
+    let answered = |purpose: &'static str| {
+        let host = &host;
+        async move {
+            eventually(purpose, || async move {
+                host.with(|state| {
+                    state
+                        .reads
+                        .iter()
+                        .find(|read| read["purpose"] == purpose)
+                        .cloned()
+                        .ok_or_else(|| format!("{:?}", state.reads))
+                })
+            })
+            .await
+        }
+    };
+    late(&host, "after-first-recovery");
+    let read = answered("after-first-recovery").await;
+    assert_eq!(read["body"], SKILL);
+    assert_eq!(read["clientId"], work.action["clientId"]);
+
+    // The replacement dies too. A second recovery is a new generation.
+    kill(&serving["owner"]["pid"]);
+    owner_state(fixture, &work, "needs-recovery").await;
+    let second = fixture.admission("recover", scoped).await.unwrap();
+    assert_eq!(decisions(&second), ["restored"], "{second}");
+    let replaced = owner_state(fixture, &work, "running").await;
+    assert_eq!(replaced["owner"]["service"]["generation"], 2);
+    let publications = host.with(|state| state.publications.clone());
+    assert_eq!(publications.len(), 2);
+    assert_eq!(
+        publications[1]["nonce"],
+        format!("{}:service-2", original_nonce.as_str().unwrap())
+    );
+    assert_eq!(publications[1]["clientSeq"], 3);
+    late(&host, "after-second-recovery");
+    assert_eq!(answered("after-second-recovery").await["body"], SKILL);
+    assert!(
+        fixture.status(&work.store, &work.reference).await["owner"]["resourceReads"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    // The original turn finishes and its exact result is collected.
+    host.finish(work.session(), true);
+    let result = collected(fixture, &work).await;
+    assert_eq!(result["turn"]["id"], work.action["turnId"]);
+    assert_eq!(result["turnId"], work.action["turnId"]);
+    assert_eq!(result["turn"]["responseParts"][0]["content"], "the review");
+    owner_state(fixture, &work, "stopped").await;
+
+    // Throughout: one conversation, one prompt, and the captured identity.
+    assert_eq!(host.with(|state| (state.creates, state.sends)), (1, 1));
+    let recorded = journal(&work.record)["actions"]["review"].clone();
+    for field in [
+        "turnId",
+        "clientId",
+        "clientSeq",
+        "session",
+        "owner",
+        "routeDigest",
+    ] {
+        assert_eq!(recorded[field], work.action[field], "{field}");
+    }
+    assert_eq!(recorded["clientSeq"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_collect() {
+    let owned = Fixture::new();
+    let fixture = &owned;
+    let source = fixture.host("g1", Saved::default());
+    fixture.publish(&[&source]);
+
+    // A populated store whose work predates any registration.
+    let store = fixture.dir.join("reviews");
+    let legacy = fixture.route("legacy", Some("g1"), false);
+    let finished = fixture.start(&store, "call-1", &legacy, false).await;
+    source.finish(finished.session(), true);
+    let first_result = collected(fixture, &finished).await;
+    owner_state(fixture, &finished, "stopped").await;
+    let stranded = fixture.start(&store, "call-2", &legacy, false).await;
+    let owner = owner_state(fixture, &stranded, "running").await;
+    kill(&owner["owner"]["pid"]);
+    owner_state(fixture, &stranded, "needs-recovery").await;
+    let bytes = [&finished, &stranded].map(|work| fs::read(&work.record).unwrap());
+
+    // It enrolls only against the runtime its unfinished work lives on.
+    let enroll = |runtime: Value| {
+        fixture.admission(
+            "enroll",
+            json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[store],"runtime":runtime}),
+        )
+    };
+    assert!(enroll(fixture.runtime("another")).await.is_err());
+    assert!(!store.join(".runtime-required.json").exists());
+    let enrolled = enroll(fixture.runtime("g1")).await.unwrap();
+    assert_eq!(enrolled["recordsUnchanged"], true);
+    assert_eq!(enrolled["legacyProcessesRespectGate"], false);
+    for (work, bytes) in [&finished, &stranded].into_iter().zip(&bytes) {
+        assert_eq!(&fs::read(&work.record).unwrap(), bytes);
+    }
+    assert_eq!(collected(fixture, &finished).await, first_result);
+
+    // Unreviewed unfinished work is not a drained population.
+    let checkpoint = |retained: Value| async move {
+        let scope = fixture.scope().await;
+        fixture
+            .admission(
+                "checkpoint",
+                json!({"version":1,"expectedRevision":scope["revision"],"retainedActions":retained}),
+            )
+            .await
+            .unwrap()
+    };
+    let blocked = checkpoint(json!([])).await;
+    assert_eq!(blocked["ready"], false);
+    assert_eq!(
+        blocked["blockers"][0]["reason"],
+        "unresolved-action-needs-review"
+    );
+    let retained = json!([{"store":enrolled["stores"][0],"operation":stranded.reference["operation"],"key":"review","recordSha256":format!("{:x}", Sha256::digest(&bytes[1])),"reason":"Accepted; its owner stopped before a result"}]);
+    let before = checkpoint(retained.clone()).await;
+    assert_eq!(before["ready"], true, "{before}");
+    assert_eq!(before["chats"], 2);
+    let at_first_checkpoint = source.saved();
+
+    // Ordinary work continues: a new caller's empty store joins on its first
+    // start, and an existing chat gains a later turn.
+    fixture.resume().await;
+    let joined = fixture.dir.join("later-caller");
+    let shared = fixture.route("shared", None, false);
+    let newer = fixture.start(&joined, "call-3", &shared, true).await;
+    source.finish(newer.session(), true);
+    collected(fixture, &newer).await;
+    owner_state(fixture, &newer, "stopped").await;
+    source.append(finished.session());
+    assert_eq!(fixture.scope().await["stores"].as_array().unwrap().len(), 2);
+    fixture.pause().await;
+
+    let switch = |checkpoint: &Value, instance: &str, purpose: &str| {
+        let (checkpoint, destination, purpose) = (
+            checkpoint["checkpoint"].clone(),
+            fixture.runtime(instance),
+            purpose.to_owned(),
+        );
+        async move {
+            let scope = fixture.scope().await;
+            fixture
+                .admission(
+                    "switch",
+                    json!({"version":1,"expectedRevision":scope["revision"],"expectedGeneration":scope["runtime"]["generation"],"checkpoint":checkpoint,"destination":destination,"purpose":purpose}),
+                )
+                .await
+        }
+    };
+    // A destination holding only the history of the first checkpoint.
+    let outdated = fixture.host("g2", at_first_checkpoint);
+    fixture.publish(&[&source, &outdated]);
+    // The first checkpoint no longer describes the source.
+    let stale = switch(&before, "g2", "replace").await.unwrap_err();
+    assert!(stale.contains("fresh checkpoint"), "{stale}");
+    let current = checkpoint(retained.clone()).await;
+    assert_eq!(current["ready"], true, "{current}");
+    assert_eq!(current["chats"], 3);
+    // Against the fresh checkpoint the outdated destination is refused, and
+    // every store still resolves the old generation.
+    let refused = switch(&current, "g2", "replace").await.unwrap();
+    assert_eq!(refused["committed"], false);
+    assert!(
+        refused["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["ready"] == false)
+    );
+    assert_eq!(fixture.scope().await["runtime"]["generation"], 1);
+
+    // The host owner transfers current history to a replacement that only
+    // replays it. Native verifies the host's own comparison and commits once.
+    let replacement = fixture.host("g3", source.saved().cold_copy());
+    fixture.publish(&[&source, &outdated, &replacement]);
+    let switched = switch(&current, "g3", "replace").await.unwrap();
+    assert_eq!(switched["committed"], true, "{switched}");
+    assert_eq!(switched["runtime"]["generation"], 2);
+    assert_eq!(switched["runtime"]["instanceId"], "g3");
+    drop(source);
+    fixture.publish(&[&outdated, &replacement]);
+    fixture.resume().await;
+
+    // Original references. A retained exact result needs no host at all.
+    assert_eq!(collected(fixture, &finished).await, first_result);
+    // The stranded review is read through the committed generation. The
+    // replacement replays its turn under another ID, as cancelled, and
+    // recorded no terminal evidence: identified, and honestly unfinished.
+    let reconciled = fixture
+        .action(
+            "reconcile",
+            &stranded.store,
+            json!({"action":stranded.reference}),
+        )
+        .await;
+    assert_eq!(reconciled["status"], "accepted");
+    assert_eq!(
+        reconciled["observed"],
+        json!({"binding":{"shared":true,"generation":2},"acceptedTurn":"match"})
+    );
+    let unfinished = fixture
+        .action(
+            "result",
+            &stranded.store,
+            json!({"assignment":stranded.reference}),
+        )
+        .await;
+    assert_eq!(unfinished["status"], "unknown");
+    assert_eq!(unfinished["savedReplay"]["terminalEvidence"], "unconfirmed");
+    assert_eq!(unfinished["savedReplay"]["replayState"], "cancelled");
+    assert_ne!(
+        unfinished["savedReplay"]["turn"]["id"],
+        stranded.action["turnId"]
+    );
+    // Its service is still honestly gone, and nothing was sent again.
+    assert_eq!(
+        fixture.status(&stranded.store, &stranded.reference).await["owner"]["state"],
+        "needs-recovery"
+    );
+    assert_eq!(
+        replacement.with(|state| (state.creates, state.sends)),
+        (0, 0)
+    );
+    for (work, bytes) in [&finished, &stranded].into_iter().zip(&bytes) {
+        let recorded = journal(&work.record)["actions"]["review"].clone();
+        let captured: Value =
+            serde_json::from_slice::<Value>(bytes).unwrap()["actions"]["review"].clone();
+        for field in [
+            "turnId",
+            "clientId",
+            "clientSeq",
+            "session",
+            "route",
+            "routeDigest",
+            "request",
+        ] {
+            assert_eq!(recorded[field], captured[field], "{field}");
+        }
+    }
+
+    // New work through an old per-chat route file reaches the committed
+    // generation, not the instance that file still names.
+    let fresh = fixture.start(&store, "call-4", &legacy, false).await;
+    assert_eq!(fresh.action["route"]["instanceId"], "g3");
+    assert_eq!(
+        replacement.with(|state| (state.creates, state.sends)),
+        (1, 1)
+    );
+    replacement.finish(fresh.session(), true);
+    collected(fixture, &fresh).await;
+    owner_state(fixture, &fresh, "stopped").await;
+
+    // Returning to an earlier endpoint is the same switch. It needs a fresh
+    // checkpoint, and an old instance that lacks the latest history is
+    // refused however reachable it is.
+    fixture.pause().await;
+    let latest = checkpoint(retained).await;
+    assert_eq!(latest["ready"], true, "{latest}");
+    assert_eq!(latest["chats"], 4);
+    let refused = switch(&latest, "g2", "rollback").await.unwrap();
+    assert_eq!(refused["committed"], false);
+    assert_eq!(fixture.scope().await["runtime"]["instanceId"], "g3");
+    // With the latest history transferred back, it commits.
+    let restored = fixture.host("g4", replacement.saved());
+    fixture.publish(&[&outdated, &replacement, &restored]);
+    let rolled = switch(&latest, "g4", "rollback").await.unwrap();
+    assert_eq!(rolled["committed"], true, "{rolled}");
+    assert_eq!(rolled["runtime"]["generation"], 3);
+    assert_eq!(
+        collected(fixture, &fresh).await["turn"]["id"],
+        fresh.action["turnId"]
+    );
+}

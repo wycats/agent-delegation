@@ -1,27 +1,30 @@
-//! Separately versioned evidence that an accepted turn is one particular turn
-//! of a saved chat.
+//! What a host's passive saved-chat read can establish about recorded work.
 //!
 //! The journal records the turn ID this client sent. A host replaying a saved
-//! chat can return that turn under a different public ID. Only the host knows
-//! the relation, and it reports it through a capability-gated accepted-turn
-//! lookup on `vscode/readSavedChat`. This module validates that answer for
-//! exactly one action and keeps it beside the journal, never in it. The
-//! returned turn keeps its own ID and every field; the accepted ID stays what
-//! was captured.
+//! chat can return that turn under a different public ID, and can present a
+//! turn that was interrupted as cancelled, failed or complete. So a replayed
+//! turn is neither identity nor a result by itself. The host states both
+//! separately, through the capability-gated accepted-turn lookup on
+//! `vscode/readSavedChat`:
 //!
-//! A match is identity. It shows the host accepted this turn, so it can settle
-//! uncertain acceptance. It does not show the turn finished: a passive replay
-//! can present an interrupted turn as cancelled, failed or complete. Retaining
-//! a terminal result from a mapping therefore needs the host's own terminal
-//! evidence, which is not yet a qualified part of this contract. Until it is,
-//! a mapping never produces a result, and the direct terminal turn retained by
-//! the original observation remains the only one.
+//! - a *match* names the one returned turn that is the accepted turn, with
+//!   the durable boundary that proves it. That is identity. It settles
+//!   uncertain acceptance and nothing else.
+//! - *recorded terminal evidence* is the original accepted turn as the host
+//!   captured it when the turn ended. It carries the accepted ID itself, so it
+//!   passes the same exact-turn checks as a directly observed result and is
+//!   retained in the journal's one terminal slot. Without it a match stays
+//!   unconfirmed, whatever state the replay shows.
+//!
+//! The returned replay turn and the host's answer are kept verbatim beside
+//! the journal, never in it. The same read's `recoveryIdentity` is the host's
+//! complete comparison of one chat, which checkpoints use.
 use super::{
     backend::Ahp,
     binding::Resolved,
-    commit_mapped_acceptance,
     store::{self, Store},
     types::*,
+    verify_evidence,
 };
 use crate::assignment::profile::Config;
 use serde::{Deserialize, Serialize};
@@ -41,28 +44,70 @@ pub(super) struct Mapping {
     accepted_turn: Value,
     replay_turn: Value,
     saved_chat: Value,
+    /// The host-recorded original terminal turn, already verified as this
+    /// action's exact turn. `None` when the host's evidence is unconfirmed.
+    recorded_terminal: Option<Value>,
 }
 
 fn text(value: &Value) -> Result<&str> {
     value
         .as_str()
         .filter(|text| !text.is_empty())
-        .ok_or_else(|| String::from("accepted-turn evidence needs nonempty strings"))
+        .ok_or_else(|| String::from("saved-chat evidence needs nonempty strings"))
 }
 
-/// The object has every required field and nothing outside the two lists.
-fn closed(value: &Value, required: &[&str], optional: &[&str]) -> Result<()> {
+/// The object has exactly these fields.
+fn closed(value: &Value, fields: &[&str]) -> Result<()> {
     let object = value
         .as_object()
-        .ok_or("accepted-turn evidence must be an object")?;
-    if required.iter().any(|key| !object.contains_key(*key))
-        || object
-            .keys()
-            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
-    {
-        return Err("accepted-turn evidence has missing or unsupported fields".into());
+        .ok_or("saved-chat evidence must be an object")?;
+    if object.len() != fields.len() || fields.iter().any(|key| !object.contains_key(*key)) {
+        return Err("saved-chat evidence has missing or unsupported fields".into());
     }
     Ok(())
+}
+
+/// The enclosing saved chat is the nominated scope: the exact session and
+/// chat, on the expected provider, with the captured workspace. Nothing a
+/// read says about a turn or a history means anything before this holds.
+pub(super) fn nominated(
+    saved: &Value,
+    session: &str,
+    chat: &str,
+    provider: Option<&str>,
+    config: &Config,
+) -> Result<()> {
+    if saved["session"] != session
+        || saved["chat"] != chat
+        || provider.is_some_and(|provider| saved["provider"] != provider)
+    {
+        return Err("saved chat belongs to a different session, chat or provider".into());
+    }
+    text(&saved["provider"])?;
+    text(&saved["identity"])?;
+    if !matches!(
+        saved["workspace"]["kind"].as_str(),
+        Some("folder" | "managed")
+    ) {
+        return Err("saved chat has no workspace to compare".into());
+    }
+    config
+        .verify_workspace(&saved["workspace"]["workingDirectories"])
+        .map_err(str::to_owned)
+}
+
+/// The host's complete comparison of one chat's durable history, or an error
+/// when the host could not produce one. It is opaque: equal digests from two
+/// hosts are the comparison, and nothing in it is recomputed or normalized.
+pub(super) fn recovery_identity(saved: &Value) -> Result<&str> {
+    let identity = saved
+        .get("recoveryIdentity")
+        .ok_or("the host could not produce a complete recovery comparison for this chat")?;
+    closed(identity, &["version", "digest"])?;
+    if identity["version"].as_u64() != Some(1) {
+        return Err("unsupported recovery comparison version".into());
+    }
+    text(&identity["digest"])
 }
 
 /// Provenance for an action recorded on its own session's root chat. `direct`
@@ -70,24 +115,20 @@ fn closed(value: &Value, required: &[&str], optional: &[&str]) -> Result<()> {
 fn provenance(value: &Value, direct: bool) -> Result<()> {
     match value["kind"].as_str() {
         Some("direct") => {
-            closed(value, &["kind"], &[])?;
+            closed(value, &["kind"])?;
             if !direct {
                 return Err("direct provenance requires the accepted ID itself".into());
             }
         }
         Some("root-event") => {
-            closed(value, &["kind", "eventId"], &[])?;
+            closed(value, &["kind", "eventId"])?;
             text(&value["eventId"])?;
             if direct {
                 return Err("an event mapping was returned for the accepted ID itself".into());
             }
         }
         Some("child-event") => {
-            closed(
-                value,
-                &["kind", "eventId", "parentChat", "spawnToolCallId"],
-                &[],
-            )?;
+            closed(value, &["kind", "eventId", "parentChat", "spawnToolCallId"])?;
             for field in ["eventId", "parentChat", "spawnToolCallId"] {
                 text(&value[field])?;
             }
@@ -103,10 +144,33 @@ fn provenance(value: &Value, direct: bool) -> Result<()> {
     Ok(())
 }
 
+/// The host's statement of how the accepted turn ended, if it recorded one.
+/// A recorded turn is the original accepted turn: it carries the accepted ID
+/// and must be this action's exact, terminal turn.
+fn recorded_terminal(action: &ActionRecord, evidence: &Value) -> Result<Option<Value>> {
+    match evidence["kind"].as_str() {
+        Some("unconfirmed") => {
+            closed(evidence, &["kind"])?;
+            Ok(None)
+        }
+        Some("recorded-accepted-terminal") => {
+            closed(evidence, &["kind", "digest", "turn"])?;
+            // Opaque: it identifies the host's stored evidence. Reserializing
+            // the turn is not expected to reproduce it.
+            text(&evidence["digest"])?;
+            if !verify_evidence(action, &evidence["turn"])? {
+                return Err("recorded terminal evidence is not a terminal turn".into());
+            }
+            Ok(Some(evidence["turn"].clone()))
+        }
+        _ => Err("unsupported terminal evidence".into()),
+    }
+}
+
 /// Validate the host's answer for exactly this action. Anything malformed,
 /// outside the nominated session and chat, or self-contradictory is an error
 /// and leaves the action as it was. Identity comes only from the host's
-/// mapping; the prompt and model checks are safeguards applied afterward.
+/// mapping, never from text, order, timing or metadata.
 pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Result<Resolution> {
     let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
     let provider = config
@@ -114,22 +178,7 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
         .provider
         .as_deref()
         .ok_or("action route requires a provider")?;
-    // The enclosing saved chat must be the nominated scope before anything it
-    // says about a turn can mean this action.
-    if saved["session"] != action.session || saved["chat"] != chat || saved["provider"] != provider
-    {
-        return Err("saved chat belongs to a different session, chat or provider".into());
-    }
-    text(&saved["identity"])?;
-    if !matches!(
-        saved["workspace"]["kind"].as_str(),
-        Some("folder" | "managed")
-    ) {
-        return Err("saved chat has no workspace to compare".into());
-    }
-    config
-        .verify_workspace(&saved["workspace"]["workingDirectories"])
-        .map_err(str::to_owned)?;
+    nominated(saved, &action.session, chat, Some(provider), &config)?;
     let turns = saved["turns"]
         .as_array()
         .ok_or("saved chat has no turn history")?;
@@ -140,19 +189,16 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
         return Err("accepted-turn resolution answers a different query".into());
     }
     match accepted["status"].as_str() {
-        // Neither of these statuses carries a replay ID or provenance.
+        // Neither of these statuses carries a replay ID, provenance or evidence.
         Some("unresolved") => {
-            closed(accepted, &["version", "acceptedTurnId", "status"], &[])?;
+            closed(accepted, &["version", "acceptedTurnId", "status"])?;
             Ok(Resolution::Unresolved)
         }
         Some("ambiguous") => {
-            closed(accepted, &["version", "acceptedTurnId", "status"], &[])?;
+            closed(accepted, &["version", "acceptedTurnId", "status"])?;
             Ok(Resolution::Ambiguous)
         }
         Some("match") => {
-            // The identity schema is closed. `terminalEvidence` is the one
-            // member still being defined by the host owner: it is carried
-            // verbatim with the answer and deliberately not interpreted.
             closed(
                 accepted,
                 &[
@@ -161,8 +207,8 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
                     "status",
                     "replayTurnId",
                     "provenance",
+                    "terminalEvidence",
                 ],
-                &["terminalEvidence"],
             )?;
             let replay = text(&accepted["replayTurnId"])?;
             let direct = replay == action.turn_id;
@@ -171,22 +217,18 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
             let (Some(turn), None) = (matching.next(), matching.next()) else {
                 return Err("a match must identify exactly one returned turn".into());
             };
+            // A safeguard after identity, never identity. A replayed message
+            // can lose the submitted file's final newline. The model is
+            // checked on the host's recorded original turn, where one exists.
             let prompt = action.request.prompt.as_str();
             let returned = turn["message"]["text"]
                 .as_str()
                 .ok_or("the identified saved turn has no message text")?;
-            // A replayed message can lose the submitted file's final newline.
             if returned != prompt && !(!direct && format!("{returned}\n") == prompt) {
                 return Err("the identified saved turn carries a different prompt".into());
             }
-            if !config
-                .target
-                .model
-                .matches_observed(&turn["message"]["model"], Some(provider))
-            {
-                return Err("the identified saved turn carries a different model".into());
-            }
             Ok(Resolution::Match(Mapping {
+                recorded_terminal: recorded_terminal(action, &accepted["terminalEvidence"])?,
                 accepted_turn: accepted.clone(),
                 replay_turn: turn.clone(),
                 saved_chat: json!({"identity":saved["identity"],"provider":saved["provider"],"workspace":saved["workspace"]}),
@@ -196,9 +238,9 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
     }
 }
 
-/// The companion record. It ties the host's relation and the unmodified
-/// returned turn to one action's exact identity, and to the binding the answer
-/// was read through.
+/// The companion record. It ties the host's answer and the unmodified
+/// returned turn to one action's exact identity, and to the binding the
+/// answer was read through.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct MappingRecord {
@@ -217,9 +259,36 @@ pub(super) struct MappingRecord {
     observed_at: String,
 }
 impl MappingRecord {
-    /// What inspection shows: the relation, not the replayed content.
+    fn relation(&self) -> Value {
+        json!({"replayTurnId":self.accepted_turn["replayTurnId"],"provenance":self.accepted_turn["provenance"],"terminalEvidence":self.accepted_turn["terminalEvidence"]["kind"],"replayState":self.replay_turn["state"]})
+    }
+    /// What inspection shows: the relation and what the host says about the
+    /// turn's end. Never the replayed content.
     pub fn summary(&self) -> Value {
-        json!({"source":"saved-chat","status":"match","replayTurnId":self.accepted_turn["replayTurnId"],"provenance":self.accepted_turn["provenance"],"terminalEvidence":"not-qualified"})
+        let mut summary = self.relation();
+        summary["source"] = json!("saved-chat");
+        summary["status"] = json!("match");
+        summary
+    }
+    /// The saved replay as an observation, with any partial output it holds.
+    /// It has its own ID and is not a result.
+    pub fn replay(&self) -> Value {
+        let mut replay = self.relation();
+        replay["turn"] = self.replay_turn.clone();
+        replay
+    }
+    /// How a retained terminal turn relates to this evidence: present only
+    /// when that turn is the one the host recorded here.
+    pub fn recorded(&self, terminal: &Value) -> Option<Value> {
+        let evidence = &self.accepted_turn["terminalEvidence"];
+        (evidence["kind"] == "recorded-accepted-terminal" && evidence["turn"] == *terminal).then(
+            || {
+                let mut recorded = self.relation();
+                recorded["source"] = json!("recorded-accepted-terminal");
+                recorded["digest"] = evidence["digest"].clone();
+                recorded
+            },
+        )
     }
     fn belongs_to(&self, reference: &ActionRef, action: &ActionRecord) -> bool {
         self.version == 1
@@ -261,34 +330,36 @@ pub(super) fn load(
     Ok(Some(record))
 }
 
-/// Keep a validated mapping beside the journal. The journal is not rewritten.
-/// The first retained relation stands: a later read naming a different turn is
-/// a conflict to review, never a replacement.
+/// Keep a validated match and commit what it establishes, under one journal
+/// lock. The companion record is written first, so a terminal turn retained
+/// from the host's evidence always has its provenance beside it.
+///
+/// A match settles acceptance. A recorded terminal turn fills the journal's
+/// terminal slot only when it is empty: a result retained earlier, from
+/// direct observation, stays. The relation itself never changes: a later
+/// answer naming a different turn is a conflict to review.
 pub(super) fn retain(
     store: &Store,
     reference: &ActionRef,
     mapping: Mapping,
     resolved: &Resolved,
 ) -> Result<()> {
-    // The journal lock orders concurrent readers that reach the same answer.
-    let locked = store.lock_ref(reference)?;
+    let mut locked = store.lock_ref(reference)?;
     let action = locked
         .record
         .actions
         .get(&reference.key)
-        .ok_or("rejected action cannot receive turn evidence")?;
-    let chat = action
-        .progress
-        .chat()
-        .ok_or("turn evidence precedes committed send intent")?;
-    if let Some(existing) = load(store, reference, action)? {
-        return if existing.accepted_turn["replayTurnId"] == mapping.accepted_turn["replayTurnId"]
-            && existing.accepted_turn["provenance"] == mapping.accepted_turn["provenance"]
-        {
-            Ok(())
-        } else {
-            Err("a different mapping is already retained for this action".into())
-        };
+        .ok_or("rejected action cannot receive turn evidence")?
+        .clone();
+    let chat = match &action.progress {
+        Stage::Sending { chat } | Stage::Accepted { chat } => chat.clone(),
+        _ => return Err("turn evidence precedes committed send intent".into()),
+    };
+    if load(store, reference, &action)?.is_some_and(|existing| {
+        existing.accepted_turn["replayTurnId"] != mapping.accepted_turn["replayTurnId"]
+            || existing.accepted_turn["provenance"] != mapping.accepted_turn["provenance"]
+    }) {
+        return Err("a different mapping is already retained for this action".into());
     }
     store::save(
         &store.evidence_path(reference),
@@ -297,7 +368,7 @@ pub(super) fn retain(
             kind: KIND.into(),
             action: reference.clone(),
             session: action.session.clone(),
-            chat: chat.to_owned(),
+            chat: chat.clone(),
             request_digest: action.request_digest.clone(),
             route_digest: action.route_digest.clone(),
             accepted_turn_id: action.turn_id.clone(),
@@ -307,11 +378,21 @@ pub(super) fn retain(
             binding: json!({"generation":resolved.generation,"transport":resolved.transport,"evidence":resolved.evidence}),
             observed_at: chrono::Utc::now().to_rfc3339(),
         },
-    )
+    )?;
+    let recorded = locked
+        .record
+        .actions
+        .get_mut(&reference.key)
+        .ok_or("rejected action cannot receive turn evidence")?;
+    recorded.progress = Stage::Accepted { chat };
+    if recorded.terminal.is_none() {
+        recorded.terminal = mapping.recorded_terminal;
+    }
+    locked.save()
 }
 
-/// Ask the host which saved turn the accepted ID became, and keep a validated
-/// match beside the journal. This only reads: it never serves, adopts or
+/// Ask the host which saved turn the accepted ID became and how it ended,
+/// then keep a validated answer. This only reads: it never serves, adopts or
 /// sends. The returned word is the provenance reconciliation reports.
 pub(super) async fn lookup(
     store: &Store,
@@ -329,9 +410,9 @@ pub(super) async fn lookup(
     };
     Some(match resolve(action, chat, &saved) {
         Ok(Resolution::Match(mapping)) => {
-            match retain(store, reference, mapping, resolved)
-                .and_then(|()| commit_mapped_acceptance(store, reference))
-            {
+            let terminal = mapping.recorded_terminal.is_some();
+            match retain(store, reference, mapping, resolved) {
+                Ok(()) if terminal => "recorded-terminal",
                 Ok(()) => "match",
                 Err(_) => "unretained",
             }

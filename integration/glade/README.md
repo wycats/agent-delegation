@@ -101,6 +101,42 @@ resubmit. Pending approvals remain visible without moving the original ownership
 These tools can observe and collect work after an owner dies, but they do not
 restart its skill service. `needs-recovery` must remain visible to the host;
 collecting a result or reconciling a reference does not repair that service.
+The host's coordinator restores it with `ahp admission recover`, outside the
+model's tool catalog, and `inspect_review` then reports `owner.service` and
+`owner.recovery`. The bridge refuses every native operation that is not one of
+the author verbs, so no tool can reach recovery, enrollment or a switch.
+
+## Sharing one runtime across callers
+
+Several callers can resolve their editor connection through one shared binding
+that the coordinator owns. Pass the coordinator's control directory as the
+fourth constructor argument:
+
+```ts
+const delegation = new NativeDelegation(binary, privateStore, routes, sharedControl)
+```
+
+A caller's new, empty store then joins the shared runtime on its first
+`start_review`. Nothing joins when the product is imported, inspected,
+reconciled or collected. A store that already holds work is enrolled by the
+coordinator instead. Route files can declare `"runtime": "shared"` in place of
+`cli`, `profile` and `instanceId`; a route that still names an instance keeps
+working and uses the committed binding.
+
+Original references stay valid when the coordinator replaces the editor or
+restores a service. Two results gain optional detail:
+
+- `collect_review` returns `evidence` when the result is the original turn the
+  host recorded as it ended. `turn.id` is still the accepted turn.
+- `collect_review` returns `savedReplay` with an `unknown` status when the host
+  identified the accepted turn in saved history but recorded no terminal
+  evidence for it. The replay has its own ID and may hold partial output. It is
+  not a finished review and not a reason to start another.
+
+`reconcile_review` returns `observed` when it read through the shared binding
+or asked the host about the accepted turn. See
+[shared recovery](../../docs/shared-recovery.md) for the coordinator's
+operations and every field.
 
 Fresh review routes explicitly capture the requested session policy:
 
@@ -151,8 +187,8 @@ resume supplies the returned `pause.id` as `pauseId` and `revision` as
 `expectedRevision`. A later pause supplies the current revision, a new `pauseId`,
 and a short reason. A stale release cannot reopen a newer pause. The coordinator
 must finish registration and verify all stores before launching callers. Existing
-unregistered stores remain compatible and are outside this pause's scope; adopting
-active production stores is not implemented here.
+unregistered stores remain compatible and are outside this pause's scope until
+the coordinator enrolls them with `ahp admission enroll`.
 
 Pause is acknowledged only with exclusive access to the dispatch boundary. If a
 socket write holds it, pause reports busy without changing the state; the
@@ -178,6 +214,9 @@ the host's source tree, where its Glade and Zod dependencies resolve normally:
 mkdir -p /absolute/path/to/host/delegation
 cp integration/glade/{index.ts,native.ts,managed-author.ts,package.json} /absolute/path/to/host/delegation/
 ```
+
+A caller of a shared runtime needs a native binary that supports `prepare` with
+`sharedControl`. Pair the binary and these files as one version.
 
 Use Node 24 or a TypeScript-aware bundler. This is a local source integration, not
 a published npm package. Hosts typechecking the copied `.ts` imports need
@@ -289,7 +328,9 @@ owning-source tests.
 
 Exact-turn identity remains required during reconciliation. A replay that
 replaces the original turn ID remains uncertain even when its prompt matches;
-the model-configuration alias does not relax turn identity.
+the model-configuration alias does not relax turn identity. Only the host's own
+accepted-turn mapping, where the host supports it, can say which saved turn the
+accepted ID became.
 These are controlled AHP checks; live skill consumption and real editor behavior
 need their own evidence.
 

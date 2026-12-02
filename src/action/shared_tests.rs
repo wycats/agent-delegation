@@ -9,6 +9,13 @@ use super::{
 };
 use std::fs;
 
+fn handoff(reference: &ActionRef) -> service::Handoff {
+    service::Handoff {
+        action: reference.clone(),
+        acknowledge_unrecorded_plugin_content: false,
+    }
+}
+
 fn write(dir: &Path, name: &str, value: Value) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, value.to_string()).unwrap();
@@ -590,6 +597,7 @@ async fn a_checkpoint_describes_one_paused_generation_and_nothing_older() {
     assert_eq!(saved["runtime"]["generation"], 1);
     assert_eq!(saved["revision"], 0);
     assert_eq!(saved["remoteWritersFrozen"], false);
+    assert_eq!(saved["comparison"], "host-recovery-identity-v1");
 
     // A live owner means the population is not drained; nothing is written.
     let neon = ActionRef::new(req.original.id().unwrap(), "neon".into());
@@ -639,54 +647,88 @@ fn saved_chat(action: &ActionRecord, workspace: &Path, accepted: Value, turns: V
     })
 }
 
+/// A match whose terminal evidence the host could not confirm.
 fn matched(action: &ActionRecord, replay: &str, provenance: Value) -> Value {
-    json!({"version":1,"acceptedTurnId":action.turn_id,"status":"match","replayTurnId":replay,"provenance":provenance})
+    json!({"version":1,"acceptedTurnId":action.turn_id,"status":"match","replayTurnId":replay,"provenance":provenance,"terminalEvidence":{"kind":"unconfirmed"}})
 }
 
-/// The accepted turn as a saved replay returns it: a different public ID, and
-/// fields this client does not know.
-fn replayed(action: &ActionRecord, id: &str) -> Value {
+/// A match carrying the original accepted turn the host recorded at its end.
+fn recorded(action: &ActionRecord, replay: &str, provenance: Value, turn: Value) -> Value {
+    let mut accepted = matched(action, replay, provenance);
+    accepted["terminalEvidence"] =
+        json!({"kind":"recorded-accepted-terminal","digest":"a".repeat(64),"turn":turn});
+    accepted
+}
+
+/// The accepted turn as a saved replay returns it: a different public ID, a
+/// state the replay chose, and fields this client does not know.
+fn replayed(action: &ActionRecord, id: &str, state: &str) -> Value {
     let mut turn = terminal(action);
     turn["id"] = json!(id);
+    turn["state"] = json!(state);
     turn["providerOwned"] = json!({"synthetic":[1, 2, 3]});
     turn
 }
 
+fn root_event() -> Value {
+    json!({"kind":"root-event","eventId":"event-7"})
+}
+
 #[test]
-fn a_saved_mapping_is_identity_kept_beside_the_journal_and_never_a_result() {
+fn a_replayed_terminal_state_settles_acceptance_but_never_a_result() {
+    let (_temp, store, req) = setup();
+    let (owner, action) = sending(&store, &req, "ahp-chat:/original");
+    let reference = &owner.reference;
+    // The exact turn, terminal-looking, seen by a process that did not watch
+    // it run on a host that records terminal evidence.
+    commit_observed(&store, reference, &terminal(&action), Trust::Identity).unwrap();
+    assert_eq!(outcome(&store, reference).unwrap()["status"], "accepted");
+    assert_eq!(result(&store, reference).unwrap()["status"], "unknown");
+    assert!(
+        store.lock_ref(reference).unwrap().record.actions[&req.key]
+            .terminal
+            .is_none()
+    );
+    // A mismatched turn is still not evidence at either level of trust.
+    let mut other = terminal(&action);
+    other["id"] = json!("another-turn");
+    assert!(commit_observed(&store, reference, &other, Trust::Identity).is_err());
+    // The process that dispatched or watched the turn may retain its end.
+    commit_observed(&store, reference, &terminal(&action), Trust::Terminal).unwrap();
+    assert_eq!(result(&store, reference).unwrap()["status"], "terminal");
+}
+
+#[test]
+fn a_saved_match_is_identity_and_only_recorded_evidence_is_a_result() {
     let (temp, store, req) = setup();
     let (owner, action) = sending(&store, &req, "ahp-chat:/original");
     let reference = &owner.reference;
-    let replay = replayed(&action, "replay-7");
+    let chat = "ahp-chat:/original";
+    // The replay presents the interrupted turn as cancelled.
+    let replay = replayed(&action, "replay-7", "cancelled");
     // A different turn with the same prompt is present and proves nothing.
-    let distractor = replayed(&action, "replay-3");
-    let saved = saved_chat(
-        &action,
-        temp.path(),
-        matched(
-            &action,
-            "replay-7",
-            json!({"kind":"root-event","eventId":"event-7"}),
-        ),
-        json!([distractor, replay]),
-    );
-    let Resolution::Match(mapping) =
-        evidence::resolve(&action, "ahp-chat:/original", &saved).unwrap()
-    else {
-        panic!("an exact root-event mapping in the nominated chat must match")
-    };
+    let distractor = replayed(&action, "replay-3", "complete");
     let resolved = binding::resolve(store.root(), &action.route).unwrap();
-    evidence::retain(&store, reference, mapping, &resolved).unwrap();
-    commit_mapped_acceptance(&store, reference).unwrap();
+    let retain = |accepted: Value, turns: Value| {
+        let saved = saved_chat(&action, temp.path(), accepted, turns);
+        match evidence::resolve(&action, chat, &saved)? {
+            Resolution::Match(mapping) => evidence::retain(&store, reference, mapping, &resolved),
+            _ => Err("fixture mapping must match".into()),
+        }
+    };
 
+    retain(
+        matched(&action, "replay-7", root_event()),
+        json!([distractor, replay]),
+    )
+    .unwrap();
     // Acceptance is settled; the captured identity is exactly as it was.
     assert_eq!(outcome(&store, reference).unwrap()["status"], "accepted");
-    let recorded = store.lock_ref(reference).unwrap().record.actions[&req.key].clone();
-    assert_eq!(recorded.turn_id, action.turn_id);
-    assert_eq!(recorded.client_seq, 1);
-    assert!(recorded.terminal.is_none());
-
-    // The returned turn keeps its own ID and every field.
+    let accepted = store.lock_ref(reference).unwrap().record.actions[&req.key].clone();
+    assert_eq!(accepted.turn_id, action.turn_id);
+    assert_eq!(accepted.client_seq, 1);
+    assert!(accepted.terminal.is_none());
+    // The returned turn keeps its own ID and every field, beside the journal.
     let kept: Value =
         serde_json::from_slice(&fs::read(store.evidence_path(reference)).unwrap()).unwrap();
     assert_eq!(kept["replayTurn"], replay);
@@ -695,82 +737,124 @@ fn a_saved_mapping_is_identity_kept_beside_the_journal_and_never_a_result() {
     assert_eq!(kept["savedChat"]["identity"], "saved-identity");
     assert_eq!(kept["routeDigest"], action.route_digest);
 
-    // Replay state is not terminal evidence: nothing is collectable yet.
+    // Unconfirmed: the replay is an observation with its partial output.
     let unknown = result(&store, reference).unwrap();
     assert_eq!(unknown["status"], "unknown");
-    assert!(unknown["reason"].as_str().unwrap().contains("identified"));
+    assert_eq!(unknown["savedReplay"]["turn"], replay);
+    assert_eq!(unknown["savedReplay"]["terminalEvidence"], "unconfirmed");
+    assert_eq!(unknown["savedReplay"]["replayState"], "cancelled");
     let status = runtime::status(&store, reference).unwrap();
     assert_eq!(status["observation"]["state"], "unknown");
+    assert!(status["observation"]["terminalState"].is_null());
     assert_eq!(
         status["observation"]["acceptedTurn"]["replayTurnId"],
         "replay-7"
     );
     assert_eq!(
         status["observation"]["acceptedTurn"]["terminalEvidence"],
-        "not-qualified"
+        "unconfirmed"
     );
 
-    // The first relation stands; a different one is a conflict, not an update.
-    let again = |replay_id: &str| {
-        let saved = saved_chat(
-            &action,
-            temp.path(),
-            matched(
-                &action,
-                replay_id,
-                json!({"kind":"root-event","eventId":"event-7"}),
-            ),
-            json!([replayed(&action, replay_id)]),
-        );
-        let Resolution::Match(mapping) =
-            evidence::resolve(&action, "ahp-chat:/original", &saved).unwrap()
-        else {
-            panic!("fixture mapping must match")
-        };
-        evidence::retain(&store, reference, mapping, &resolved)
-    };
-    assert!(again("replay-7").is_ok());
-    assert!(again("replay-9").is_err());
-
+    // The relation never changes; a different one is a conflict.
+    assert!(
+        retain(
+            matched(&action, "replay-9", root_event()),
+            json!([replayed(&action, "replay-9", "complete")]),
+        )
+        .is_err()
+    );
     // Evidence that no longer belongs to this action is refused on use.
     let path = store.evidence_path(reference);
     let original = fs::read(&path).unwrap();
     let mut moved = kept.clone();
     moved["session"] = json!("ahp-session:/another");
     fs::write(&path, moved.to_string()).unwrap();
-    assert!(evidence::load(&store, reference, &recorded).is_err());
+    assert!(evidence::load(&store, reference, &accepted).is_err());
     assert_eq!(
-        result(&store, reference).unwrap()["reason"],
-        "No retained terminal result."
+        result(&store, reference).unwrap(),
+        json!({"status":"unknown","reason":"No retained terminal result."})
     );
     fs::write(&path, original).unwrap();
 
-    // The original direct terminal turn remains authoritative, in its shape.
-    commit_evidence(&store, reference, &terminal(&action)).unwrap();
-    let direct = result(&store, reference).unwrap();
-    assert_eq!(direct["status"], "terminal");
-    assert_eq!(direct["turn"]["id"], action.turn_id);
-    assert_eq!(direct["turnId"], action.turn_id);
-    assert!(direct.get("mapping").is_none());
+    // The host recorded the original accepted turn when it ended: complete,
+    // under the accepted ID. That is the result. The replay stays cancelled,
+    // separate and untouched, and the difference is explicit.
+    retain(
+        recorded(&action, "replay-7", root_event(), terminal(&action)),
+        json!([replay]),
+    )
+    .unwrap();
+    let collected = result(&store, reference).unwrap();
+    assert_eq!(collected["status"], "terminal");
+    assert_eq!(collected["turn"], terminal(&action));
+    assert_eq!(collected["turnId"], action.turn_id);
+    assert_eq!(
+        collected["evidence"]["source"],
+        "recorded-accepted-terminal"
+    );
+    assert_eq!(collected["evidence"]["replayTurnId"], "replay-7");
+    assert_eq!(collected["evidence"]["replayState"], "cancelled");
+    assert_eq!(collected["evidence"]["digest"], "a".repeat(64));
+    let kept: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(kept["replayTurn"], replay);
+    let status = runtime::status(&store, reference).unwrap();
+    assert_eq!(status["observation"]["state"], "terminal");
+    assert_eq!(status["observation"]["terminalState"], "complete");
+    // The journal's one terminal slot holds the accepted ID, as always.
+    assert_eq!(
+        store.lock_ref(reference).unwrap().record.actions[&req.key]
+            .terminal
+            .as_ref()
+            .unwrap()["id"],
+        action.turn_id
+    );
 }
 
 #[test]
-fn only_the_nominated_scope_and_a_coherent_mapping_resolve() {
+fn a_directly_retained_result_stays_first() {
+    let (temp, store, req) = setup();
+    let (owner, action) = sending(&store, &req, "ahp-chat:/original");
+    let reference = &owner.reference;
+    commit_evidence(&store, reference, &terminal(&action)).unwrap();
+    let direct = result(&store, reference).unwrap();
+    assert!(direct.get("evidence").is_none());
+
+    // A later host record that disagrees does not replace what was retained.
+    let mut later = terminal(&action);
+    later["state"] = json!("error");
+    let saved = saved_chat(
+        &action,
+        temp.path(),
+        recorded(&action, "replay-7", root_event(), later),
+        json!([replayed(&action, "replay-7", "error")]),
+    );
+    let Resolution::Match(mapping) =
+        evidence::resolve(&action, "ahp-chat:/original", &saved).unwrap()
+    else {
+        panic!("fixture mapping must match")
+    };
+    let resolved = binding::resolve(store.root(), &action.route).unwrap();
+    evidence::retain(&store, reference, mapping, &resolved).unwrap();
+    assert_eq!(result(&store, reference).unwrap(), direct);
+}
+
+#[test]
+fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     let (temp, store, req) = setup();
     let (_owner, action) = sending(&store, &req, "ahp-chat:/original");
     let chat = "ahp-chat:/original";
-    let root_event = json!({"kind":"root-event","eventId":"event-7"});
     let exact = saved_chat(
         &action,
         temp.path(),
-        matched(&action, "replay-7", root_event.clone()),
-        json!([replayed(&action, "replay-7")]),
+        recorded(&action, "replay-7", root_event(), terminal(&action)),
+        json!([replayed(&action, "replay-7", "complete")]),
     );
     assert!(matches!(
         evidence::resolve(&action, chat, &exact),
         Ok(Resolution::Match(_))
     ));
-    // Exact ID equality is the only direct mapping.
+    // Exact ID equality is the only direct mapping, and even then a replayed
+    // terminal state needs the host's evidence.
     let direct = saved_chat(
         &action,
         temp.path(),
@@ -781,13 +865,6 @@ fn only_the_nominated_scope_and_a_coherent_mapping_resolve() {
         evidence::resolve(&action, chat, &direct),
         Ok(Resolution::Match(_))
     ));
-    // The undefined terminal member rides along without being interpreted.
-    let mut with_terminal = exact.clone();
-    with_terminal["acceptedTurn"]["terminalEvidence"] = json!({"kind":"unconfirmed"});
-    assert!(matches!(
-        evidence::resolve(&action, chat, &with_terminal),
-        Ok(Resolution::Match(_))
-    ));
 
     // An identical prompt in the chat never stands in for a missing mapping.
     for status in ["unresolved", "ambiguous"] {
@@ -795,7 +872,7 @@ fn only_the_nominated_scope_and_a_coherent_mapping_resolve() {
             &action,
             temp.path(),
             json!({"version":1,"acceptedTurnId":action.turn_id,"status":status}),
-            json!([replayed(&action, "replay-7")]),
+            json!([replayed(&action, "replay-7", "complete")]),
         );
         assert!(!matches!(
             evidence::resolve(&action, chat, &saved),
@@ -881,7 +958,10 @@ fn only_the_nominated_scope_and_a_coherent_mapping_resolve() {
     );
     rejected(
         &|saved| {
-            saved["turns"] = json!([replayed(&action, "replay-7"), replayed(&action, "replay-7")])
+            saved["turns"] = json!([
+                replayed(&action, "replay-7", "complete"),
+                replayed(&action, "replay-7", "complete")
+            ])
         },
         "two returned turns",
     );
@@ -889,16 +969,169 @@ fn only_the_nominated_scope_and_a_coherent_mapping_resolve() {
         &|saved| saved["turns"][0]["message"]["text"] = json!("A different prompt"),
         "prompt safeguard",
     );
-    rejected(
-        &|saved| saved["turns"][0]["message"]["model"]["id"] = json!("another-model"),
-        "model safeguard",
-    );
     rejected(&|saved| saved["turns"] = Value::Null, "no history");
+
+    // Every match states its terminal evidence, in one of two closed forms.
+    rejected(
+        &|saved| {
+            saved["acceptedTurn"]
+                .as_object_mut()
+                .unwrap()
+                .remove("terminalEvidence");
+        },
+        "missing terminal evidence",
+    );
+    let mut replay_as_result = replayed(&action, "replay-7", "complete");
+    replay_as_result["providerOwned"] = Value::Null;
+    let mut active = terminal(&action);
+    active.as_object_mut().unwrap().remove("state");
+    let mut other_prompt = terminal(&action);
+    other_prompt["message"]["text"] = json!("A different prompt");
+    let mut other_model = terminal(&action);
+    other_model["message"]["model"]["id"] = json!("another-model");
+    for evidence in [
+        json!({"kind":"provider-event"}),
+        json!({"kind":"unconfirmed","turn":terminal(&action)}),
+        json!({"kind":"recorded-accepted-terminal","turn":terminal(&action)}),
+        json!({"kind":"recorded-accepted-terminal","digest":"","turn":terminal(&action)}),
+        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":terminal(&action),"replay":true}),
+        // The recorded turn is the original: it carries the accepted ID, is
+        // terminal, and is this action's exact prompt and model. A replayed
+        // turn offered in its place is not that.
+        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":replay_as_result}),
+        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":active}),
+        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":other_prompt}),
+        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":other_model}),
+        Value::Null,
+    ] {
+        rejected(
+            &|saved| saved["acceptedTurn"]["terminalEvidence"] = evidence.clone(),
+            "terminal evidence",
+        );
+    }
 
     // Nothing rejected above left evidence or changed the action.
     let reference = ActionRef::new(req.original.id().unwrap(), req.key.clone());
     assert!(!store.evidence_path(&reference).exists());
     assert_eq!(outcome(&store, &reference).unwrap()["status"], "uncertain");
+
+    // The host's comparison of a chat is used only as a complete, closed
+    // version 1 answer about the nominated chat.
+    let config = crate::assignment::profile::Config::from_route(action.route.clone()).unwrap();
+    let mut compared = exact.clone();
+    assert!(evidence::recovery_identity(&compared).is_err());
+    compared["recoveryIdentity"] = json!({"version":1,"digest":"durable-digest"});
+    assert_eq!(
+        evidence::recovery_identity(&compared).unwrap(),
+        "durable-digest"
+    );
+    assert!(
+        evidence::nominated(&compared, &action.session, chat, Some("fixture"), &config).is_ok()
+    );
+    assert!(
+        evidence::nominated(&compared, &action.session, "ahp-chat:/other", None, &config).is_err()
+    );
+    for identity in [
+        json!({"version":2,"digest":"durable-digest"}),
+        json!({"version":1,"digest":""}),
+        json!({"version":1}),
+        json!({"version":1,"digest":"durable-digest","turns":3}),
+        json!("durable-digest"),
+    ] {
+        compared["recoveryIdentity"] = identity;
+        assert!(evidence::recovery_identity(&compared).is_err());
+    }
+}
+
+#[test]
+fn a_new_empty_store_joins_on_first_use_and_a_populated_one_never_does() {
+    let (temp, store, req) = setup();
+    let control = temp.path().join("control");
+    let enrolled = enroll(
+        temp.path(),
+        &control,
+        &[store.root()],
+        None,
+        &source(&req),
+        &[],
+    )
+    .unwrap();
+    let opened = resume(temp.path(), &control, &enrolled);
+    assert_eq!(opened["revision"], 1);
+
+    // A populated store is never brought in by a caller's first use.
+    let (_other, populated, _) = setup();
+    assert!(admission::join(populated.root(), &control).is_err());
+    assert!(
+        admission::shared_runtime(populated.root())
+            .unwrap()
+            .is_none()
+    );
+
+    // An interrupted join leaves only this store refusing; members work.
+    let fresh = temp.path().join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    fs::copy(
+        store.root().join(".runtime-required.json"),
+        fresh.join(".runtime-required.json"),
+    )
+    .unwrap();
+    assert!(admission::shared_runtime(&fresh).is_err());
+    assert_eq!(
+        admission::enter(&fresh).err(),
+        Some(admission::Refusal::Unavailable)
+    );
+    assert!(admission::enter(store.root()).unwrap().is_some());
+
+    // The same first use completes it, additively, and advances the revision.
+    admission::join(&fresh, &control).unwrap();
+    let state = admission::run(AdmissionCommand::Status, &control).unwrap();
+    assert_eq!(state["revision"], 2);
+    assert_eq!(state["state"], "open");
+    assert_eq!(state["stores"].as_array().unwrap().len(), 2);
+    assert_eq!(state["runtime"]["generation"], 1);
+    assert_eq!(
+        admission::shared_runtime(&fresh)
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+    assert!(admission::enter(store.root()).unwrap().is_some());
+    // Repeating it, as every later prepare does, changes nothing.
+    admission::join(&fresh, &control).unwrap();
+    assert_eq!(
+        admission::run(AdmissionCommand::Status, &control).unwrap(),
+        state
+    );
+    // A store cannot be claimed by a second control.
+    let other_control = temp.path().join("other-control");
+    let (_third, unrelated, other_req) = setup();
+    enroll(
+        temp.path(),
+        &other_control,
+        &[unrelated.root()],
+        None,
+        &source(&other_req),
+        &[],
+    )
+    .unwrap();
+    assert!(admission::join(&fresh, &other_control).is_err());
+
+    // During a pause a new store still becomes a member, so its first start
+    // is refused like any member's. The join makes an earlier checkpoint
+    // stale instead of leaving the store outside it.
+    let paused = pause(temp.path(), &control, 2);
+    let late = temp.path().join("late");
+    admission::join(&late, &control).unwrap();
+    let state = admission::run(AdmissionCommand::Status, &control).unwrap();
+    assert_eq!(state["revision"], 4);
+    assert_eq!(state["state"], "paused");
+    assert_eq!(state["pause"], paused["pause"]);
+    assert_eq!(
+        admission::enter(&late).err(),
+        Some(admission::Refusal::Paused)
+    );
 }
 
 #[tokio::test]
@@ -931,7 +1164,9 @@ async fn recovery_takes_only_a_free_lease_for_accepted_unfinished_work() {
     let lifetime = store::open_lock(&store.owner_path(reference, "lock")).unwrap();
     lifetime.try_lock().unwrap();
     assert_eq!(
-        service::serve_recovered(&store, reference).await.unwrap()["service"],
+        service::serve_recovered(&store, &handoff(reference))
+            .await
+            .unwrap()["service"],
         "owner-alive"
     );
     assert_eq!(
@@ -943,7 +1178,9 @@ async fn recovery_takes_only_a_free_lease_for_accepted_unfinished_work() {
 
     // An uncertain send has no exact evidence here, because its bound runtime
     // cannot be reached. It stays uncertain, unserved and undispatchable.
-    let refused = service::serve_recovered(&store, reference).await.unwrap();
+    let refused = service::serve_recovered(&store, &handoff(reference))
+        .await
+        .unwrap();
     assert_eq!(refused["service"], "refused");
     assert_eq!(refused["outcome"], "host-unavailable");
     assert_eq!(fs::read(&journal).unwrap(), bytes.0);
@@ -955,7 +1192,9 @@ async fn recovery_takes_only_a_free_lease_for_accepted_unfinished_work() {
     assert!(status["owner"].get("service").is_none());
     // The lease was released: a later attempt can take it again.
     assert_eq!(
-        service::serve_recovered(&store, reference).await.unwrap()["service"],
+        service::serve_recovered(&store, &handoff(reference))
+            .await
+            .unwrap()["service"],
         "refused"
     );
 
@@ -966,7 +1205,7 @@ async fn recovery_takes_only_a_free_lease_for_accepted_unfinished_work() {
         .save(&store, &unsent.reference)
         .unwrap();
     let before = fs::read(journal.as_path()).unwrap();
-    let uncertain = service::serve_recovered(&store, &unsent.reference)
+    let uncertain = service::serve_recovered(&store, &handoff(&unsent.reference))
         .await
         .unwrap();
     assert_eq!(uncertain["outcome"], "uncertain");
@@ -984,7 +1223,7 @@ async fn recovery_takes_only_a_free_lease_for_accepted_unfinished_work() {
         .unwrap();
     let health = fs::read(store.owner_path(&unsent.reference, "json")).unwrap();
     assert_eq!(
-        service::serve_recovered(&store, &unsent.reference)
+        service::serve_recovered(&store, &handoff(&unsent.reference))
             .await
             .unwrap()["service"],
         "not-needed"
@@ -998,7 +1237,7 @@ async fn recovery_takes_only_a_free_lease_for_accepted_unfinished_work() {
     let (_other, unregistered, plain) = setup();
     let (stranded, _) = sending(&unregistered, &plain, "ahp-chat:/original");
     assert!(
-        service::serve_recovered(&unregistered, &stranded.reference)
+        service::serve_recovered(&unregistered, &handoff(&stranded.reference))
             .await
             .is_err()
     );

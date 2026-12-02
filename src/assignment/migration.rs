@@ -883,6 +883,50 @@ pub(crate) fn saved_history(chat: &Value) -> Result<SavedHistory> {
     })
 }
 
+/// A saved receipt pair as a shared-runtime checkpoint reads it.
+pub(crate) struct SavedPair {
+    pub config: PathBuf,
+    pub receipt: PathBuf,
+    pub session: String,
+    pub chat: String,
+    pub provider: Option<String>,
+    /// The pair's own configuration, which supplies its workspace.
+    pub route: Value,
+    pub receipt_sha256: String,
+    /// The saved attempt has no settled outcome.
+    pub unresolved: bool,
+    _gate: FileLease,
+}
+
+/// Validate one saved pair and hold its migration gate exclusively, so no
+/// saved operator can attach or submit while its chat is captured or
+/// compared. The config, receipt and their sidecars are only read.
+pub(crate) fn drained_pair(config: &Path, receipt: &Path) -> Result<SavedPair> {
+    let config = existing(config)?;
+    let receipt = existing(receipt)?;
+    let gate = lock(&sidecar(&receipt, ".migration-guard.lock"), true)?;
+    if sidecar(&receipt, ".lock").exists() {
+        return Err("saved receipt has an active operator");
+    }
+    let saved = read_json(&receipt)?;
+    let parsed = Config::read(&config, &saved)?;
+    let binding = Binding::read(&receipt, &saved)?;
+    Ok(SavedPair {
+        session: saved["session"]
+            .as_str()
+            .ok_or("missing session")?
+            .to_owned(),
+        chat: saved["chat"].as_str().ok_or("missing chat")?.to_owned(),
+        provider: binding.map(|b| b.provider).or(parsed.target.provider),
+        route: read_json(&config)?,
+        receipt_sha256: file_hash(&receipt)?.ok_or("receipt unavailable")?,
+        unresolved: saved["attempt"].is_object() && !super::settled(&saved["attempt"]),
+        config,
+        receipt,
+        _gate: gate,
+    })
+}
+
 /// A digest of the declared plugin manifest and required skill files of a
 /// captured route: the content a migration qualification pins. `None` when
 /// the route declares no plugin or its declared content is unavailable.

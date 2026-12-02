@@ -151,8 +151,12 @@ Existing validation artifacts already contain these scoped hashes; no receipt or
 old validation is rewritten to establish the comparison.
 
 This conservative check also refuses legitimate new same-chat turns that occurred
-since the last qualification. There is no fresh pre-restart capture operation for
-an active migration in this slice. A changed history therefore needs separate
+since the last qualification. This saved-receipt migration has no fresh
+pre-restart capture. Managed action stores do: a
+[shared runtime](shared-recovery.md#checkpoint-and-switch) takes a fresh
+checkpoint of current history before each switch, and can include saved pairs'
+chats in it. That checkpoint verifies history; it does not move a migrated
+pair's routing, which stays with `migration reconnect`. A changed history therefore needs separate
 review; reconnect leaves the entire old binding in place instead of treating a
 same-ID chat as proof of continuity. Offline original results remain available
 independently of that refusal. Per-field hashes identify differences without
@@ -170,8 +174,9 @@ the overlays. If the candidate has newer context, or the original host is no
 longer available, routing remains committed and rollback reports that continuity
 is unqualified. Post-use history reconciliation is deliberately not implemented.
 A rolled-back plan is closed and cannot be reapplied. A new reviewed migration
-would need a new source capture and plan; dynamic enrollment/chaining is outside
-this first slice.
+would need a new source capture and plan. Additive enrollment of action stores
+is a [shared runtime](shared-recovery.md#enrolling-stores-in-a-shared-runtime)
+operation, separate from these plans.
 
 Per-receipt reconnect refuses an active centrally migrated pair and points to
 central reconnect. `new-receipt` also refuses before creating a successor: same-chat

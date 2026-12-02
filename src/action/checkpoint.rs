@@ -2,28 +2,40 @@
 //! compare-and-swap that moves every enrolled store to a verified endpoint.
 //!
 //! A checkpoint is taken from the currently committed runtime under an explicit
-//! admission pause. It therefore includes work finished since the last one,
-//! new actions and new chats, and it is bound to the exact paused revision and
-//! generation it describes. A destination is compared with that checkpoint,
-//! never with an earlier generation's history.
+//! admission pause. It covers every chat the registered stores record, settled
+//! or not, plus any saved receipt pairs the coordinator names. It therefore
+//! includes work finished since the last checkpoint, new actions and new
+//! chats, and it is bound to the exact paused revision and generation it
+//! describes. A destination is compared with that checkpoint, never with an
+//! earlier generation's history.
+//!
+//! Both sides are read through the same passive surface: the host's
+//! `vscode/readSavedChat`, whose `recoveryIdentity` is the host's own complete
+//! comparison of one chat. Native does not hash live turns, compare live IDs
+//! with replayed ones, or normalize anything. A host that cannot produce the
+//! comparison cannot be a source or a destination.
 //!
 //! Rollback is not a separate path. It is the same switch pointed at a former
 //! endpoint, so it also needs a fresh checkpoint of the current source and a
-//! destination whose histories equal it. An old instance being reachable is
-//! not evidence that it holds the latest history.
+//! destination that equals it. An old instance being reachable is not evidence
+//! that it holds the latest history.
 //!
-//! Native only verifies that histories are equal. Moving history between hosts
-//! belongs to the host owner and is never attempted here.
+//! Native only verifies equality. Moving history between hosts belongs to the
+//! host owner and is never attempted here.
 use super::{
     admission::{self, Coordinated, Evidence},
     binding::Transport,
     migration::{self, Member},
     *,
 };
+use crate::assignment::{
+    migration::{SavedPair, drained_pair},
+    profile::Config,
+};
 use serde::{Deserialize, Serialize};
 
 const KIND: &str = "shared-runtime-checkpoint";
-const HISTORY_ALGORITHM: &str = "sha256-full-turns-json-v1";
+const COMPARISON: &str = "host-recovery-identity-v1";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,19 +45,18 @@ struct CheckpointRequest {
     // Exact reviewed uncertainties, in the migration guard's own form.
     #[serde(default)]
     retained_actions: Vec<Value>,
+    // Saved receipt pairs whose chats belong in this checkpoint.
     #[serde(default)]
-    omitted_chats: Vec<OmittedChat>,
-    #[serde(default)]
-    acknowledge_unknown_queue: bool,
+    pairs: Vec<PairRequest>,
 }
-/// A chat left out of history capture. Allowed only when every action that
-/// refers to it is settled, so its result no longer depends on the chat.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OmittedChat {
-    session: String,
-    chat: String,
-    reason: String,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PairRequest {
+    config: PathBuf,
+    receipt: PathBuf,
+    // Keeps a saved attempt with no settled outcome exactly as uncertain.
+    #[serde(default)]
+    retain_unresolved: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -60,21 +71,44 @@ struct SwitchRequest {
     purpose: Option<String>,
 }
 
-/// One saved chat the registered population refers to.
-struct Chat<'a> {
-    session: &'a str,
-    chat: &'a str,
-    /// An action on this chat, supplying the workspace and provider the chat
-    /// must still have when it is read.
-    witness: &'a ActionRecord,
-    actions: Vec<Value>,
-    /// Every action on this chat has a retained result or a closing refusal.
-    settled: bool,
+/// One saved chat a checkpoint covers, with the scope its read must have.
+struct Chat {
+    session: String,
+    chat: String,
+    provider: Option<String>,
+    /// Supplies the workspace this chat was captured with.
+    config: Config,
+    route: Value,
+    /// The registered actions and saved pairs that refer to this chat.
+    sources: Vec<Value>,
 }
 
-/// The chats of the guarded population, in the guard's deterministic order.
-fn chats(members: &[Member]) -> Vec<Chat<'_>> {
-    let mut chats: Vec<Chat<'_>> = Vec::new();
+/// Every chat the guarded stores record, settled or not, then the named
+/// pairs, in a deterministic order. A chat reached both ways appears once.
+fn population(members: &[Member], pairs: &[SavedPair]) -> Result<Vec<Chat>> {
+    let mut chats: Vec<Chat> = Vec::new();
+    let mut add = |session: &str,
+                   chat: &str,
+                   provider: Option<&str>,
+                   route: &Value,
+                   source: Value|
+     -> Result<()> {
+        match chats
+            .iter_mut()
+            .find(|known| known.session == session && known.chat == chat)
+        {
+            Some(known) => known.sources.push(source),
+            None => chats.push(Chat {
+                session: session.into(),
+                chat: chat.into(),
+                provider: provider.map(str::to_owned),
+                config: Config::from_route(route.clone()).map_err(str::to_owned)?,
+                route: route.clone(),
+                sources: vec![source],
+            }),
+        }
+        Ok(())
+    };
     for member in members {
         let Some(action) = &member.action else {
             continue;
@@ -82,66 +116,82 @@ fn chats(members: &[Member]) -> Vec<Chat<'_>> {
         let Some(chat) = action.progress.chat() else {
             continue;
         };
-        let entry = json!({"store":member.store,"action":member.reference,"turnId":action.turn_id});
-        match chats
-            .iter_mut()
-            .find(|known| known.session == action.session && known.chat == chat)
-        {
-            Some(known) => {
-                known.actions.push(entry);
-                known.settled &= member.terminal;
-            }
-            None => chats.push(Chat {
-                session: &action.session,
-                chat,
-                witness: action,
-                actions: vec![entry],
-                settled: member.terminal,
-            }),
-        }
+        add(
+            &action.session,
+            chat,
+            action.route["provider"].as_str(),
+            &action.route,
+            json!({"store":member.store,"action":member.reference,"turnId":action.turn_id}),
+        )?;
     }
-    chats
+    for pair in pairs {
+        add(
+            &pair.session,
+            &pair.chat,
+            pair.provider.as_deref(),
+            &pair.route,
+            json!({"config":pair.config,"receipt":pair.receipt}),
+        )?;
+    }
+    Ok(chats)
 }
 
-/// One chat's exact saved history through `observer`, or why it could not be
-/// read. `ready` means idle with no queued work; an unreported queue counts
-/// only when that uncertainty was explicitly acknowledged.
-async fn read_history(
-    observer: &mut Ahp,
-    chat: &Chat<'_>,
-    acknowledge_unknown_queue: bool,
-) -> Value {
-    let read = match observer.history(chat.witness, chat.chat).await {
-        Ok(state) => crate::assignment::migration::saved_history(&state).map_err(str::to_owned),
-        Err(error) => Err(error),
-    };
-    match read {
-        Ok(history) => {
-            json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"active":history.active,"queuedMessages":history.queued,"historySha256":history.sha256,"historyFieldsSha256":history.fields,"historyTurnCount":history.turns,"ready":!history.active && history.queued.is_none_or(|queued| queued == 0) && (history.queued.is_some() || acknowledge_unknown_queue)})
+/// The host's complete comparison of one chat, after checking the read is of
+/// the nominated chat.
+async fn identity(observer: &mut Ahp, chat: &Chat) -> Result<(String, Option<usize>)> {
+    if !observer.compares_recovery() {
+        return Err("the runtime does not advertise a complete recovery comparison".into());
+    }
+    let saved = observer.saved_chat(&chat.session, &chat.chat).await?;
+    evidence::nominated(
+        &saved,
+        &chat.session,
+        &chat.chat,
+        chat.provider.as_deref(),
+        &chat.config,
+    )?;
+    let digest = evidence::recovery_identity(&saved)?.to_owned();
+    Ok((digest, saved["turns"].as_array().map(Vec::len)))
+}
+
+/// One chat's checkpoint entry as read through `observer`, or why it could
+/// not be read. An entry without the host's comparison is never ready.
+async fn read_chat(observer: &mut Ahp, chat: &Chat) -> Value {
+    match identity(observer, chat).await {
+        Ok((digest, turns)) => {
+            json!({"session":chat.session,"chat":chat.chat,"sources":chat.sources,"recoveryIdentity":{"version":1,"digest":digest},"turnCount":turns,"ready":true})
         }
         Err(diagnostic) => {
-            json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"ready":false,"diagnostic":diagnostic})
+            json!({"session":chat.session,"chat":chat.chat,"sources":chat.sources,"ready":false,"diagnostic":diagnostic})
         }
     }
 }
 
-/// The names of history fields whose digests differ between two reads.
-fn difference_fields(a: &Value, b: &Value) -> Vec<String> {
-    let keys: BTreeSet<&String> = a
-        .as_object()
-        .into_iter()
-        .flat_map(|fields| fields.keys())
-        .chain(b.as_object().into_iter().flat_map(|fields| fields.keys()))
-        .collect();
-    keys.into_iter()
-        .filter(|key| a[key.as_str()] != b[key.as_str()])
-        .cloned()
+/// Hold every named pair's gate and report the ones that are not drained.
+fn drained_pairs(requests: &[PairRequest], blockers: &mut Vec<Value>) -> Result<Vec<SavedPair>> {
+    let mut pairs = Vec::new();
+    for request in requests {
+        let pair = drained_pair(&request.config, &request.receipt).map_err(str::to_owned)?;
+        if pair.unresolved && !request.retain_unresolved {
+            blockers.push(json!({"reason":"saved-receipt-unresolved","receipt":pair.receipt}));
+        }
+        pairs.push(pair);
+    }
+    Ok(pairs)
+}
+
+fn pair_records(requests: &[PairRequest], pairs: &[SavedPair]) -> Vec<Value> {
+    requests
+        .iter()
+        .zip(pairs)
+        .map(|(request, pair)| json!({"config":pair.config,"receipt":pair.receipt,"receiptSha256":pair.receipt_sha256,"retainUnresolved":request.retain_unresolved}))
         .collect()
 }
 
-/// Capture the current registered population and the saved histories it
-/// refers to. Nothing is written unless the population is drained: no live
-/// owner, no unreviewed unresolved action, and no active or queued chat.
+/// Capture the current registered population and the host's comparison of
+/// every chat it refers to. Nothing is written unless the population is
+/// drained: no live owner, no unreviewed unresolved action, no saved operator,
+/// and a complete comparison for every chat.
 pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     let mut request: CheckpointRequest = read(request)?;
     if request.version != 1 {
@@ -151,46 +201,22 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     migration::canonical_retained(&mut request.retained_actions)?;
     let guard = migration_guard(scope.stores(), &request.retained_actions)?;
     let records = migration::record_digests(scope.stores())?;
-    let population = chats(&guard.members);
-    for omitted in &request.omitted_chats {
-        if omitted.reason.trim().is_empty()
-            || !population.iter().any(|known| {
-                known.session == omitted.session && known.chat == omitted.chat && known.settled
-            })
-        {
-            return Err(
-                "an omitted chat must be recorded, fully settled, and carry a reason".into(),
-            );
-        }
-    }
-    let included: Vec<&Chat<'_>> = population
-        .iter()
-        .filter(|known| {
-            !request
-                .omitted_chats
-                .iter()
-                .any(|omitted| known.session == omitted.session && known.chat == omitted.chat)
-        })
-        .collect();
-    let mut histories = Vec::new();
-    if let Some(first) = included.first() {
-        // The committed generation, and nothing discovered in its place.
-        let mut observer = Ahp::connect(
-            first.witness,
-            Role::Observer,
-            scope.runtime().transport.clone(),
-        )
-        .await
-        .map_err(|_| "the committed runtime is unavailable; no other instance was tried")?;
-        for chat in &included {
-            histories
-                .push(read_history(&mut observer, chat, request.acknowledge_unknown_queue).await);
-        }
-    }
     let mut blockers = guard.blockers.clone();
-    for history in &histories {
-        if history["ready"] != true {
-            blockers.push(json!({"reason":"chat-not-drained","session":history["session"],"chat":history["chat"],"active":history["active"],"queuedMessages":history["queuedMessages"],"diagnostic":history["diagnostic"]}));
+    let pairs = drained_pairs(&request.pairs, &mut blockers)?;
+    let chats = population(&guard.members, &pairs)?;
+    let mut entries = Vec::new();
+    if let Some(first) = chats.first() {
+        // The committed generation, and nothing discovered in its place.
+        let mut observer = Ahp::observer(&first.route, scope.runtime().transport.clone())
+            .await
+            .map_err(|_| "the committed runtime is unavailable; no other instance was tried")?;
+        for chat in &chats {
+            entries.push(read_chat(&mut observer, chat).await);
+        }
+    }
+    for entry in &entries {
+        if entry["ready"] != true {
+            blockers.push(json!({"reason":"chat-comparison-unavailable","session":entry["session"],"chat":entry["chat"],"diagnostic":entry["diagnostic"]}));
         }
     }
     if migration::record_digests(scope.stores())? != records {
@@ -212,10 +238,9 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
             "stores":scope.stores(),
             "inventory":guard.inventory,
             "retainedActions":request.retained_actions,
-            "omittedChats":request.omitted_chats,
-            "acknowledgeUnknownQueue":request.acknowledge_unknown_queue,
-            "chats":histories,
-            "historyAlgorithm":HISTORY_ALGORITHM,
+            "pairs":pair_records(&request.pairs, &pairs),
+            "chats":entries,
+            "comparison":COMPARISON,
             // The record that established this generation. Each switch names
             // the checkpoint it used, so earlier evidence stays reachable.
             "previous":scope.runtime().evidence,
@@ -224,7 +249,7 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
         }),
     )?;
     Ok(
-        json!({"ready":true,"checkpoint":checkpoint,"generation":generation,"revision":scope.revision(),"chats":histories.len(),"blockers":[]}),
+        json!({"ready":true,"checkpoint":checkpoint,"generation":generation,"revision":scope.revision(),"chats":entries.len(),"blockers":[]}),
     )
 }
 
@@ -251,10 +276,10 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
     }
     let checkpoint = admission::read_evidence(scope.control(), &request.checkpoint, "checkpoint")?;
     // Only a checkpoint of exactly this paused state describes the current
-    // source. Any resume, enrollment or earlier switch makes it stale.
+    // source. Any resume, enrollment, join or earlier switch makes it stale.
     if checkpoint["version"] != 1
         || checkpoint["kind"] != KIND
-        || checkpoint["historyAlgorithm"] != HISTORY_ALGORITHM
+        || checkpoint["comparison"] != COMPARISON
         || checkpoint["scopeId"] != scope.scope_id()
         || checkpoint["revision"] != scope.revision()
         || checkpoint["pauseId"] != scope.pause_id()
@@ -267,61 +292,57 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
                 .into(),
         );
     }
+    let stale =
+        || String::from("registered work changed after the checkpoint; capture a fresh checkpoint");
     let retained: Vec<Value> = serde_json::from_value(checkpoint["retainedActions"].clone())
         .map_err(|_| "invalid checkpoint")?;
     let guard = migration_guard(scope.stores(), &retained)?;
     if !guard.blockers.is_empty() || guard.inventory != checkpoint["inventory"] {
-        return Err(
-            "registered work changed after the checkpoint; capture a fresh checkpoint".into(),
-        );
+        return Err(stale());
     }
     let records = migration::record_digests(scope.stores())?;
-    let population = chats(&guard.members);
-    let expected = checkpoint["chats"].as_array().ok_or("invalid checkpoint")?;
-    let acknowledge = checkpoint["acknowledgeUnknownQueue"] == true;
-    let mut observer = None;
-    let mut checks = Vec::new();
-    for saved in expected {
-        let Some(chat) = population
-            .iter()
-            .find(|known| saved["session"] == known.session && saved["chat"] == known.chat)
-        else {
-            return Err(
-                "the checkpoint names a chat the registered stores no longer record".into(),
-            );
-        };
-        if observer.is_none() {
-            observer = Some(
-                Ahp::connect(chat.witness, Role::Observer, request.destination.clone())
-                    .await
-                    .map_err(|_| "the destination runtime is unavailable")?,
-            );
-        }
-        let Some(reader) = observer.as_mut() else {
-            return Err("the destination runtime is unavailable".into());
-        };
-        let mut check = read_history(reader, chat, acknowledge).await;
-        let same = check["historySha256"].is_string()
-            && check["historySha256"] == saved["historySha256"]
-            && check["historyTurnCount"] == saved["historyTurnCount"];
-        check["historyMatchesCheckpoint"] = json!(same);
-        check["historyDifferenceFields"] = json!(difference_fields(
-            &saved["historyFieldsSha256"],
-            &check["historyFieldsSha256"]
-        ));
-        if !same {
-            check["ready"] = json!(false);
-        }
-        checks.push(check);
+    let requests: Vec<PairRequest> =
+        serde_json::from_value(json!(checkpoint["pairs"].as_array().into_iter().flatten().map(|pair| json!({"config":pair["config"],"receipt":pair["receipt"],"retainUnresolved":pair["retainUnresolved"]})).collect::<Vec<_>>()))
+            .map_err(|_| "invalid checkpoint")?;
+    let mut blockers = Vec::new();
+    let pairs = drained_pairs(&requests, &mut blockers)?;
+    if !blockers.is_empty() || json!(pair_records(&requests, &pairs)) != checkpoint["pairs"] {
+        return Err(stale());
     }
-    if expected.is_empty() {
+    let chats = population(&guard.members, &pairs)?;
+    let expected = checkpoint["chats"].as_array().ok_or("invalid checkpoint")?;
+    if expected.len() != chats.len() {
+        return Err(stale());
+    }
+    let mut checks = Vec::new();
+    match chats.first() {
+        Some(first) => {
+            let mut observer = Ahp::observer(&first.route, request.destination.clone())
+                .await
+                .map_err(|_| "the destination runtime is unavailable")?;
+            for (saved, chat) in expected.iter().zip(&chats) {
+                if saved["session"] != chat.session || saved["chat"] != chat.chat {
+                    return Err(stale());
+                }
+                let mut check = read_chat(&mut observer, chat).await;
+                // Equal digests from the host's own comparison, and nothing
+                // weaker: no turn count, text or ordering stands in for it.
+                let same = check["recoveryIdentity"]["digest"].is_string()
+                    && check["recoveryIdentity"] == saved["recoveryIdentity"];
+                check["matchesCheckpoint"] = json!(same);
+                if !same {
+                    check["ready"] = json!(false);
+                }
+                checks.push(check);
+            }
+        }
         // No chat can vouch for an empty population's destination. It must at
         // least be the exact instance named, reachable and authenticated.
-        drop(
+        None => drop(
             Ahp::socket(&request.destination)
                 .await
                 .map_err(|_| "the destination runtime is unavailable")?,
-        );
+        ),
     }
     if migration::record_digests(scope.stores())? != records {
         return Err("a registered journal changed during verification".into());
@@ -344,6 +365,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
             "previous":runtime.evidence,
             "checks":checks,
             "inventory":guard.inventory,
+            "comparison":COMPARISON,
             "historyTransfer":"not-performed-by-native",
             "remoteWritersFrozen":false,
             "legacyProcessesRespectGate":false,

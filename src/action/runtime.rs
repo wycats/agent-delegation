@@ -19,17 +19,27 @@ use tokio::{
 pub(super) struct ServiceRecord {
     /// Counts service owners after the original: the first recovery is 1.
     pub generation: u64,
-    /// This service's own action sequence on the original client identity.
-    /// The journal's original dispatch sequence is never reused or changed.
+    /// The last action sequence this service reserved on the original client
+    /// identity. It is saved here before anything is published with it, so a
+    /// later generation never reuses one. The journal's original dispatch
+    /// sequence is never reused or changed.
     pub client_seq: u64,
     pub started_at: String,
+    /// Set once the service is connected and its plugin, if any, is loaded
+    /// under this generation's nonce. A reserved generation that never became
+    /// ready served nothing.
+    #[serde(default)]
+    pub ready_at: Option<String>,
     pub plugin_baseline: PluginBaseline,
 }
-/// Whether the original owner recorded plugin content to compare against.
+/// What the served plugin content was compared against.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum PluginBaseline {
+    /// Equal to the digest the original owner recorded when it began serving.
     Original,
+    /// The original owner recorded nothing. The coordinator acknowledged
+    /// that explicitly; the content is served unverified and reported so.
     Unrecorded,
     NotRequired,
 }
@@ -48,9 +58,15 @@ pub(super) enum RecoveryOutcome {
     Uncertain,
     /// The accepted turn is not visible by its exact ID on the bound runtime.
     TurnUnobserved,
+    /// The turn is no longer running and the host recorded no terminal
+    /// evidence for it. There is nothing to serve and no result to retain.
+    TerminalUnconfirmed,
     UnrelatedActiveClient,
     SkillBindingChanged,
+    ApprovalPolicyChanged,
     PluginContentChanged,
+    /// No recorded content to compare with, and no explicit acknowledgement.
+    PluginContentUnrecorded,
     SkillsUnavailable,
     BindingUnavailable,
     HostUnavailable,
@@ -115,32 +131,49 @@ impl Health {
             .as_ref()
             .map(|service| (service.generation, service.client_seq))
     }
-    /// This process now serves the action in place of an owner that is gone.
-    /// Counters continue; the dead process's live flags do not.
-    pub(super) fn begin_service(
+    /// Record a service generation and the sequence it is about to use. The
+    /// caller saves this before publishing anything under either.
+    pub(super) fn reserve_service(
         &mut self,
-        service: ServiceRecord,
-        backend: &Ahp,
-        binding_generation: Option<u64>,
+        generation: u64,
+        client_seq: u64,
+        plugin_baseline: PluginBaseline,
     ) {
-        self.pid = std::process::id();
+        let continuing = self
+            .service
+            .take()
+            .filter(|service| service.generation == generation);
+        if continuing.is_none() {
+            // This process takes over from an owner that is gone. Counters
+            // continue; the dead process's live flags do not.
+            self.pid = std::process::id();
+            self.earlier_resource_reads = self.resource_reads;
+            self.disconnected("Service recovery is restoring the original session.");
+        }
+        self.service = Some(ServiceRecord {
+            generation,
+            client_seq,
+            started_at: continuing
+                .as_ref()
+                .map(|service| service.started_at.clone())
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+            ready_at: continuing.and_then(|service| service.ready_at),
+            plugin_baseline,
+        });
+    }
+    /// The reserved generation is connected and serving.
+    pub(super) fn service_ready(&mut self, backend: &Ahp, binding_generation: Option<u64>) {
+        let now = chrono::Utc::now().to_rfc3339();
         self.connected = backend.is_connected();
         self.skills = backend.has_skills();
-        self.observed = false;
-        self.pending_approvals = None;
-        self.input_needed = None;
         self.detail = None;
-        self.earlier_resource_reads = self.resource_reads;
         self.binding_generation = binding_generation;
         self.recovery = Some(RecoveryAttempt {
-            at: service.started_at.clone(),
+            at: now.clone(),
             outcome: RecoveryOutcome::Restored,
         });
-        self.service = Some(service);
-    }
-    pub(super) fn note_service_sequence(&mut self, sequence: u64) {
         if let Some(service) = &mut self.service {
-            service.client_seq = sequence;
+            service.ready_at = Some(now);
         }
     }
     pub(super) fn note_recovery(&mut self, outcome: RecoveryOutcome) {
@@ -585,18 +618,18 @@ pub(super) async fn serve(
                 }
             }
             // The original owner never republishes its plugin. Restoring it
-            // is exactly what a service lease is for.
+            // is exactly what a service lease is for, and each publication
+            // uses a sequence made durable first.
             if let Authority::Service(lease) = &mut authority
                 && backend.needs_customizations()
             {
-                if backend
-                    .restore_customizations(&action, lease)
-                    .await
-                    .is_err()
-                {
+                let restored = match lease.reserve(store, reference, health, &action) {
+                    Ok(reserved) => backend.restore_customizations(&action, reserved).await,
+                    Err(error) => Err(error),
+                };
+                if restored.is_err() {
                     health.detail = Some("Required skills could not be restored on the original session; exact-turn observation continues.".into());
                 }
-                health.note_service_sequence(lease.sequence());
             }
         }
         match backend.observe(&action, chat).await {
@@ -606,15 +639,32 @@ pub(super) async fn serve(
                 health.observed = turn.is_some();
                 health.detail = backend.skill_readiness_detail().map(str::to_owned);
                 if let Some(turn) = turn {
-                    match commit_evidence(store, reference, &turn)
+                    let trust = backend.trust();
+                    match commit_observed(store, reference, &turn, trust)
                         .and_then(|()| health.observe_turn(&turn, chrono::Utc::now().to_rfc3339()))
                     {
-                        Ok(())
-                            if matches!(
-                                turn["state"].as_str(),
-                                Some("complete" | "error" | "cancelled")
-                            ) =>
-                        {
+                        Ok(()) if terminal_state(&turn) => {
+                            if trust == Trust::Identity {
+                                // This process did not watch the turn run on
+                                // this instance, so its terminal state may be
+                                // a replay's projection. Only the host's
+                                // recorded evidence can end this service with
+                                // a result.
+                                let recorded = match binding::resolve(store.root(), &action.route) {
+                                    Ok(resolved) => {
+                                        evidence::lookup(
+                                            store, reference, &action, chat, backend, &resolved,
+                                        )
+                                        .await
+                                    }
+                                    Err(_) => None,
+                                };
+                                if recorded != Some("recorded-terminal") {
+                                    health.disconnected("The original turn is no longer running on this runtime and the host recorded no terminal evidence for it; nothing remains to serve.");
+                                    let _ = health.save(store, reference);
+                                    return super::outcome(store, reference);
+                                }
+                            }
                             continue;
                         }
                         Ok(()) => (),
@@ -743,7 +793,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
     // there is something to report, so earlier status shapes are unchanged.
     if let Some(health) = &health {
         if let Some(service) = &health.service {
-            status["owner"]["service"] = json!({"generation":service.generation,"startedAt":service.started_at,"pluginBaseline":service.plugin_baseline});
+            status["owner"]["service"] = json!({"generation":service.generation,"startedAt":service.started_at,"readyAt":service.ready_at,"pluginBaseline":service.plugin_baseline});
         }
         if let Some(recovery) = &health.recovery {
             status["owner"]["recovery"] = json!(recovery);
