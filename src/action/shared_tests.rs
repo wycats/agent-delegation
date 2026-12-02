@@ -12,7 +12,6 @@ use std::fs;
 fn handoff(reference: &ActionRef) -> service::Handoff {
     service::Handoff {
         action: reference.clone(),
-        acknowledge_unrecorded_plugin_content: false,
     }
 }
 
@@ -469,6 +468,23 @@ fn old_references_and_future_routes_share_one_committed_generation() {
         Some(2)
     );
 
+    // The record that justified this generation is part of the binding. With
+    // it altered or gone the binding is unavailable, not the captured editor.
+    let evidence = control.join(committed["runtime"]["evidence"]["file"].as_str().unwrap());
+    let recorded = fs::read(&evidence).unwrap();
+    fs::write(&evidence, "{}").unwrap();
+    assert!(binding::resolve(store.root(), &old.route).is_err());
+    assert!(admission::shared_runtime(store.root()).is_err());
+    fs::remove_file(&evidence).unwrap();
+    assert!(binding::resolve(store.root(), &fresh.route).is_err());
+    fs::write(&evidence, recorded).unwrap();
+    assert_eq!(
+        binding::resolve(store.root(), &old.route)
+            .unwrap()
+            .generation,
+        Some(2)
+    );
+
     // A damaged binding is unavailable storage: no captured instance is used,
     // and a new start fails without occupying its address.
     let state_path = control.join("control.json");
@@ -598,6 +614,9 @@ async fn a_checkpoint_describes_one_paused_generation_and_nothing_older() {
     assert_eq!(saved["revision"], 0);
     assert_eq!(saved["remoteWritersFrozen"], false);
     assert_eq!(saved["comparison"], "host-recovery-identity-v1");
+    // Drained journals are not a claim about the host's live activity.
+    assert_eq!(saved["remoteActivity"]["observed"], false);
+    assert_eq!(first["remoteActivity"]["observed"], false);
 
     // A live owner means the population is not drained; nothing is written.
     let neon = ActionRef::new(req.original.id().unwrap(), "neon".into());
@@ -670,8 +689,9 @@ fn replayed(action: &ActionRecord, id: &str, state: &str) -> Value {
     turn
 }
 
-fn root_event() -> Value {
-    json!({"kind":"root-event","eventId":"event-7"})
+/// The persisted user event a returned root turn carries as its public ID.
+fn root_event(replay: &str) -> Value {
+    json!({"kind":"root-event","eventId":replay})
 }
 
 #[test]
@@ -718,7 +738,7 @@ fn a_saved_match_is_identity_and_only_recorded_evidence_is_a_result() {
     };
 
     retain(
-        matched(&action, "replay-7", root_event()),
+        matched(&action, "replay-7", root_event("replay-7")),
         json!([distractor, replay]),
     )
     .unwrap();
@@ -758,7 +778,7 @@ fn a_saved_match_is_identity_and_only_recorded_evidence_is_a_result() {
     // The relation never changes; a different one is a conflict.
     assert!(
         retain(
-            matched(&action, "replay-9", root_event()),
+            matched(&action, "replay-9", root_event("replay-9")),
             json!([replayed(&action, "replay-9", "complete")]),
         )
         .is_err()
@@ -780,7 +800,12 @@ fn a_saved_match_is_identity_and_only_recorded_evidence_is_a_result() {
     // under the accepted ID. That is the result. The replay stays cancelled,
     // separate and untouched, and the difference is explicit.
     retain(
-        recorded(&action, "replay-7", root_event(), terminal(&action)),
+        recorded(
+            &action,
+            "replay-7",
+            root_event("replay-7"),
+            terminal(&action),
+        ),
         json!([replay]),
     )
     .unwrap();
@@ -825,7 +850,7 @@ fn a_directly_retained_result_stays_first() {
     let saved = saved_chat(
         &action,
         temp.path(),
-        recorded(&action, "replay-7", root_event(), later),
+        recorded(&action, "replay-7", root_event("replay-7"), later),
         json!([replayed(&action, "replay-7", "error")]),
     );
     let Resolution::Match(mapping) =
@@ -846,7 +871,12 @@ fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     let exact = saved_chat(
         &action,
         temp.path(),
-        recorded(&action, "replay-7", root_event(), terminal(&action)),
+        recorded(
+            &action,
+            "replay-7",
+            root_event("replay-7"),
+            terminal(&action),
+        ),
         json!([replayed(&action, "replay-7", "complete")]),
     );
     assert!(matches!(
@@ -930,7 +960,9 @@ fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     for provenance in [
         json!({"kind":"root-event"}),
         json!({"kind":"root-event","eventId":""}),
-        json!({"kind":"root-event","eventId":"event-7","ordinal":4}),
+        json!({"kind":"root-event","eventId":"replay-7","ordinal":4}),
+        // The event must be the one the returned turn carries.
+        json!({"kind":"root-event","eventId":"another-event"}),
         json!({"kind":"prompt-equality"}),
         // A direct claim for a different public ID contradicts itself.
         json!({"kind":"direct"}),
@@ -950,8 +982,18 @@ fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
             saved["acceptedTurn"]["replayTurnId"] = json!(action.turn_id);
             saved["turns"] = json!([terminal(&action)]);
         },
-        "an event mapping for the accepted ID itself",
+        "an event relation naming a turn other than the one returned",
     );
+    // The host may hold a real event relation whose ID coincides with the
+    // accepted ID. That is the host's relation to state, not a contradiction.
+    let mut coinciding = exact.clone();
+    coinciding["acceptedTurn"]["replayTurnId"] = json!(action.turn_id);
+    coinciding["acceptedTurn"]["provenance"] = root_event(&action.turn_id);
+    coinciding["turns"] = json!([terminal(&action)]);
+    assert!(matches!(
+        evidence::resolve(&action, chat, &coinciding),
+        Ok(Resolution::Match(_))
+    ));
     rejected(
         &|saved| saved["acceptedTurn"]["replayTurnId"] = json!("absent"),
         "no returned turn",
@@ -989,19 +1031,23 @@ fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     other_prompt["message"]["text"] = json!("A different prompt");
     let mut other_model = terminal(&action);
     other_model["message"]["model"]["id"] = json!("another-model");
+    let digest = "a".repeat(64);
     for evidence in [
         json!({"kind":"provider-event"}),
         json!({"kind":"unconfirmed","turn":terminal(&action)}),
         json!({"kind":"recorded-accepted-terminal","turn":terminal(&action)}),
+        // The fingerprint is opaque, but it has a SHA-256 fingerprint's form.
         json!({"kind":"recorded-accepted-terminal","digest":"","turn":terminal(&action)}),
-        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":terminal(&action),"replay":true}),
+        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":terminal(&action)}),
+        json!({"kind":"recorded-accepted-terminal","digest":"z".repeat(64),"turn":terminal(&action)}),
+        json!({"kind":"recorded-accepted-terminal","digest":digest,"turn":terminal(&action),"replay":true}),
         // The recorded turn is the original: it carries the accepted ID, is
         // terminal, and is this action's exact prompt and model. A replayed
         // turn offered in its place is not that.
-        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":replay_as_result}),
-        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":active}),
-        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":other_prompt}),
-        json!({"kind":"recorded-accepted-terminal","digest":"a","turn":other_model}),
+        json!({"kind":"recorded-accepted-terminal","digest":digest,"turn":replay_as_result}),
+        json!({"kind":"recorded-accepted-terminal","digest":digest,"turn":active}),
+        json!({"kind":"recorded-accepted-terminal","digest":digest,"turn":other_prompt}),
+        json!({"kind":"recorded-accepted-terminal","digest":digest,"turn":other_model}),
         Value::Null,
     ] {
         rejected(

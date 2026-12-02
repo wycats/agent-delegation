@@ -110,22 +110,29 @@ pub(super) fn recovery_identity(saved: &Value) -> Result<&str> {
     text(&identity["digest"])
 }
 
-/// Provenance for an action recorded on its own session's root chat. `direct`
-/// says whether the returned turn carries the accepted ID itself.
-fn provenance(value: &Value, direct: bool) -> Result<()> {
+/// Provenance for an action recorded on its own session's root chat, checked
+/// against the returned turn it names. It returns whether the mapping is the
+/// accepted ID itself.
+fn provenance(value: &Value, replay: &str, accepted: &str) -> Result<bool> {
     match value["kind"].as_str() {
+        // Direct is exact ID equality and nothing else.
         Some("direct") => {
             closed(value, &["kind"])?;
-            if !direct {
+            if replay != accepted {
                 return Err("direct provenance requires the accepted ID itself".into());
             }
+            Ok(true)
         }
+        // A root event names the persisted user event the accepted turn
+        // mapped to, and this producer's returned root turn carries that
+        // event's ID. The IDs may also coincide with the accepted ID; that
+        // does not make the relation any less the host's.
         Some("root-event") => {
             closed(value, &["kind", "eventId"])?;
-            text(&value["eventId"])?;
-            if direct {
-                return Err("an event mapping was returned for the accepted ID itself".into());
+            if text(&value["eventId"])? != replay {
+                return Err("root-event provenance names a different returned turn".into());
             }
+            Ok(false)
         }
         Some("child-event") => {
             closed(value, &["kind", "eventId", "parentChat", "spawnToolCallId"])?;
@@ -135,13 +142,10 @@ fn provenance(value: &Value, direct: bool) -> Result<()> {
             // A managed action is recorded on the root chat its own session
             // created. It has no recorded parent or spawn relation to check a
             // child mapping against, so a child mapping is never its scope.
-            return Err(
-                "a child relation was returned for an action recorded on a root chat".into(),
-            );
+            Err("a child relation was returned for an action recorded on a root chat".into())
         }
-        _ => return Err("unsupported accepted-turn provenance".into()),
+        _ => Err("unsupported accepted-turn provenance".into()),
     }
-    Ok(())
 }
 
 /// The host's statement of how the accepted turn ended, if it recorded one.
@@ -155,9 +159,13 @@ fn recorded_terminal(action: &ActionRecord, evidence: &Value) -> Result<Option<V
         }
         Some("recorded-accepted-terminal") => {
             closed(evidence, &["kind", "digest", "turn"])?;
-            // Opaque: it identifies the host's stored evidence. Reserializing
+            // A SHA-256 fingerprint of the host's stored evidence. It is
+            // opaque: its form is checked and it is kept, but reserializing
             // the turn is not expected to reproduce it.
-            text(&evidence["digest"])?;
+            let digest = text(&evidence["digest"])?;
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("recorded terminal evidence has no SHA-256 fingerprint".into());
+            }
             if !verify_evidence(action, &evidence["turn"])? {
                 return Err("recorded terminal evidence is not a terminal turn".into());
             }
@@ -211,8 +219,7 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
                 ],
             )?;
             let replay = text(&accepted["replayTurnId"])?;
-            let direct = replay == action.turn_id;
-            provenance(&accepted["provenance"], direct)?;
+            let direct = provenance(&accepted["provenance"], replay, &action.turn_id)?;
             let mut matching = turns.iter().filter(|turn| turn["id"] == replay);
             let (Some(turn), None) = (matching.next(), matching.next()) else {
                 return Err("a match must identify exactly one returned turn".into());

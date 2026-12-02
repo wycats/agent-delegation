@@ -814,55 +814,23 @@ async fn check_pair(pair: &Pair, candidate: &Candidate, instance: &str) -> Resul
             return Err("candidate chat reports different model or reasoning");
         }
     }
-    let SavedHistory {
-        active,
-        queued,
-        sha256: history_hash,
-        fields: history_fields,
-        turns,
-    } = saved_history(&chat)?;
-    let unresolved = receipt["attempt"].is_object() && !super::settled(&receipt["attempt"]);
-    let ready = !active
-        && queued.is_none_or(|n| n == 0)
-        && (queued.is_some() || pair.input.acknowledge_unknown_queue)
-        && (!unresolved || pair.input.retain_unresolved);
-    Ok(
-        json!({"config":pair.input.config,"receipt":pair.input.receipt,"provider":provider,"session":receipt["session"],"chat":receipt["chat"],"model":config.target.model.selection(),"sessionPolicy":session_policy,"active":active,"queuedMessages":queued,"queueUnknownAcknowledged":pair.input.acknowledge_unknown_queue,"receiptOutcome":receipt["attempt"]["outcome"],"retainedUnresolved":unresolved && pair.input.retain_unresolved,"skills":"configured-content-available","skillLoadsVerified":false,"historySha256":history_hash,"historyFieldsSha256":history_fields,"historyTurnCount":turns,"ready":ready}),
-    )
-}
-
-/// Exact saved-history evidence for one chat state.
-pub(crate) struct SavedHistory {
-    pub active: bool,
-    /// `None` when the host reports no queue at all, which is not "empty".
-    pub queued: Option<usize>,
-    pub sha256: String,
-    pub fields: BTreeMap<String, String>,
-    pub turns: usize,
-}
-
-/// The `sha256-full-turns-json-v1` history evidence shared by cohort migration
-/// and shared-runtime checkpoints: one digest of the full ordered turn JSON,
-/// and one per field so a difference can be located without printing chat
-/// contents. Nothing is normalized; a differing ID or state is a difference.
-pub(crate) fn saved_history(chat: &Value) -> Result<SavedHistory> {
     let active = !chat["activeTurn"].is_null();
     let turns = chat["turns"]
         .as_array()
         .ok_or("candidate chat history is unavailable")?;
-    let sha256 = hash(&serde_json::to_vec(turns).map_err(|_| "invalid chat history")?);
-    let names = turns
+    let history_hash = hash(&serde_json::to_vec(turns).map_err(|_| "invalid chat history")?);
+    let fields = turns
         .iter()
         .filter_map(Value::as_object)
         .flat_map(|t| t.keys().cloned())
         .collect::<BTreeSet<_>>();
-    let mut fields = BTreeMap::new();
-    for field in names {
+    let mut history_fields = BTreeMap::new();
+    for field in fields {
         let values = turns
             .iter()
             .map(|turn| json!({"present":turn.get(&field).is_some(),"value":turn.get(&field)}))
             .collect::<Vec<_>>();
-        fields.insert(
+        history_fields.insert(
             field,
             hash(&serde_json::to_vec(&values).map_err(|_| "invalid history field")?),
         );
@@ -874,57 +842,14 @@ pub(crate) fn saved_history(chat: &Value) -> Result<SavedHistory> {
             return Err("invalid reported queue; only an array or missing/null queue is supported");
         }
     };
-    Ok(SavedHistory {
-        active,
-        queued,
-        sha256,
-        fields,
-        turns: turns.len(),
-    })
-}
-
-/// A saved receipt pair as a shared-runtime checkpoint reads it.
-pub(crate) struct SavedPair {
-    pub config: PathBuf,
-    pub receipt: PathBuf,
-    pub session: String,
-    pub chat: String,
-    pub provider: Option<String>,
-    /// The pair's own configuration, which supplies its workspace.
-    pub route: Value,
-    pub receipt_sha256: String,
-    /// The saved attempt has no settled outcome.
-    pub unresolved: bool,
-    _gate: FileLease,
-}
-
-/// Validate one saved pair and hold its migration gate exclusively, so no
-/// saved operator can attach or submit while its chat is captured or
-/// compared. The config, receipt and their sidecars are only read.
-pub(crate) fn drained_pair(config: &Path, receipt: &Path) -> Result<SavedPair> {
-    let config = existing(config)?;
-    let receipt = existing(receipt)?;
-    let gate = lock(&sidecar(&receipt, ".migration-guard.lock"), true)?;
-    if sidecar(&receipt, ".lock").exists() {
-        return Err("saved receipt has an active operator");
-    }
-    let saved = read_json(&receipt)?;
-    let parsed = Config::read(&config, &saved)?;
-    let binding = Binding::read(&receipt, &saved)?;
-    Ok(SavedPair {
-        session: saved["session"]
-            .as_str()
-            .ok_or("missing session")?
-            .to_owned(),
-        chat: saved["chat"].as_str().ok_or("missing chat")?.to_owned(),
-        provider: binding.map(|b| b.provider).or(parsed.target.provider),
-        route: read_json(&config)?,
-        receipt_sha256: file_hash(&receipt)?.ok_or("receipt unavailable")?,
-        unresolved: saved["attempt"].is_object() && !super::settled(&saved["attempt"]),
-        config,
-        receipt,
-        _gate: gate,
-    })
+    let unresolved = receipt["attempt"].is_object() && !super::settled(&receipt["attempt"]);
+    let ready = !active
+        && queued.is_none_or(|n| n == 0)
+        && (queued.is_some() || pair.input.acknowledge_unknown_queue)
+        && (!unresolved || pair.input.retain_unresolved);
+    Ok(
+        json!({"config":pair.input.config,"receipt":pair.input.receipt,"provider":provider,"session":receipt["session"],"chat":receipt["chat"],"model":config.target.model.selection(),"sessionPolicy":session_policy,"active":active,"queuedMessages":queued,"queueUnknownAcknowledged":pair.input.acknowledge_unknown_queue,"receiptOutcome":receipt["attempt"]["outcome"],"retainedUnresolved":unresolved && pair.input.retain_unresolved,"skills":"configured-content-available","skillLoadsVerified":false,"historySha256":history_hash,"historyFieldsSha256":history_fields,"historyTurnCount":turns.len(),"ready":ready}),
+    )
 }
 
 /// A digest of the declared plugin manifest and required skill files of a

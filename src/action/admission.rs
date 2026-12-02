@@ -418,11 +418,16 @@ pub(super) fn shared_runtime(root: &Path) -> Result<Option<SharedRuntime>> {
     }
     match (&state.runtime, declared) {
         (None, None) => Ok(None),
-        (Some(runtime), Some(declared)) if declared == binding => Ok(Some(SharedRuntime {
-            generation: runtime.generation,
-            transport: runtime.transport.clone(),
-            evidence: runtime.evidence.clone(),
-        })),
+        (Some(runtime), Some(declared)) if declared == binding => {
+            // The record that justified this generation must still be the
+            // one that was committed. Without it the binding is unavailable.
+            verify_evidence(&control, &runtime.evidence)?;
+            Ok(Some(SharedRuntime {
+                generation: runtime.generation,
+                transport: runtime.transport.clone(),
+                evidence: runtime.evidence.clone(),
+            }))
+        }
         _ => Err("shared runtime enrollment is incomplete".into()),
     }
 }
@@ -459,8 +464,9 @@ pub(super) fn record_evidence(control: &Path, kind: &str, value: &Value) -> Resu
         sha256: hash(&bytes),
     })
 }
-pub(super) fn read_evidence(control: &Path, evidence: &Evidence, kind: &str) -> Result<Value> {
-    if !evidence.valid() || !evidence.file.starts_with(&format!("{kind}-")) {
+/// The named evidence file still has the digest that was recorded for it.
+fn verify_evidence(control: &Path, evidence: &Evidence) -> Result<Vec<u8>> {
+    if !evidence.valid() {
         return Err("invalid coordinator evidence address".into());
     }
     let bytes =
@@ -468,7 +474,14 @@ pub(super) fn read_evidence(control: &Path, evidence: &Evidence, kind: &str) -> 
     if hash(&bytes) != evidence.sha256 {
         return Err("coordinator evidence differs from its recorded digest".into());
     }
-    serde_json::from_slice(&bytes).map_err(|_| "invalid coordinator evidence".into())
+    Ok(bytes)
+}
+pub(super) fn read_evidence(control: &Path, evidence: &Evidence, kind: &str) -> Result<Value> {
+    if !evidence.file.starts_with(&format!("{kind}-")) {
+        return Err("invalid coordinator evidence address".into());
+    }
+    serde_json::from_slice(&verify_evidence(control, evidence)?)
+        .map_err(|_| "invalid coordinator evidence".into())
 }
 
 /// Exclusive coordinator access to a paused, fully registered shared scope.
@@ -497,6 +510,7 @@ impl Coordinated {
             .runtime
             .clone()
             .ok_or("this scope has no shared runtime; enroll its stores first")?;
+        verify_evidence(&control, &runtime.evidence)?;
         // A missing member or lost declaration is not a smaller scope.
         coverage(&control, &state)?;
         Ok(Self {

@@ -764,7 +764,7 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
     };
     const relation = {
       replayTurnId: "replay-7",
-      provenance: { kind: "root-event", eventId: "event-7" },
+      provenance: { kind: "root-event", eventId: "replay-7" },
       terminalEvidence: "unconfirmed",
       replayState: "cancelled",
     };
@@ -946,7 +946,8 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
         { kind: "child-event", eventId: "e", parentChat: "c", spawnToolCallId: "t" },
         { kind: "root-event" },
         { kind: "root-event", eventId: "" },
-        { kind: "direct", eventId: "event-7" },
+        { kind: "root-event", eventId: "another-event" },
+        { kind: "direct", eventId: "replay-7" },
         { kind: "prompt-equality" },
       ].flatMap((provenance): [string, unknown][] => [
         [

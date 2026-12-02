@@ -25,9 +25,9 @@ pub(super) struct ServiceRecord {
     /// sequence is never reused or changed.
     pub client_seq: u64,
     pub started_at: String,
-    /// Set once the service is connected and its plugin, if any, is loaded
-    /// under this generation's nonce. A reserved generation that never became
-    /// ready served nothing.
+    /// Set once the service is connected as the original client with its
+    /// plugin, if any, loaded on the session. A reserved generation that
+    /// never became ready served nothing.
     #[serde(default)]
     pub ready_at: Option<String>,
     pub plugin_baseline: PluginBaseline,
@@ -38,9 +38,6 @@ pub(super) struct ServiceRecord {
 pub(super) enum PluginBaseline {
     /// Equal to the digest the original owner recorded when it began serving.
     Original,
-    /// The original owner recorded nothing. The coordinator acknowledged
-    /// that explicitly; the content is served unverified and reported so.
-    Unrecorded,
     NotRequired,
 }
 /// The last recovery attempt that held the service lease.
@@ -62,10 +59,13 @@ pub(super) enum RecoveryOutcome {
     /// evidence for it. There is nothing to serve and no result to retain.
     TerminalUnconfirmed,
     UnrelatedActiveClient,
+    /// The session did not report its active clients, so it is not known to
+    /// be free of another owner.
+    OwnershipUnverified,
     SkillBindingChanged,
     ApprovalPolicyChanged,
     PluginContentChanged,
-    /// No recorded content to compare with, and no explicit acknowledgement.
+    /// The original owner recorded no plugin content to compare with.
     PluginContentUnrecorded,
     SkillsUnavailable,
     BindingUnavailable,

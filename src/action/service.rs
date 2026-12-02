@@ -70,8 +70,6 @@ impl ServiceLease {
 #[serde(deny_unknown_fields)]
 pub(super) struct Handoff {
     pub action: ActionRef,
-    #[serde(default, rename = "acknowledgeUnrecordedPluginContent")]
-    pub acknowledge_unrecorded_plugin_content: bool,
 }
 
 /// Why a worker that held the lifetime lock did not end up serving.
@@ -110,8 +108,6 @@ async fn check(
     recorded: &ActionRecord,
     chat: &String,
     health: &Health,
-    generations: u64,
-    acknowledge_unrecorded_plugin_content: bool,
 ) -> std::result::Result<Checked, Stop> {
     let resolved = binding::resolve(store.root(), &recorded.route)
         .map_err(refused(RecoveryOutcome::BindingUnavailable))?;
@@ -119,7 +115,7 @@ async fn check(
         .await
         .map_err(refused(RecoveryOutcome::HostUnavailable))?;
     let claim = observer
-        .service_claim(recorded, chat, generations)
+        .service_claim(recorded, chat)
         .await
         .map_err(refused(RecoveryOutcome::SessionMismatch))?;
     let turn = observer
@@ -169,6 +165,9 @@ async fn check(
         ServiceClaim::Unrelated => {
             return Err(Stop::Refused(RecoveryOutcome::UnrelatedActiveClient));
         }
+        ServiceClaim::Unverified => {
+            return Err(Stop::Refused(RecoveryOutcome::OwnershipUnverified));
+        }
         ServiceClaim::Changed => return Err(Stop::Refused(RecoveryOutcome::SkillBindingChanged)),
         ServiceClaim::PolicyChanged => {
             return Err(Stop::Refused(RecoveryOutcome::ApprovalPolicyChanged));
@@ -179,20 +178,16 @@ async fn check(
     } else {
         // The declared manifest and required skill files must be the bytes
         // the original owner served. A matching client, URI and nonce do not
-        // show that. Where the original owner recorded nothing to compare
-        // with, only an explicit acknowledgement lets the service proceed,
-        // and it is then reported as unverified.
+        // show that. An owner that recorded no content left nothing to
+        // compare with, and no baseline is invented from today's files: that
+        // work is refused, with its accepted reference intact.
         match (
             health.plugin_sha256(),
             crate::assignment::migration::plugin_fingerprint(&action.route),
         ) {
             (Some(original), Some(current)) if original == current => PluginBaseline::Original,
             (Some(_), _) => return Err(Stop::Refused(RecoveryOutcome::PluginContentChanged)),
-            (None, Some(_)) if acknowledge_unrecorded_plugin_content => PluginBaseline::Unrecorded,
-            (None, Some(_)) => {
-                return Err(Stop::Refused(RecoveryOutcome::PluginContentUnrecorded));
-            }
-            (None, None) => return Err(Stop::Refused(RecoveryOutcome::SkillsUnavailable)),
+            (None, _) => return Err(Stop::Refused(RecoveryOutcome::PluginContentUnrecorded)),
         }
     };
     Ok(Checked {
@@ -258,17 +253,7 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
         _ => return refuse(store, reference, &mut health, RecoveryOutcome::Uncertain),
     };
     let (generations, sequence) = health.last_service().unwrap_or((0, recorded.client_seq));
-    let checked = match check(
-        store,
-        reference,
-        &recorded,
-        &chat,
-        &health,
-        generations,
-        handoff.acknowledge_unrecorded_plugin_content,
-    )
-    .await
-    {
+    let checked = match check(store, reference, &recorded, &chat, &health).await {
         Ok(checked) => checked,
         Err(Stop::NotNeeded) => return Ok(json!({"service":"not-needed"})),
         Err(Stop::Refused(outcome)) => return refuse(store, reference, &mut health, outcome),
@@ -296,9 +281,7 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
     let role = if baseline == PluginBaseline::NotRequired {
         Role::Observer
     } else {
-        Role::Service {
-            generation: lease.generation,
-        }
+        Role::Service
     };
     let mut backend = match Ahp::connect(&action, role, resolved.transport).await {
         Ok(backend) => backend,
@@ -312,9 +295,10 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
         }
     };
     backend.witness(watched, lookup);
-    // Always republished under this generation's nonce. A load left behind
-    // by the dead owner does not show that reads reach this connection.
-    if baseline != PluginBaseline::NotRequired
+    // Connecting as the original client is what moves the host's resource
+    // reads to this process. The plugin is republished, unchanged, only when
+    // the session no longer holds it, as after the host's disconnect grace.
+    if backend.needs_customizations()
         && backend
             .restore_customizations(&action, reserved)
             .await
@@ -368,10 +352,6 @@ struct RecoverRequest {
     // Omitted: every action in the registered stores that needs a service.
     #[serde(default)]
     actions: Option<Vec<Scoped>>,
-    // Lets work whose original owner recorded no plugin content be served,
-    // reported as unverified. Without it such work is refused.
-    #[serde(default, rename = "acknowledgeUnrecordedPluginContent")]
-    acknowledge_unrecorded_plugin_content: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -391,11 +371,7 @@ fn decision(status: &Value, before: Option<u64>) -> (&'static str, Value) {
                     owner["service"]["generation"].as_u64().unwrap_or(0) > before
                 }) =>
         {
-            if owner["service"]["pluginBaseline"] == "unrecorded" {
-                ("restored-unverified-content", Value::Null)
-            } else {
-                ("restored", Value::Null)
-            }
+            ("restored", Value::Null)
         }
         // An original owner, or a service some other request restored.
         Some("running") => ("running", Value::Null),
@@ -455,7 +431,7 @@ pub(super) async fn recover(control: &Path, request: &Path) -> Result<Value> {
         let before = status["owner"]["service"]["generation"]
             .as_u64()
             .unwrap_or(0);
-        let handoff = serde_json::to_vec(&json!({"action":reference,"acknowledgeUnrecordedPluginContent":request.acknowledge_unrecorded_plugin_content}))
+        let handoff = serde_json::to_vec(&json!({"action":reference}))
             .map_err(|_| "cannot encode service handoff")?;
         let child = runtime::spawn_detached(&store, &root, &reference, "service", &handoff).await?;
         workers.push((root, reference, before, child));
@@ -472,10 +448,7 @@ pub(super) async fn recover(control: &Path, request: &Path) -> Result<Value> {
             // Read after the liveness probe: a worker that just published
             // and exited must not be reported from its earlier state.
             let status = runtime::status(&store, &reference)?;
-            let settled = matches!(
-                decision(&status, Some(before)).0,
-                "restored" | "restored-unverified-content" | "not-needed"
-            );
+            let settled = matches!(decision(&status, Some(before)).0, "restored" | "not-needed");
             if settled || exited || Instant::now() >= deadline {
                 reports.push(report(&root, &reference, status, Some(before)));
                 break;

@@ -44,9 +44,19 @@ These limits are reported in results, not hidden:
 - **Other writers are not frozen.** A pause stops registered callers from
   creating sessions and sending prompts. It does not stop a person typing in a
   chat. Checkpoints carry `remoteWritersFrozen: false`.
+- **Host activity is not observed.** A drained checkpoint describes the
+  registered journals. Live session activity and remote queues are not read,
+  and checkpoints and switches carry `remoteActivity.observed: false`.
 - **History is not transferred.** A switch verifies that a destination holds
   the checkpoint's histories. Moving history between hosts belongs to the host
   owner. Switch evidence records `historyTransfer: "not-performed-by-native"`.
+- **Service without a recorded plugin baseline is not recovered.** An owner
+  started by an older binary recorded no plugin content digest. Its action
+  stays accepted and collectible, and recovery refuses to serve it.
+- **Service recovery is not a passive read.** Before serving, a recovery
+  worker subscribes to the exact session and chat to see that the accepted
+  turn is still running. On a host where a subscription restores provider
+  state, recovery does that. The author tools' saved-chat reads do not.
 - **A fixture is not a host.** The tests use a controlled peer that behaves as
   the saved-chat contract describes. They show native keeps its own promises.
   They do not show how a real editor routes plugin reads after recovery.
@@ -155,18 +165,28 @@ replacement of `control.json`. No reader sees some stores on the old endpoint
 and some on the new. It requires a checkpoint of the current source.
 
 ```json
-{"version": 1, "expectedRevision": 4, "retainedActions": [], "pairs": []}
+{"version": 1, "expectedRevision": 4, "retainedActions": []}
 ```
 
 `checkpoint` requires a paused scope with complete registration. It covers
-every chat the registered stores record, settled or not, plus the chats of any
-saved receipt `pairs` (`{"config", "receipt", "retainUnresolved"}`). It is
-written only when the population is drained:
+every chat the registered stores record, settled or not. It is written only
+when the registered journals are drained and every chat can be compared:
 
 - no live owner and no unreviewed unfinished action. An exact
   `retainedActions` entry keeps a reviewed uncertainty as it is;
-- no saved operator on a named pair;
 - the committed runtime produced its complete comparison for every chat.
+  A chat without one is a `chat-comparison-unavailable` blocker.
+
+"Drained" describes the registered journals. It says nothing about the host.
+Ordinary session and chat subscriptions can restore provider state, so a
+checkpoint does not use them, and it does not read live activity or remote
+queues. Every checkpoint response and record says so:
+
+```json
+{"remoteActivity": {"observed": false, "basis": "registered journals only", "note": "…"}}
+```
+
+The coordinator and the host owner establish that the source is quiet.
 
 Each chat is read through the host's passive `vscode/readSavedChat`, and the
 checkpoint stores the host's `recoveryIdentity` for it. Native does not hash
@@ -176,8 +196,14 @@ comparison for a chat, cannot be checkpointed. There is no exclusion for a chat
 that can no longer be read.
 
 A ready response is
-`{"ready": true, "checkpoint": {"file", "sha256"}, "generation", "revision", "chats"}`.
+`{"ready": true, "checkpoint": {"file", "sha256"}, "generation", "revision", "chats", "blockers": [], "remoteActivity"}`.
 Otherwise `ready` is `false`, `checkpoint` is `null` and `blockers` says why.
+
+The checkpoint record holds one entry per chat: its session, chat, the
+actions that refer to it, the host's `recoveryIdentity` and saved identity,
+and a turn count. It holds no chat content. The complete reads behind those
+entries are kept beside it as `reads-<uuid>.json`, which the record names by
+file and digest.
 
 ```json
 {
@@ -195,8 +221,7 @@ Otherwise `ready` is `false`, `checkpoint` is `null` and `blockers` says why.
 - the revision and generation match (compare-and-swap);
 - the checkpoint describes exactly this paused revision and generation. Any
   resume, enrollment, join or earlier switch makes it stale;
-- the registered journals and named receipts are unchanged since the
-  checkpoint;
+- the registered journals are unchanged since the checkpoint;
 - the destination is the exact instance named, and its `recoveryIdentity` for
   every checkpointed chat equals the checkpoint's.
 
@@ -206,16 +231,18 @@ nothing is published. On success the summary reports the new generation and
 
 Checkpoints, switches and enrollments are immutable, uniquely named files in
 the control directory. Each names the record before it, so earlier evidence
-stays reachable from `control.json`.
+stays reachable from `control.json`. The record that justified the committed
+generation is part of the binding: if that file is missing or no longer has
+its recorded digest, every enrolled store's binding is unavailable.
 
 **Rollback is the same switch.** Returning to an earlier endpoint needs a fresh
 checkpoint of the current source and a destination that equals it. An old
 instance being reachable is not evidence that it holds the latest history.
 `purpose` is recorded and changes nothing.
 
-Saved receipt pairs can be checkpointed, but their own routing is not moved by
-a switch. `ahp reconnect` and `ahp migration reconnect` remain their routing
-operations.
+Saved receipt pairs are outside this population. A checkpoint does not cover
+them and a switch does not move them. `ahp migration` and `ahp reconnect`
+remain their operations.
 
 ## Service recovery
 
@@ -224,8 +251,7 @@ When a managed owner dies, its action stays accepted and
 never repair that. Only the coordinator does:
 
 ```json
-{"version": 1, "actions": [{"store": "/absolute/store", "action": {}}],
- "acknowledgeUnrecordedPluginContent": false}
+{"version": 1, "actions": [{"store": "/absolute/store", "action": {}}]}
 ```
 
 Omit `actions` to consider every action in the registered stores. For each
@@ -235,7 +261,6 @@ mechanics as `launch` and reports:
 | `decision` | Meaning |
 | --- | --- |
 | `restored` | A new service generation is connected and serving |
-| `restored-unverified-content` | As above; plugin content could not be verified |
 | `running` | An owner or service is already alive. It was left alone |
 | `not-needed` | A result is retained, or the action was refused or closed |
 | `not-managed` | The action never had a managed owner |
@@ -252,24 +277,41 @@ fresh read-only identity, establishes that:
 - the exact session and chat are the conversation the action captured;
 - the accepted turn is still running there under its exact ID;
 - the session reports the approval policy the route requested;
-- no other client is active on the session or publishes the plugin;
+- every entry in the session's `activeClients` is the original client. A
+  disconnected client stays listed through the host's grace period, so the
+  original client's own entry is expected. A session that does not report the
+  array has not shown it is free;
+- no other client publishes the plugin, and the original client's entry, if
+  present, names the captured URI and nonce;
 - the plugin's manifest and required skill files have the digest the original
   owner recorded.
 
 Then it saves a new service generation and action sequence, and only after
-that presents the original client identity and republishes the captured plugin
-with `session/activeClientSet`. Each generation publishes under its own nonce,
-so a load left behind by the dead owner cannot pass for the new one.
+that connects as the original client. The host sends new resource reads to
+that client's newest connection, so reconnecting is what moves service to the
+replacement. The plugin URI and nonce never change. The plugin is republished
+with `session/activeClientSet` only when the session no longer holds it, as
+after the host's disconnect grace has expired.
+
+The host permits two connections under one client ID. The lifetime lock is
+what keeps them from overlapping, which is why it is taken first and held for
+the life of the service.
+
+Loaded skills show that the session holds the plugin. They do not show that a
+read reaches the replacement: a host may answer an unchanged URI and nonce
+from its plugin cache without reading anything. `owner.resourceReads` counts
+reads this action's processes actually answered.
 
 `refused` reasons: `turn-unobserved`, `terminal-unconfirmed`,
-`unrelated-active-client`, `skill-binding-changed`, `approval-policy-changed`,
-`plugin-content-changed`, `plugin-content-unrecorded`, `skills-unavailable`,
-`binding-unavailable`, `host-unavailable`, `session-mismatch`.
+`unrelated-active-client`, `ownership-unverified`, `skill-binding-changed`,
+`approval-policy-changed`, `plugin-content-changed`,
+`plugin-content-unrecorded`, `skills-unavailable`, `binding-unavailable`,
+`host-unavailable`, `session-mismatch`.
 
 Owners started by a binary older than this one recorded no plugin content.
-Recovery refuses them with `plugin-content-unrecorded` unless the request sets
-`acknowledgeUnrecordedPluginContent`, and then reports
-`restored-unverified-content`.
+Recovery always refuses them with `plugin-content-unrecorded`. Nothing is
+compared with today's files in place of the missing record. The accepted
+action and its reference are unchanged, and its result stays collectible.
 
 Recovery never serves work that was not accepted. A send intent without exact
 evidence stays `uncertain`. A claim that never reached its send intent stays
@@ -306,9 +348,11 @@ accepted-turn lookup on `vscode/readSavedChat`, advertised as
 
 A match is validated for exactly one action: the nominated session, chat,
 provider and workspace; the queried accepted ID; exactly one returned turn;
-closed provenance. `direct` requires the accepted ID itself and `root-event`
-requires a different one. `child-event` is never accepted for a managed
-action, which is recorded on its own session's root chat. Text, order, timing
+closed provenance. `direct` requires the returned turn to carry the accepted ID
+itself. `root-event` requires `eventId` to be the returned turn's ID; that ID
+may or may not equal the accepted one, and equality does not turn the relation
+into `direct`. `child-event` is never accepted for a managed action, which is
+recorded on its own session's root chat. Text, order, timing
 and metadata are never identity. Malformed or off-scope data is an error and
 changes nothing.
 
@@ -336,7 +380,7 @@ the host's recorded turn it adds `evidence`:
 ```json
 {"status": "terminal", "turnId": "accepted", "turn": {"id": "accepted", "state": "complete"},
  "evidence": {"source": "recorded-accepted-terminal", "digest": "…", "replayTurnId": "replay-7",
-  "provenance": {"kind": "root-event", "eventId": "…"},
+  "provenance": {"kind": "root-event", "eventId": "replay-7"},
   "terminalEvidence": "recorded-accepted-terminal", "replayState": "cancelled"}}
 ```
 
@@ -347,7 +391,7 @@ When the turn is identified but unconfirmed, there is no result:
 
 ```json
 {"status": "unknown", "reason": "…",
- "savedReplay": {"replayTurnId": "replay-7", "provenance": {"kind": "root-event", "eventId": "…"},
+ "savedReplay": {"replayTurnId": "replay-7", "provenance": {"kind": "root-event", "eventId": "replay-7"},
   "terminalEvidence": "unconfirmed", "replayState": "cancelled", "turn": {"id": "replay-7"}}}
 ```
 

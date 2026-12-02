@@ -154,9 +154,9 @@ This conservative check also refuses legitimate new same-chat turns that occurre
 since the last qualification. This saved-receipt migration has no fresh
 pre-restart capture. Managed action stores do: a
 [shared runtime](shared-recovery.md#checkpoint-and-switch) takes a fresh
-checkpoint of current history before each switch, and can include saved pairs'
-chats in it. That checkpoint verifies history; it does not move a migrated
-pair's routing, which stays with `migration reconnect`. A changed history therefore needs separate
+checkpoint of current history before each switch. That checkpoint covers
+managed action stores only; saved pairs stay with this migration and with
+`migration reconnect`. A changed history therefore needs separate
 review; reconnect leaves the entire old binding in place instead of treating a
 same-ID chat as proof of continuity. Offline original results remain available
 independently of that refusal. Per-field hashes identify differences without

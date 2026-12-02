@@ -74,8 +74,8 @@ export interface ServiceGeneration {
   startedAt: string;
   /** Null while a reserved generation has not yet served anything. */
   readyAt: string | null;
-  /** `unrecorded` means the served plugin content could not be verified. */
-  pluginBaseline: "original" | "unrecorded" | "not-required";
+  /** `original`: the served plugin content equals what the first owner recorded. */
+  pluginBaseline: "original" | "not-required";
 }
 export interface RecoveryAttempt {
   at: string;
@@ -85,6 +85,7 @@ export interface RecoveryAttempt {
     | "turn-unobserved"
     | "terminal-unconfirmed"
     | "unrelated-active-client"
+    | "ownership-unverified"
     | "skill-binding-changed"
     | "approval-policy-changed"
     | "plugin-content-changed"
@@ -334,6 +335,9 @@ function validateResponse(verb: string, value: unknown): void {
     else if (provenance.kind === "root-event") {
       exactly(provenance, `${field}.provenance`, ["kind", "eventId"]);
       text(provenance.eventId, `${field}.provenance.eventId`);
+      // A returned root turn carries the ID of the event it was mapped to.
+      if (provenance.eventId !== saved.replayTurnId)
+        invalid(`${field}.provenance.eventId names a different returned turn`);
     } else invalid(`${field}.provenance.kind is unsupported`);
     if (
       !["unconfirmed", "recorded-accepted-terminal"].includes(
@@ -490,7 +494,7 @@ function validateResponse(verb: string, value: unknown): void {
         if (service.readyAt !== null)
           text(service.readyAt, "response.owner.service.readyAt");
         if (
-          !["original", "unrecorded", "not-required"].includes(
+          !["original", "not-required"].includes(
             service.pluginBaseline as string,
           )
         )
@@ -507,6 +511,7 @@ function validateResponse(verb: string, value: unknown): void {
             "turn-unobserved",
             "terminal-unconfirmed",
             "unrelated-active-client",
+            "ownership-unverified",
             "skill-binding-changed",
             "approval-policy-changed",
             "plugin-content-changed",

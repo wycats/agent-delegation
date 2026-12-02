@@ -2,18 +2,24 @@
 //! compare-and-swap that moves every enrolled store to a verified endpoint.
 //!
 //! A checkpoint is taken from the currently committed runtime under an explicit
-//! admission pause. It covers every chat the registered stores record, settled
-//! or not, plus any saved receipt pairs the coordinator names. It therefore
-//! includes work finished since the last checkpoint, new actions and new
-//! chats, and it is bound to the exact paused revision and generation it
-//! describes. A destination is compared with that checkpoint, never with an
-//! earlier generation's history.
+//! admission pause. It covers every chat the registered managed action stores
+//! record, settled or not. It therefore includes work finished since the last
+//! checkpoint, new actions and new chats, and it is bound to the exact paused
+//! revision and generation it describes. A destination is compared with that
+//! checkpoint, never with an earlier generation's history. Saved receipt
+//! pairs are outside this population and keep their own migration path.
 //!
 //! Both sides are read through the same passive surface: the host's
 //! `vscode/readSavedChat`, whose `recoveryIdentity` is the host's own complete
 //! comparison of one chat. Native does not hash live turns, compare live IDs
 //! with replayed ones, or normalize anything. A host that cannot produce the
 //! comparison cannot be a source or a destination.
+//!
+//! "Drained" is a statement about the registered journals: no live owner and
+//! no unreviewed unfinished action. It is not a statement about the host.
+//! Ordinary session and chat subscriptions can restore executable provider
+//! state, so they are not used here, and a checkpoint says explicitly that
+//! live activity and remote queues were not observed.
 //!
 //! Rollback is not a separate path. It is the same switch pointed at a former
 //! endpoint, so it also needs a fresh checkpoint of the current source and a
@@ -28,11 +34,8 @@ use super::{
     migration::{self, Member},
     *,
 };
-use crate::assignment::{
-    migration::{SavedPair, drained_pair},
-    profile::Config,
-};
-use serde::{Deserialize, Serialize};
+use crate::assignment::profile::Config;
+use serde::Deserialize;
 
 const KIND: &str = "shared-runtime-checkpoint";
 const COMPARISON: &str = "host-recovery-identity-v1";
@@ -45,18 +48,6 @@ struct CheckpointRequest {
     // Exact reviewed uncertainties, in the migration guard's own form.
     #[serde(default)]
     retained_actions: Vec<Value>,
-    // Saved receipt pairs whose chats belong in this checkpoint.
-    #[serde(default)]
-    pairs: Vec<PairRequest>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PairRequest {
-    config: PathBuf,
-    receipt: PathBuf,
-    // Keeps a saved attempt with no settled outcome exactly as uncertain.
-    #[serde(default)]
-    retain_unresolved: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,36 +70,14 @@ struct Chat {
     /// Supplies the workspace this chat was captured with.
     config: Config,
     route: Value,
-    /// The registered actions and saved pairs that refer to this chat.
-    sources: Vec<Value>,
+    /// The registered actions that refer to this chat.
+    actions: Vec<Value>,
 }
 
-/// Every chat the guarded stores record, settled or not, then the named
-/// pairs, in a deterministic order. A chat reached both ways appears once.
-fn population(members: &[Member], pairs: &[SavedPair]) -> Result<Vec<Chat>> {
+/// Every chat the guarded stores record, settled or not, in the guard's
+/// deterministic order.
+fn population(members: &[Member]) -> Result<Vec<Chat>> {
     let mut chats: Vec<Chat> = Vec::new();
-    let mut add = |session: &str,
-                   chat: &str,
-                   provider: Option<&str>,
-                   route: &Value,
-                   source: Value|
-     -> Result<()> {
-        match chats
-            .iter_mut()
-            .find(|known| known.session == session && known.chat == chat)
-        {
-            Some(known) => known.sources.push(source),
-            None => chats.push(Chat {
-                session: session.into(),
-                chat: chat.into(),
-                provider: provider.map(str::to_owned),
-                config: Config::from_route(route.clone()).map_err(str::to_owned)?,
-                route: route.clone(),
-                sources: vec![source],
-            }),
-        }
-        Ok(())
-    };
     for member in members {
         let Some(action) = &member.action else {
             continue;
@@ -116,29 +85,32 @@ fn population(members: &[Member], pairs: &[SavedPair]) -> Result<Vec<Chat>> {
         let Some(chat) = action.progress.chat() else {
             continue;
         };
-        add(
-            &action.session,
-            chat,
-            action.route["provider"].as_str(),
-            &action.route,
-            json!({"store":member.store,"action":member.reference,"turnId":action.turn_id}),
-        )?;
-    }
-    for pair in pairs {
-        add(
-            &pair.session,
-            &pair.chat,
-            pair.provider.as_deref(),
-            &pair.route,
-            json!({"config":pair.config,"receipt":pair.receipt}),
-        )?;
+        let source =
+            json!({"store":member.store,"action":member.reference,"turnId":action.turn_id});
+        match chats
+            .iter_mut()
+            .find(|known| known.session == action.session && known.chat == chat)
+        {
+            Some(known) => known.actions.push(source),
+            None => {
+                let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
+                chats.push(Chat {
+                    session: action.session.clone(),
+                    chat: chat.to_owned(),
+                    provider: config.target.provider.clone(),
+                    config,
+                    route: action.route.clone(),
+                    actions: vec![source],
+                });
+            }
+        }
     }
     Ok(chats)
 }
 
-/// The host's complete comparison of one chat, after checking the read is of
-/// the nominated chat.
-async fn identity(observer: &mut Ahp, chat: &Chat) -> Result<(String, Option<usize>)> {
+/// The host's complete comparison of one chat and the read it came from,
+/// after checking the read is of the nominated chat.
+async fn identity(observer: &mut Ahp, chat: &Chat) -> Result<(String, Value)> {
     if !observer.compares_recovery() {
         return Err("the runtime does not advertise a complete recovery comparison".into());
     }
@@ -151,47 +123,47 @@ async fn identity(observer: &mut Ahp, chat: &Chat) -> Result<(String, Option<usi
         &chat.config,
     )?;
     let digest = evidence::recovery_identity(&saved)?.to_owned();
-    Ok((digest, saved["turns"].as_array().map(Vec::len)))
+    Ok((digest, saved))
 }
 
-/// One chat's checkpoint entry as read through `observer`, or why it could
-/// not be read. An entry without the host's comparison is never ready.
-async fn read_chat(observer: &mut Ahp, chat: &Chat) -> Value {
-    match identity(observer, chat).await {
-        Ok((digest, turns)) => {
-            json!({"session":chat.session,"chat":chat.chat,"sources":chat.sources,"recoveryIdentity":{"version":1,"digest":digest},"turnCount":turns,"ready":true})
-        }
-        Err(diagnostic) => {
-            json!({"session":chat.session,"chat":chat.chat,"sources":chat.sources,"ready":false,"diagnostic":diagnostic})
+/// Every chat's entry as read through `observer`, and the full reads those
+/// entries summarize. An entry without the host's comparison is never ready.
+/// Entries hold no chat content; the reads do, and are kept as their own
+/// evidence file.
+async fn read_chats(observer: &mut Ahp, chats: &[Chat]) -> (Vec<Value>, Vec<Value>) {
+    let (mut entries, mut reads) = (Vec::new(), Vec::new());
+    for chat in chats {
+        match identity(observer, chat).await {
+            Ok((digest, saved)) => {
+                entries.push(json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"recoveryIdentity":{"version":1,"digest":digest},"savedIdentity":saved["identity"],"turnCount":saved["turns"].as_array().map(Vec::len),"ready":true}));
+                reads.push(json!({"session":chat.session,"chat":chat.chat,"saved":saved}));
+            }
+            Err(diagnostic) => entries.push(
+                json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"ready":false,"diagnostic":diagnostic}),
+            ),
         }
     }
+    (entries, reads)
 }
 
-/// Hold every named pair's gate and report the ones that are not drained.
-fn drained_pairs(requests: &[PairRequest], blockers: &mut Vec<Value>) -> Result<Vec<SavedPair>> {
-    let mut pairs = Vec::new();
-    for request in requests {
-        let pair = drained_pair(&request.config, &request.receipt).map_err(str::to_owned)?;
-        if pair.unresolved && !request.retain_unresolved {
-            blockers.push(json!({"reason":"saved-receipt-unresolved","receipt":pair.receipt}));
-        }
-        pairs.push(pair);
-    }
-    Ok(pairs)
+/// The complete passive reads behind one set of entries, written once.
+fn record_reads(scope: &Coordinated, transport: &Transport, reads: Vec<Value>) -> Result<Evidence> {
+    admission::record_evidence(
+        scope.control(),
+        "reads",
+        &json!({"version":1,"kind":"shared-runtime-saved-reads","readAt":chrono::Utc::now().to_rfc3339(),"transport":transport,"reads":reads}),
+    )
 }
 
-fn pair_records(requests: &[PairRequest], pairs: &[SavedPair]) -> Vec<Value> {
-    requests
-        .iter()
-        .zip(pairs)
-        .map(|(request, pair)| json!({"config":pair.config,"receipt":pair.receipt,"receiptSha256":pair.receipt_sha256,"retainUnresolved":request.retain_unresolved}))
-        .collect()
+/// What a checkpoint or switch did and did not observe about the host.
+fn remote_activity() -> Value {
+    json!({"observed":false,"basis":"registered journals only","note":"Live session activity and remote queues were not read. Ordinary subscriptions can restore provider state and are not used as passive readers."})
 }
 
 /// Capture the current registered population and the host's comparison of
-/// every chat it refers to. Nothing is written unless the population is
-/// drained: no live owner, no unreviewed unresolved action, no saved operator,
-/// and a complete comparison for every chat.
+/// every chat it refers to. Nothing is written unless the registered journals
+/// are drained, with no live owner and no unreviewed unresolved action, and
+/// the host produced a complete comparison for every chat.
 pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     let mut request: CheckpointRequest = read(request)?;
     if request.version != 1 {
@@ -202,17 +174,14 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     let guard = migration_guard(scope.stores(), &request.retained_actions)?;
     let records = migration::record_digests(scope.stores())?;
     let mut blockers = guard.blockers.clone();
-    let pairs = drained_pairs(&request.pairs, &mut blockers)?;
-    let chats = population(&guard.members, &pairs)?;
-    let mut entries = Vec::new();
+    let chats = population(&guard.members)?;
+    let (mut entries, mut reads) = (Vec::new(), Vec::new());
     if let Some(first) = chats.first() {
         // The committed generation, and nothing discovered in its place.
         let mut observer = Ahp::observer(&first.route, scope.runtime().transport.clone())
             .await
             .map_err(|_| "the committed runtime is unavailable; no other instance was tried")?;
-        for chat in &chats {
-            entries.push(read_chat(&mut observer, chat).await);
-        }
+        (entries, reads) = read_chats(&mut observer, &chats).await;
     }
     for entry in &entries {
         if entry["ready"] != true {
@@ -225,9 +194,10 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     let generation = scope.runtime().generation;
     if !blockers.is_empty() {
         return Ok(
-            json!({"ready":false,"checkpoint":null,"generation":generation,"revision":scope.revision(),"blockers":blockers}),
+            json!({"ready":false,"checkpoint":null,"generation":generation,"revision":scope.revision(),"blockers":blockers,"remoteActivity":remote_activity()}),
         );
     }
+    let reads = record_reads(&scope, &scope.runtime().transport, reads)?;
     let checkpoint = admission::record_evidence(
         scope.control(),
         "checkpoint",
@@ -238,9 +208,11 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
             "stores":scope.stores(),
             "inventory":guard.inventory,
             "retainedActions":request.retained_actions,
-            "pairs":pair_records(&request.pairs, &pairs),
             "chats":entries,
+            // The complete passive reads these entries summarize.
+            "reads":reads,
             "comparison":COMPARISON,
+            "remoteActivity":remote_activity(),
             // The record that established this generation. Each switch names
             // the checkpoint it used, so earlier evidence stays reachable.
             "previous":scope.runtime().evidence,
@@ -249,7 +221,7 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
         }),
     )?;
     Ok(
-        json!({"ready":true,"checkpoint":checkpoint,"generation":generation,"revision":scope.revision(),"chats":entries.len(),"blockers":[]}),
+        json!({"ready":true,"checkpoint":checkpoint,"generation":generation,"revision":scope.revision(),"chats":entries.len(),"blockers":[],"remoteActivity":remote_activity()}),
     )
 }
 
@@ -301,30 +273,24 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
         return Err(stale());
     }
     let records = migration::record_digests(scope.stores())?;
-    let requests: Vec<PairRequest> =
-        serde_json::from_value(json!(checkpoint["pairs"].as_array().into_iter().flatten().map(|pair| json!({"config":pair["config"],"receipt":pair["receipt"],"retainUnresolved":pair["retainUnresolved"]})).collect::<Vec<_>>()))
-            .map_err(|_| "invalid checkpoint")?;
-    let mut blockers = Vec::new();
-    let pairs = drained_pairs(&requests, &mut blockers)?;
-    if !blockers.is_empty() || json!(pair_records(&requests, &pairs)) != checkpoint["pairs"] {
-        return Err(stale());
-    }
-    let chats = population(&guard.members, &pairs)?;
+    let chats = population(&guard.members)?;
     let expected = checkpoint["chats"].as_array().ok_or("invalid checkpoint")?;
-    if expected.len() != chats.len() {
+    if expected.len() != chats.len()
+        || expected
+            .iter()
+            .zip(&chats)
+            .any(|(saved, chat)| saved["session"] != chat.session || saved["chat"] != chat.chat)
+    {
         return Err(stale());
     }
-    let mut checks = Vec::new();
+    let (mut checks, mut reads) = (Vec::new(), Vec::new());
     match chats.first() {
         Some(first) => {
             let mut observer = Ahp::observer(&first.route, request.destination.clone())
                 .await
                 .map_err(|_| "the destination runtime is unavailable")?;
-            for (saved, chat) in expected.iter().zip(&chats) {
-                if saved["session"] != chat.session || saved["chat"] != chat.chat {
-                    return Err(stale());
-                }
-                let mut check = read_chat(&mut observer, chat).await;
+            (checks, reads) = read_chats(&mut observer, &chats).await;
+            for (saved, check) in expected.iter().zip(&mut checks) {
                 // Equal digests from the host's own comparison, and nothing
                 // weaker: no turn count, text or ordering stands in for it.
                 let same = check["recoveryIdentity"]["digest"].is_string()
@@ -333,7 +299,6 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
                 if !same {
                     check["ready"] = json!(false);
                 }
-                checks.push(check);
             }
         }
         // No chat can vouch for an empty population's destination. It must at
@@ -353,6 +318,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
             json!({"committed":false,"generation":runtime.generation,"revision":scope.revision(),"checks":checks}),
         );
     }
+    let reads = record_reads(&scope, &request.destination, reads)?;
     let evidence = admission::record_evidence(
         scope.control(),
         "switch",
@@ -364,8 +330,11 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
             "checkpoint":request.checkpoint,
             "previous":runtime.evidence,
             "checks":checks,
+            // The complete passive reads of the destination.
+            "reads":reads,
             "inventory":guard.inventory,
             "comparison":COMPARISON,
+            "remoteActivity":remote_activity(),
             "historyTransfer":"not-performed-by-native",
             "remoteWritersFrozen":false,
             "legacyProcessesRespectGate":false,

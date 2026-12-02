@@ -151,18 +151,19 @@ pub(super) enum Role {
     /// Read-only: a fresh client identity that never serves or adopts.
     Observer,
     /// Serves the original client's plugin for accepted work. It holds no
-    /// send permit, so `create` and `start` are unreachable for it. Each
-    /// service generation publishes under its own nonce, so a load left
-    /// behind by a dead owner can never pass for this one's.
-    Service { generation: u64 },
+    /// send permit, so `create` and `start` are unreachable for it.
+    Service,
 }
 
 /// What the exact session says about who serves this action's plugin.
 pub(super) enum ServiceClaim {
-    /// No other client is active, and any entry of ours is one we published.
+    /// No other client is active, and any entry of ours is the captured one.
     Free,
-    /// Another client is the session's active client or serves this plugin.
+    /// Another client is active on the session or serves this plugin.
     Unrelated,
+    /// The session did not report its active clients in the documented form,
+    /// so it has not shown that it is free.
+    Unverified,
     /// Our client's entry names a different plugin, revision or format.
     Changed,
     /// The session no longer reports the approval policy the route captured.
@@ -207,11 +208,6 @@ fn approval_granted(route: &Value, session: &Value) -> bool {
         || (session.pointer("/config/values/autoApprove") == Some(&json!("autoApprove"))
             && session.pointer("/config/values/effectiveApprovalMode")
                 == Some(&json!("autoApprove")))
-}
-
-/// The nonce one recovered service generation publishes under.
-fn service_nonce(captured: &str, generation: u64) -> String {
-    format!("{captured}:service-{generation}")
 }
 
 /// Cancelling SinkExt::send does not remove a buffered frame from the sink.
@@ -316,7 +312,7 @@ impl Ahp {
         let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
         let plugin = match role {
             Role::Observer => None,
-            Role::Owner | Role::Service { .. } => config
+            Role::Owner | Role::Service => config
                 .target
                 .plugin_root
                 .as_ref()
@@ -345,7 +341,7 @@ impl Ahp {
             }
             // A service resumes the original client on its recorded session,
             // exactly as that client's own reconnect would.
-            Role::Service { .. } => {
+            Role::Service => {
                 let transport = ahp.transport.clone();
                 ahp.reconnect(action, transport).await?;
             }
@@ -466,14 +462,7 @@ impl Ahp {
         self.plugin.is_some() && !self.skills_ready
     }
     fn nonce(&self) -> String {
-        let captured = crate::assignment::plugin::nonce(
-            self.config.plugin_revision.as_deref(),
-            &self.client_id,
-        );
-        match self.role {
-            Role::Service { generation } => service_nonce(&captured, generation),
-            Role::Owner | Role::Observer => captured,
-        }
+        crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &self.client_id)
     }
     /// A recovery worker carries what its own read-only observer learned
     /// about this editor instance into the service connection that follows.
@@ -753,49 +742,33 @@ impl Ahp {
         }
         Ok(session)
     }
-    /// One chat's saved state as a fresh observer reads it, after checking it
-    /// is still the conversation `action` captured. Each read is verified
-    /// against its own action, so one observer can read a whole checkpoint.
-    pub async fn history(&mut self, action: &ActionRecord, chat: &str) -> Result<Value> {
-        let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
-        let session = self.snapshot(&action.session).await?;
-        config
-            .verify_session(&session, chat, config.target.provider.as_deref())
-            .map_err(str::to_owned)?;
-        self.snapshot(chat).await
-    }
     /// Whether the exact session can take this action's plugin service back.
     /// Asked with a fresh identity, before the original client is presented.
-    /// `generations` is how many recovered services have published before.
-    pub async fn service_claim(
-        &mut self,
-        a: &ActionRecord,
-        chat: &str,
-        generations: u64,
-    ) -> Result<ServiceClaim> {
+    pub async fn service_claim(&mut self, a: &ActionRecord, chat: &str) -> Result<ServiceClaim> {
         let session = self.recorded_session(a, chat).await?;
         if !approval_granted(&self.route, &session) {
             return Ok(ServiceClaim::PolicyChanged);
         }
-        if session["activeClient"]["clientId"]
-            .as_str()
-            .is_some_and(|id| id != a.client_id.as_str())
-        {
-            return Ok(ServiceClaim::Unrelated);
+        // Session ownership is the `activeClients` array, and every entry
+        // counts. A disconnected client stays listed for a grace period, so
+        // our own ID may still be there. A session that does not report the
+        // array has not shown that nobody else owns it.
+        let Some(clients) = session["activeClients"].as_array() else {
+            return Ok(ServiceClaim::Unverified);
+        };
+        for client in clients {
+            match client["clientId"].as_str() {
+                Some(id) if id == a.client_id.as_str() => {}
+                Some(_) => return Ok(ServiceClaim::Unrelated),
+                None => return Ok(ServiceClaim::Unverified),
+            }
         }
         let Some(root) = &self.config.target.plugin_root else {
             return Ok(ServiceClaim::Free);
         };
         let uri = Plugin::open(root).map_err(str::to_owned)?.uri;
-        let captured =
+        let nonce =
             crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &a.client_id);
-        // Our client may still show the original owner's publication or an
-        // earlier recovered service's. Anything else is not this binding.
-        let published = |nonce: &Value| {
-            *nonce == captured
-                || (1..=generations)
-                    .any(|generation| *nonce == service_nonce(&captured, generation))
-        };
         for item in session["customizations"].as_array().into_iter().flatten() {
             let ours = item["clientId"] == a.client_id;
             if !ours && (item["id"] == uri || item["uri"] == uri) {
@@ -803,7 +776,7 @@ impl Ahp {
             }
             if ours
                 && item["type"] == "plugin"
-                && (item["id"] != uri || item["uri"] != uri || !published(&item["nonce"]))
+                && (item["id"] != uri || item["uri"] != uri || item["nonce"] != nonce)
             {
                 return Ok(ServiceClaim::Changed);
             }
@@ -812,18 +785,21 @@ impl Ahp {
     }
     /// Republish the original client's captured plugin on its exact session
     /// through the host's active-client action, then wait for the required
-    /// skills under this generation's own nonce. The sequence is already
-    /// durable in the service record. This creates no session and starts no
-    /// turn.
+    /// skills. The plugin URI and nonce are exactly the captured ones, and the
+    /// sequence is already durable in the service record. This creates no
+    /// session and starts no turn.
+    ///
+    /// A host may satisfy an unchanged URI and nonce from its plugin cache
+    /// without reading anything. Loaded skills therefore show the session has
+    /// the plugin, not that reads reach this process.
     pub async fn restore_customizations(
         &mut self,
         a: &ActionRecord,
         reserved: Reserved,
     ) -> Result<()> {
-        if !matches!(self.role, Role::Service { .. }) || self.plugin.is_none() {
+        if self.role != Role::Service || self.plugin.is_none() {
             return Err("only a plugin service can restore customizations".into());
         }
-        self.skills_ready = false;
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "dispatchAction",
@@ -889,9 +865,9 @@ mod tests {
             socket: Some(left),
             connected: true,
             role: if with_plugin {
-                Role::Owner
+                super::Role::Owner
             } else {
-                Role::Observer
+                super::Role::Observer
             },
             transport: Transport::captured(&route).unwrap(),
             saved_accepted_turn: false,

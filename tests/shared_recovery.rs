@@ -36,8 +36,11 @@ const SKILL: &str = "Prefer the narrowest change that keeps the promise.\n";
 /// One saved session as a host durably holds it.
 #[derive(Clone, Default)]
 struct Session {
-    /// The session's active client.
+    /// The client that created the session. It stays an active client
+    /// through the host's disconnect grace, and is empty once that expires.
     owner: String,
+    /// Other clients active on the session.
+    others: Vec<String>,
     chat: String,
     workspace: Value,
     config: Value,
@@ -129,11 +132,18 @@ impl State {
             );
         }
         if let Some(session) = self.saved.sessions.get(channel) {
+            // Ownership is an array; the singular form is only a request shape.
+            let active = session
+                .others
+                .iter()
+                .chain((!session.owner.is_empty()).then_some(&session.owner))
+                .map(|client| json!({"clientId":client}))
+                .collect::<Vec<_>>();
             let customizations = session.plugin.iter().map(|plugin| {
                 json!({"type":"plugin","id":plugin["uri"],"uri":plugin["uri"],"clientId":plugin["clientId"],"nonce":plugin["nonce"],"load":{"kind":if plugin["loaded"] == true {"loaded"} else {"loading"}},"children":[{"type":"skill","name":"rule"}]})
             }).collect::<Vec<_>>();
             return Some(
-                json!({"resource":channel,"provider":PROVIDER,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat}],"activeClient":{"clientId":session.owner},"customizations":customizations,"inputNeeded":[]}),
+                json!({"resource":channel,"provider":PROVIDER,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat}],"activeClients":active,"customizations":customizations,"inputNeeded":[]}),
             );
         }
         let session = self.saved.sessions.values().find(|s| s.chat == channel)?;
@@ -166,10 +176,10 @@ impl State {
                 Some(turn) if turn["id"] == accepted => json!({
                     "version":1,"acceptedTurnId":accepted,"status":"match",
                     "replayTurnId":session.replay_id.as_deref().unwrap_or(accepted),
-                    "provenance":if session.replay_id.is_some() {
-                        json!({"kind":"root-event","eventId":"event-1"})
-                    } else {
-                        json!({"kind":"direct"})
+                    // This producer's returned root turn carries its event's ID.
+                    "provenance":match &session.replay_id {
+                        Some(replay) => json!({"kind":"root-event","eventId":replay}),
+                        None => json!({"kind":"direct"}),
                     },
                     "terminalEvidence":match &session.recorded {
                         Some(turn) => json!({"kind":"recorded-accepted-terminal","digest":"d".repeat(64),"turn":turn}),
@@ -295,10 +305,12 @@ impl State {
                         let published = &action["activeClient"]["customizations"][0];
                         self.publications.push(json!({"connection":client,"clientId":action["activeClient"]["clientId"],"nonce":published["nonce"],"clientSeq":params["clientSeq"]}));
                         let session = self.saved.sessions.get_mut(channel).unwrap();
-                        // Only the session's own client may publish for it.
-                        if session.owner == *client
+                        // A client publishes only for itself, and only on a
+                        // session it already owns or that nobody owns.
+                        if (session.owner.is_empty() || session.owner == *client)
                             && action["activeClient"]["clientId"] == client.as_str()
                         {
+                            session.owner = client.clone();
                             session.plugin = Some(
                                 json!({"uri":published["uri"],"nonce":published["nonce"],"clientId":client,"loaded":false}),
                             );
@@ -375,6 +387,16 @@ impl Host {
                 session.recorded = Some(turn.clone());
             }
             session.durable += 1;
+        });
+    }
+
+    /// The disconnect grace ends: the absent client is no longer active on
+    /// the session, and its published plugin goes with it.
+    fn expire(&self, session: &str) {
+        self.with(|state| {
+            let session = state.saved.sessions.get_mut(session).unwrap();
+            session.owner.clear();
+            session.plugin = None;
         });
     }
 
@@ -744,9 +766,32 @@ async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     assert_eq!(dead["owner"]["skills"], "unavailable");
     assert!(host.with(|state| state.publications.is_empty()));
 
-    // Two coordinator requests at once, one scoped to the exact reference.
     let scoped =
         json!({"version":1,"actions":[{"store":enrolled["stores"][0],"action":work.reference}]});
+    // A session another client is active on is not taken from it.
+    host.with(|state| {
+        state
+            .saved
+            .sessions
+            .get_mut(work.session())
+            .unwrap()
+            .others
+            .push("another-client".into())
+    });
+    let refused = fixture.admission("recover", scoped.clone()).await.unwrap();
+    assert_eq!(decisions(&refused), ["refused"], "{refused}");
+    assert_eq!(refused["actions"][0]["reason"], "unrelated-active-client");
+    host.with(|state| {
+        state
+            .saved
+            .sessions
+            .get_mut(work.session())
+            .unwrap()
+            .others
+            .clear()
+    });
+
+    // Two coordinator requests at once, one scoped to the exact reference.
     let (first, second) = tokio::join!(
         fixture.admission("recover", json!({"version":1})),
         fixture.admission("recover", scoped.clone())
@@ -765,22 +810,15 @@ async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     assert!(serving["owner"]["service"]["readyAt"].is_string());
     assert_eq!(serving["owner"]["skills"], "serving");
     assert_ne!(serving["owner"]["pid"], running["owner"]["pid"]);
-    // At most one service: one publication, as the original client, under
-    // this generation's own nonce and a sequence the journal never used.
-    let publications = host.with(|state| state.publications.clone());
-    assert_eq!(publications.len(), 1, "{publications:?}");
-    assert_eq!(publications[0]["clientId"], work.action["clientId"]);
-    assert_eq!(
-        publications[0]["nonce"],
-        format!("{}:service-1", original_nonce.as_str().unwrap())
-    );
-    assert_eq!(publications[0]["clientSeq"], 2);
+    // Within the host's disconnect grace the session still holds the
+    // original client's plugin. Connecting as that client is what moves the
+    // host's reads to the replacement; nothing is published again.
+    assert!(host.with(|state| state.publications.is_empty()));
     // Asking again finds the live service and leaves it alone.
     let again = fixture.admission("recover", scoped.clone()).await.unwrap();
     assert_eq!(decisions(&again), ["running"]);
-    assert_eq!(host.with(|state| state.publications.len()), 1);
 
-    // A skill read made only now is answered by the replacement.
+    // A skill read made only now is answered by the replacement process.
     let late = |host: &Host, purpose: &'static str| {
         host.with(|state| state.read(work.session(), purpose, "skills/rule/SKILL.md"));
     };
@@ -805,28 +843,35 @@ async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     assert_eq!(read["body"], SKILL);
     assert_eq!(read["clientId"], work.action["clientId"]);
 
-    // The replacement dies too. A second recovery is a new generation.
+    // The replacement dies too, and this time the host's grace runs out
+    // before anyone recovers: the session no longer holds the plugin.
     kill(&serving["owner"]["pid"]);
     owner_state(fixture, &work, "needs-recovery").await;
+    host.expire(work.session());
     let second = fixture.admission("recover", scoped).await.unwrap();
     assert_eq!(decisions(&second), ["restored"], "{second}");
     let replaced = owner_state(fixture, &work, "running").await;
     assert_eq!(replaced["owner"]["service"]["generation"], 2);
+    // The plugin is republished once, as the original client, with the
+    // captured nonce unchanged and a sequence no earlier process used.
     let publications = host.with(|state| state.publications.clone());
-    assert_eq!(publications.len(), 2);
-    assert_eq!(
-        publications[1]["nonce"],
-        format!("{}:service-2", original_nonce.as_str().unwrap())
-    );
-    assert_eq!(publications[1]["clientSeq"], 3);
+    assert_eq!(publications.len(), 1, "{publications:?}");
+    assert_eq!(publications[0]["clientId"], work.action["clientId"]);
+    assert_eq!(publications[0]["nonce"], original_nonce);
+    assert_eq!(publications[0]["clientSeq"], 3);
     late(&host, "after-second-recovery");
     assert_eq!(answered("after-second-recovery").await["body"], SKILL);
-    assert!(
-        fixture.status(&work.store, &work.reference).await["owner"]["resourceReads"]
-            .as_u64()
-            .unwrap()
-            >= 2
-    );
+    // The service samples its counters between polls, so they follow shortly.
+    let served = &work;
+    eventually("recorded reads", || async move {
+        let status = fixture.status(&served.store, &served.reference).await;
+        if status["owner"]["resourceReads"].as_u64() >= Some(2) {
+            Ok(())
+        } else {
+            Err(status.to_string())
+        }
+    })
+    .await;
 
     // The original turn finishes and its exact result is collected.
     host.finish(work.session(), true);
@@ -906,8 +951,12 @@ async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_co
         blocked["blockers"][0]["reason"],
         "unresolved-action-needs-review"
     );
-    let retained = json!([{"store":enrolled["stores"][0],"operation":stranded.reference["operation"],"key":"review","recordSha256":format!("{:x}", Sha256::digest(&bytes[1])),"reason":"Accepted; its owner stopped before a result"}]);
-    let before = checkpoint(retained.clone()).await;
+    // Each checkpoint reviews the stranded journal as it is at that moment.
+    let retained = || {
+        let reviewed = format!("{:x}", Sha256::digest(fs::read(&stranded.record).unwrap()));
+        json!([{"store":enrolled["stores"][0],"operation":stranded.reference["operation"],"key":"review","recordSha256":reviewed,"reason":"Accepted; its owner stopped before a result"}])
+    };
+    let before = checkpoint(retained()).await;
     assert_eq!(before["ready"], true, "{before}");
     assert_eq!(before["chats"], 2);
     let at_first_checkpoint = source.saved();
@@ -947,7 +996,7 @@ async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_co
     // The first checkpoint no longer describes the source.
     let stale = switch(&before, "g2", "replace").await.unwrap_err();
     assert!(stale.contains("fresh checkpoint"), "{stale}");
-    let current = checkpoint(retained.clone()).await;
+    let current = checkpoint(retained()).await;
     assert_eq!(current["ready"], true, "{current}");
     assert_eq!(current["chats"], 3);
     // Against the fresh checkpoint the outdated destination is refused, and
@@ -1048,7 +1097,7 @@ async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_co
     // checkpoint, and an old instance that lacks the latest history is
     // refused however reachable it is.
     fixture.pause().await;
-    let latest = checkpoint(retained).await;
+    let latest = checkpoint(retained()).await;
     assert_eq!(latest["ready"], true, "{latest}");
     assert_eq!(latest["chats"], 4);
     let refused = switch(&latest, "g2", "rollback").await.unwrap();
