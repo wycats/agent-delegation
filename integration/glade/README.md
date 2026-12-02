@@ -133,6 +133,12 @@ restores a service. Two results gain optional detail:
   evidence for it. The replay has its own ID and may hold partial output. It is
   not a finished review and not a reason to start another.
 
+Saved replay reads persisted history. Text still streaming in the editor may
+not have reached that history yet, so a missing partial does not mean the
+review produced no output. When the host records a terminal checkpoint,
+collection returns that original terminal snapshot, including the partial
+output the host retained if the review ended in an error.
+
 `reconcile_review` returns `observed` when it read through the shared binding
 or asked the host about the accepted turn. See
 [shared recovery](../../docs/shared-recovery.md) for the coordinator's

@@ -142,6 +142,42 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     }
     fs::canonicalize(path).map_err(|_| "admission path unavailable".into())
 }
+/// Resolve a store before creating anything. Existing ancestor aliases keep
+/// their filesystem meaning; only missing normal path components are appended.
+/// In particular, never lexically erase an unresolved `..` across a symlink.
+fn canonical_store(root: &Path) -> Result<PathBuf> {
+    if !root.is_absolute() {
+        return Err("admission paths must be absolute".into());
+    }
+    let mut ancestor = root;
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if missing.is_empty() && (meta.file_type().is_symlink() || !meta.is_dir()) {
+                    return Err("registered stores must be directories, not links".into());
+                }
+                let mut resolved = canonical(ancestor)?;
+                if !fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir()) {
+                    return Err("registered store ancestor must be a directory".into());
+                }
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(std::path::Component::Normal(name)) = ancestor.components().next_back()
+                else {
+                    return Err("invalid unresolved registered store path".into());
+                };
+                missing.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or("invalid registered store path")?;
+            }
+            Err(_) => return Err("registered store unavailable".into()),
+        }
+    }
+}
 fn load(control: &Path) -> Result<Control> {
     let state: Control = read(&control.join(STATE))?;
     let scope = &state.scope;
@@ -656,17 +692,7 @@ pub(super) fn join(root: &Path, control: &Path) -> Result<()> {
     }
     // A damaged existing member is not repaired by adding another.
     coverage(&control, &state)?;
-    let root = match fs::symlink_metadata(root) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return Err("registered stores must be directories, not links".into());
-        }
-        Ok(_) => canonical(root)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            canonical(root.parent().ok_or("invalid registered store path")?)?
-                .join(root.file_name().ok_or("invalid registered store path")?)
-        }
-        Err(_) => return Err("registered store unavailable".into()),
-    };
+    let root = canonical_store(root)?;
     if state.scope.stores.contains(&root) {
         // Another first use of this store finished while this one waited.
         return Ok(());
@@ -753,21 +779,7 @@ fn enroll(control: &Path, request: &Path) -> Result<Value> {
         Err(_) => return Err("admission control unavailable".into()),
     };
     for root in &mut request.stores {
-        *root = match fs::symlink_metadata(&*root) {
-            // A link standing in for the store would let two names enroll one journal.
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err("registered stores must be directories, not links".into());
-            }
-            Ok(meta) if meta.is_dir() => canonical(root)?,
-            Ok(_) => return Err("registered stores must be directories, not links".into()),
-            // A store that does not exist yet is named through its existing
-            // parent. Nothing is created until the whole request validates.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                canonical(root.parent().ok_or("invalid registered store path")?)?
-                    .join(root.file_name().ok_or("invalid registered store path")?)
-            }
-            Err(_) => return Err("registered store unavailable".into()),
-        };
+        *root = canonical_store(root)?;
         if root.starts_with(&control) || control.starts_with(&*root) {
             return Err("admission control and stores must be separate directories".into());
         }
@@ -1023,6 +1035,31 @@ mod tests {
     use super::*;
     use crate::action::{self, Begin, Stage, store::Store};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_store_resolution_is_read_only_and_preserves_ancestor_meaning() {
+        let temp = TempDir::new().unwrap();
+        let base = canonical(temp.path()).unwrap();
+        let nested = base.join("missing/deep/store");
+        assert_eq!(canonical_store(&nested).unwrap(), nested);
+        assert!(!base.join("missing").exists());
+        std::os::unix::fs::symlink(&base, base.join("alias")).unwrap();
+        assert_eq!(
+            canonical_store(&base.join("alias/missing/deep/store")).unwrap(),
+            nested
+        );
+        assert!(canonical_store(&base.join("alias")).is_err());
+        std::os::unix::fs::symlink(base.join("absent"), base.join("broken")).unwrap();
+        assert!(canonical_store(&base.join("broken/child/store")).is_err());
+        fs::write(base.join("file"), b"preserve").unwrap();
+        assert!(canonical_store(&base.join("file/child/store")).is_err());
+        assert!(canonical_store(&base.join("missing/../other/store")).is_err());
+        assert!(!base.join("absent").exists());
+        assert!(!base.join("missing").exists());
+        assert!(!base.join("other").exists());
+        assert_eq!(fs::read(base.join("file")).unwrap(), b"preserve");
+    }
 
     fn write(root: &Path, name: &str, value: Value) -> PathBuf {
         let path = root.join(name);

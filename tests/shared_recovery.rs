@@ -750,6 +750,114 @@ fn decisions(report: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn nested_new_stores_need_no_precreated_parent_for_join_or_enrollment() {
+    for mode in ["join", "enroll", "extend"] {
+        let fixture = Fixture::new();
+        if mode != "enroll" {
+            fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[fixture.dir.join("member")],"runtime":fixture.runtime("g1")})).await.unwrap();
+        }
+        // Existing ancestor aliases are supported, but membership uses the
+        // resolved path rather than an alternate spelling of the same store.
+        std::os::unix::fs::symlink(&fixture.dir, fixture.dir.join("alias")).unwrap();
+        let root = fixture.dir.join("alias/new/nested/store");
+        let resolved = fixture.dir.join("new/nested/store");
+        assert!(!root.parent().unwrap().exists());
+        if mode == "join" {
+            let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"nested","recordedInput":{}});
+            let prepared = fixture
+                .action(
+                    "prepare",
+                    &root,
+                    json!({"original":original,"keys":["review"],"sharedControl":fixture.control}),
+                )
+                .await;
+            assert!(
+                root.join(prepared["operation"].as_str().unwrap())
+                    .join("record.json")
+                    .is_file()
+            );
+        } else {
+            fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":if mode == "extend" {Some(0)} else {None},"stores":[root],"runtime":fixture.runtime("g1")})).await.unwrap();
+        }
+        let state = fixture.scope().await;
+        assert!(
+            state["stores"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(resolved))
+        );
+        for marker in [
+            ".admission.json",
+            ".admission-required.json",
+            ".runtime-required.json",
+        ] {
+            assert!(root.join(marker).is_file());
+        }
+    }
+}
+
+#[tokio::test]
+async fn nested_store_validation_does_not_create_paths_before_scope_checks() {
+    for mode in ["join", "enroll"] {
+        for invalid in [
+            "control-overlap",
+            "member-overlap",
+            "ancestor-alias-overlap",
+            "store-link",
+            "missing-control",
+            "parent-traversal",
+        ] {
+            let fixture = Fixture::new();
+            let member = fixture.dir.join("member");
+            fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[member],"runtime":fixture.runtime("g1")})).await.unwrap();
+            let (root, forbidden) = match invalid {
+                "control-overlap" => (
+                    fixture.control.join("new/deep/store"),
+                    fixture.control.join("new"),
+                ),
+                "member-overlap" => (member.join("new/deep/store"), member.join("new")),
+                "ancestor-alias-overlap" => {
+                    let alias = fixture.dir.join("alias");
+                    std::os::unix::fs::symlink(&member, &alias).unwrap();
+                    (alias.join("new/deep/store"), member.join("new"))
+                }
+                "store-link" => {
+                    let target = fixture.dir.join("target");
+                    fs::create_dir(&target).unwrap();
+                    let alias = fixture.dir.join("alias");
+                    std::os::unix::fs::symlink(&target, &alias).unwrap();
+                    (alias, target.join(".admission.json"))
+                }
+                "parent-traversal" => (
+                    fixture.dir.join("missing/../new/deep/store"),
+                    fixture.dir.join("missing"),
+                ),
+                "missing-control" => {
+                    fs::remove_file(fixture.control.join("control.json")).unwrap();
+                    (fixture.dir.join("new/deep/store"), fixture.dir.join("new"))
+                }
+                _ => unreachable!(),
+            };
+            let control_before = fs::read(fixture.control.join("control.json")).ok();
+            let outcome = if mode == "join" {
+                let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"invalid","recordedInput":{}});
+                fixture.native(&["action", "prepare", root.to_str().unwrap()], Some(&json!({"original":original,"keys":["review"],"sharedControl":fixture.control}))).await
+            } else {
+                fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":0,"stores":[root],"runtime":fixture.runtime("g1")})).await
+            };
+            assert!(outcome.is_err(), "{mode}/{invalid}: {outcome:?}");
+            assert!(!forbidden.exists(), "{mode}/{invalid}");
+            assert!(!fixture.dir.join("new").exists(), "{mode}/{invalid}");
+            assert_eq!(
+                fs::read(fixture.control.join("control.json")).ok(),
+                control_before,
+                "{mode}/{invalid}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_enrolled_callers_prepare_and_launch_retain_unavailable_admission() {
     for damage in [
         "missing-control",
