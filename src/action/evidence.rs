@@ -269,17 +269,51 @@ pub(super) fn validate_literal(action: &ActionRecord, saved: &Value) -> Result<V
             mapping.recorded_terminal.as_ref(),
         ),
     };
-    let conflict = match (&action.terminal, terminal) {
-        (Some(retained), Some(recorded)) => retained != recorded,
-        _ => false,
-    };
+    let (comparison, raw_snapshots_differ) = compare_terminals(action, terminal)?;
     Ok(
         json!({"validated":true,"session":action.session,"chat":chat,
         "acceptedTurnId":action.turn_id,"recoveryIdentity":{"version":1,"digest":identity},
         "acceptedTurnStatus":status,"terminalEvidence":evidence,
         "nativeTerminalRetained":action.terminal.is_some(),"hostRecordedTerminal":terminal.is_some(),
-        "terminalConflict":conflict,"writesPerformed":false,"terminalSynthesized":false}),
+        "terminalComparison":comparison,"rawSnapshotsDiffer":raw_snapshots_differ,
+        "terminalConflict":comparison == "conflict","writesPerformed":false,"terminalSynthesized":false}),
     )
+}
+
+/// Compare snapshots without changing either result's authority or bytes.
+/// Copilot projects the model spelling for non-editor clients. Reuse the same
+/// narrowly scoped matcher as exact-turn validation, then require every other
+/// field to compare exactly. In particular, this adds no numeric tolerance or
+/// normalization of outcomes, response parts, tools, usage, or history identity.
+fn compare_terminals(
+    action: &ActionRecord,
+    recorded: Option<&Value>,
+) -> Result<(&'static str, Option<bool>)> {
+    let (Some(retained), Some(recorded)) = (&action.terminal, recorded) else {
+        return Ok(("not-compared", None));
+    };
+    if retained == recorded {
+        return Ok(("exact", Some(false)));
+    }
+    let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
+    let provider = config.target.provider.as_deref();
+    if provider == Some("copilotcli")
+        && config
+            .target
+            .model
+            .matches_observed(&retained["message"]["model"], provider)
+        && config
+            .target
+            .model
+            .matches_observed(&recorded["message"]["model"], provider)
+    {
+        let mut comparable = recorded.clone();
+        comparable["message"]["model"] = retained["message"]["model"].clone();
+        if &comparable == retained {
+            return Ok(("copilot-model-projection", Some(true)));
+        }
+    }
+    Ok(("conflict", Some(true)))
 }
 
 /// The companion record. It ties the host's answer and the unmodified

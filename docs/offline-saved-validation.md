@@ -26,6 +26,19 @@ input hashes and reports only identities, accepted-turn status, terminal evidenc
 presence and any conflict with a locally retained terminal. No prompt or answer
 text is printed.
 
+`terminalComparison` distinguishes `exact`, `copilot-model-projection`,
+`conflict`, and `not-compared` (when either terminal is absent). Copilot can
+project `thinkingLevel` to `reasoningEffort` for a non-editor client while its
+checkpoint retains the original spelling. The projection classification uses
+the existing provider-specific model matcher on both snapshots and requires
+every non-model field to compare exactly. It does not tolerate numeric drift or
+normalize outcomes, response parts, tools, usage, or recovery identities.
+`rawSnapshotsDiffer` reports whether the parsed, otherwise unmodified terminal
+values differ, or null when they were not compared. It is not a byte comparison
+or a comparison of the original JSON number spellings. The original native
+result and host snapshot remain unchanged even when their model spellings are
+equivalent.
+
 Successful validation is not adoption approval. `unresolved`, `ambiguous` and
 `terminalConflict: true` can all appear with exit zero. The external coordinator
 must reject conflicts and explicitly preserve uncertainty. A recorded terminal

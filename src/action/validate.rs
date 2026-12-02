@@ -173,6 +173,8 @@ mod tests {
         let value = f.unchanged_after(|| saved(&f.root, &f.request)).unwrap();
         assert_eq!(value["acceptedTurnStatus"], "match");
         assert_eq!(value["terminalConflict"], false);
+        assert_eq!(value["terminalComparison"], "exact");
+        assert_eq!(value["rawSnapshotsDiffer"], false);
         assert_eq!(
             value["inputs"]["journal"]["sha256"],
             hash(&fs::read(&f.journal).unwrap())
@@ -207,6 +209,8 @@ mod tests {
         let value = f.unchanged_after(|| saved(&f.root, &f.request)).unwrap();
         assert_eq!(value["hostRecordedTerminal"], false);
         assert_eq!(value["nativeTerminalRetained"], false);
+        assert_eq!(value["terminalComparison"], "not-compared");
+        assert_eq!(value["rawSnapshotsDiffer"], Value::Null);
         let f = Fixture::new(true);
         f.alter(|v| {
             v["acceptedTurn"]["terminalEvidence"]["turn"]["responseParts"][0]["content"] =
@@ -214,6 +218,62 @@ mod tests {
         });
         let value = f.unchanged_after(|| saved(&f.root, &f.request)).unwrap();
         assert_eq!(value["terminalConflict"], true);
+        assert_eq!(value["terminalComparison"], "conflict");
+        assert_eq!(value["rawSnapshotsDiffer"], true);
         assert_eq!(value["terminalSynthesized"], false);
+    }
+
+    #[test]
+    fn supported_model_projection_is_visible_without_replacing_the_retained_result() {
+        let f = Fixture::new(true);
+        f.alter(|v| {
+            v["acceptedTurn"]["terminalEvidence"]["turn"]["message"]["model"]["config"] =
+                json!({"reasoningEffort":"high"});
+        });
+        let value = f.unchanged_after(|| saved(&f.root, &f.request)).unwrap();
+        assert_eq!(value["terminalComparison"], "copilot-model-projection");
+        assert_eq!(value["rawSnapshotsDiffer"], true);
+        assert_eq!(value["terminalConflict"], false);
+        assert_eq!(value["nativeTerminalRetained"], true);
+        assert_eq!(value["hostRecordedTerminal"], true);
+        assert_eq!(value["terminalSynthesized"], false);
+    }
+
+    #[test]
+    fn model_projection_cannot_hide_an_outcome_response_tool_or_metadata_difference() {
+        for (pointer, value) in [
+            ("/state", json!("cancelled")),
+            ("/responseParts/0/content", json!("changed result")),
+            ("/error", json!({"message":"new error"})),
+            ("/toolCalls", json!([{"id":"new-tool","result":"changed"}])),
+            ("/usage", json!({"outputTokens":12})),
+        ] {
+            let f = Fixture::new(true);
+            f.alter(|v| {
+                let turn = &mut v["acceptedTurn"]["terminalEvidence"]["turn"];
+                turn["message"]["model"]["config"] = json!({"reasoningEffort":"high"});
+                if let Some(existing) = turn.pointer_mut(pointer) {
+                    *existing = value;
+                } else {
+                    turn[pointer.strip_prefix('/').unwrap()] = value;
+                }
+            });
+            let value = f.unchanged_after(|| saved(&f.root, &f.request)).unwrap();
+            assert_eq!(value["terminalComparison"], "conflict", "{pointer}");
+            assert_eq!(value["rawSnapshotsDiffer"], true);
+            assert_eq!(value["terminalConflict"], true);
+        }
+        for config in [
+            json!({"reasoningEffort":"low"}),
+            json!({"reasoningEffort":"high","thinkingLevel":"low"}),
+            json!({"reasoningEffort":"high","contextSize":200000}),
+        ] {
+            let f = Fixture::new(true);
+            f.alter(|v| {
+                v["acceptedTurn"]["terminalEvidence"]["turn"]["message"]["model"]["config"] =
+                    config;
+            });
+            assert!(f.unchanged_after(|| saved(&f.root, &f.request)).is_err());
+        }
     }
 }
