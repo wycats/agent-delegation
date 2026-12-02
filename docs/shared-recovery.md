@@ -272,6 +272,7 @@ mechanics as `launch` and reports:
 | `decision` | Meaning |
 | --- | --- |
 | `restored` | A new service generation is connected and serving |
+| `starting` | A replacement holds the lifetime lock and is checking the host; it is not yet serving |
 | `running` | An owner or service is already alive. It was left alone |
 | `not-needed` | A result is retained, or the action was refused or closed |
 | `not-managed` | The action never had a managed owner |
@@ -282,7 +283,14 @@ mechanics as `launch` and reports:
 A worker takes the action's lifetime lock before doing anything else. If
 another owner or service holds it, the worker exits and nothing is replaced.
 Repeated and concurrent requests therefore yield at most one service. Under
-the lock it rereads the journal, resolves the store's binding and, with a
+the journal guard it publishes its own PID with `recovery.outcome: "checking"`
+and clears the prior process's connection, skill and turn-observation flags.
+Status reads take the same guard, so they cannot attribute a replacement's
+held lifetime lock to the old PID. The previous `service` generation, sequence
+and readiness timestamps, plus resource-read counters and timestamps, remain
+historical while checking; they do not establish the new worker's readiness.
+No new generation is reserved yet. The worker releases the journal guard before
+host reads or retry waits. With the lifetime lock held, it resolves the store's binding and, with a
 fresh read-only identity, establishes that:
 
 - the exact session and chat are the conversation the action captured;

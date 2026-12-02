@@ -68,7 +68,8 @@ export interface SavedRelation {
   terminalEvidence: "unconfirmed" | "recorded-accepted-terminal";
   replayState: string | null;
 }
-/** A recovered service, apart from the submission's original dispatch identity. */
+/** A recovered service, apart from the submission's original dispatch identity.
+ * While recovery is checking, these fields describe the previous generation. */
 export interface ServiceGeneration {
   generation: number;
   startedAt: string;
@@ -80,6 +81,7 @@ export interface ServiceGeneration {
 export interface RecoveryAttempt {
   at: string;
   outcome:
+    | "checking"
     | "restored"
     | "uncertain"
     | "turn-unobserved"
@@ -506,6 +508,7 @@ function validateResponse(verb: string, value: unknown): void {
         text(recovery.at, "response.owner.recovery.at");
         if (
           ![
+            "checking",
             "restored",
             "uncertain",
             "turn-unobserved",

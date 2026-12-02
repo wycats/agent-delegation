@@ -98,6 +98,8 @@ struct State {
     requests: u64,
     subscriptions: Vec<String>,
     initial_subscriptions: Vec<Value>,
+    defer_saved_read: bool,
+    deferred_saved_reply: Option<(mpsc::UnboundedSender<Value>, Value)>,
 }
 
 impl State {
@@ -351,12 +353,20 @@ impl State {
                 }
                 None
             }
-            "vscode/readSavedChat" => match self.saved_chat(params) {
-                Some(saved) => result(saved),
-                None => Some(
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unknown saved chat"}}),
-                ),
-            },
+            "vscode/readSavedChat" => {
+                let reply = match self.saved_chat(params) {
+                    Some(saved) => result(saved),
+                    None => Some(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unknown saved chat"}}),
+                    ),
+                };
+                if std::mem::take(&mut self.defer_saved_read) {
+                    self.deferred_saved_reply = Some((sender.clone(), reply.unwrap()));
+                    None
+                } else {
+                    reply
+                }
+            }
             other => panic!("unexpected request: {other}"),
         }
     }
@@ -1090,6 +1100,86 @@ async fn an_owner_failure_before_recording_is_a_launch_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_startup_never_borrows_the_dead_owners_readiness() {
+    let fixture = Fixture::new();
+    let host = fixture.host("g1", Saved::default());
+    fixture.publish(&[&host]);
+    let store = fixture.dir.join("reviews");
+    fixture
+        .admission(
+            "enroll",
+            json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[store],"runtime":fixture.runtime("g1")}),
+        )
+        .await
+        .unwrap();
+    fixture.resume().await;
+    let route = fixture.route("skilled", None, true);
+    let work = fixture.start(&store, "call-1", &route, false).await;
+    let mut previous = owner_state(&fixture, &work, "running").await;
+    let original = fs::read(&work.record).unwrap();
+    let scoped = json!({"version":1,"actions":[{"store":store,"action":work.reference}]});
+
+    // Cover both an original owner and an earlier recovered service: neither
+    // one's PID or readiness belongs to the worker currently checking the host.
+    for generation in 1..=2 {
+        kill(&previous["owner"]["pid"]);
+        owner_state(&fixture, &work, "needs-recovery").await;
+        host.with(|state| state.defer_saved_read = true);
+        let inspect_startup = async {
+            eventually("recovery passive read is held", || async {
+                host.with(|state| {
+                    state
+                        .deferred_saved_reply
+                        .as_ref()
+                        .map(|_| ())
+                        .ok_or_else(|| "recovery has not requested saved history".into())
+                })
+            })
+            .await;
+            // Both local observations must finish while the network reply is
+            // withheld. A journal guard held over that await would deadlock.
+            let observations = tokio::time::timeout(Duration::from_secs(5), async {
+                let status = fixture.status(&store, &work.reference).await;
+                let repeated = fixture.admission("recover", scoped.clone()).await.unwrap();
+                (status, repeated)
+            })
+            .await;
+            let (sender, reply) = host.with(|state| state.deferred_saved_reply.take().unwrap());
+            sender.send(reply).unwrap();
+            observations.expect("local status/recover must not wait for a host read")
+        };
+        let (restored, (starting, repeated)) = tokio::join!(
+            fixture.admission("recover", scoped.clone()),
+            inspect_startup
+        );
+        let restored = restored.unwrap();
+        // Track the actual replacement before asserting intermediate snapshots,
+        // so a failing regression still cleans up its detached worker.
+        let serving = fixture.status(&store, &work.reference).await;
+        for status in [&starting, &repeated["actions"][0]["status"]] {
+            assert_ne!(status["owner"]["pid"], previous["owner"]["pid"], "{status}");
+            assert_eq!(status["owner"]["pid"], serving["owner"]["pid"]);
+            assert_eq!(status["owner"]["connected"], false);
+            assert_eq!(status["owner"]["transportConnected"], false);
+            assert_eq!(status["owner"]["skills"], "unavailable");
+            assert_eq!(status["observation"]["state"], "unknown");
+            assert_eq!(status["owner"]["recovery"]["outcome"], "checking");
+            assert_eq!(status["owner"]["service"], previous["owner"]["service"]);
+        }
+        assert_eq!(decisions(&repeated), ["starting"]);
+        assert_eq!(decisions(&restored), ["restored"]);
+        assert_eq!(serving["owner"]["service"]["generation"], generation);
+        assert!(serving["owner"]["service"]["readyAt"].is_string());
+        assert_eq!(serving["owner"]["skills"], "serving");
+        assert_eq!(fs::read(&work.record).unwrap(), original);
+        assert_eq!(host.with(|state| (state.creates, state.sends)), (1, 1));
+        previous = serving;
+    }
+    host.finish(work.session(), true);
+    collected(&fixture, &work).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     let owned = Fixture::new();
     let fixture = &owned;
@@ -1173,7 +1263,7 @@ async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     assert!(both.contains(&"restored"), "{first} {second}");
     assert!(
         both.iter()
-            .all(|decision| matches!(*decision, "restored" | "running")),
+            .all(|decision| matches!(*decision, "restored" | "running" | "starting")),
         "{first} {second}"
     );
     let serving = owner_state(fixture, &work, "running").await;

@@ -186,14 +186,41 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
     if !admission::is_registered(store.root())? {
         return Err("service recovery requires a registered store".into());
     }
-    // Validate the external address before deriving any owner file path.
-    drop(store.lock_manifest_ref(reference)?);
-    let lifetime = store::open_lock(&store.owner_path(reference, "lock"))?;
-    for attempt in 0..4 {
+    let mut attempt = 0;
+    let (lifetime, mut health, recorded) = loop {
+        // Status holds this same guard across health and lifetime inspection.
+        // Publish the new PID with no live flags before making the held
+        // lifetime lock visible to it. No host work runs under this guard.
+        let locked = store.lock_manifest_ref(reference)?;
+        let lifetime = store::open_lock(&store.owner_path(reference, "lock"))?;
         match lifetime.try_lock() {
-            Ok(()) => break,
+            Ok(()) => {
+                // Declared after the manifest guard, so any load/save error
+                // releases the lifetime lock before another status can read.
+                let lifetime = FileLease::acquired(lifetime);
+                let Some(mut health) = Health::load(store, reference)? else {
+                    return Ok(json!({"service":"not-managed"}));
+                };
+                let Some(recorded) = locked.record.actions.get(&reference.key).cloned() else {
+                    return Ok(json!({"service":"not-needed"}));
+                };
+                if recorded.terminal.is_some()
+                    || matches!(
+                        recorded.progress,
+                        Stage::Closed { .. } | Stage::Rejected { .. }
+                    )
+                {
+                    return Ok(json!({"service":"not-needed"}));
+                }
+                health.begin_recovery();
+                health.save(store, reference)?;
+                break (lifetime, health, recorded);
+            }
             Err(std::fs::TryLockError::WouldBlock) if attempt < 3 => {
                 // A short shared status probe is not another service owner.
+                drop(lifetime);
+                drop(locked);
+                attempt += 1;
                 sleep(Duration::from_millis(10)).await;
             }
             // Another owner or service is alive. It is never replaced.
@@ -202,29 +229,7 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
             }
             Err(_) => return Err("cannot acquire service lifetime lock".into()),
         }
-    }
-    let lifetime = FileLease::acquired(lifetime);
-    // Everything below rereads the journal under the lifetime lock.
-    let Some(mut health) = Health::load(store, reference)? else {
-        return Ok(json!({"service":"not-managed"}));
     };
-    let recorded = match store
-        .lock_manifest_ref(reference)?
-        .record
-        .actions
-        .get(&reference.key)
-    {
-        Some(action) => action.clone(),
-        None => return Ok(json!({"service":"not-needed"})),
-    };
-    if recorded.terminal.is_some()
-        || matches!(
-            recorded.progress,
-            Stage::Closed { .. } | Stage::Rejected { .. }
-        )
-    {
-        return Ok(json!({"service":"not-needed"}));
-    }
     let chat = match &recorded.progress {
         Stage::Sending { chat } | Stage::Accepted { chat } => chat.clone(),
         // Nothing was sent, and only the original owner could have said so.
@@ -428,6 +433,9 @@ struct Scoped {
 fn decision(status: &Value, before: Option<u64>) -> (&'static str, Value) {
     let owner = &status["owner"];
     match owner["state"].as_str() {
+        // Any prior generation's readiness is historical while this worker
+        // checks the host, before reserving a new generation or connecting.
+        Some("running") if owner["recovery"]["outcome"] == "checking" => ("starting", Value::Null),
         // A generation that is reserved but not yet ready serves nothing.
         Some("running")
             if owner["service"]["readyAt"].is_string()
@@ -442,10 +450,30 @@ fn decision(status: &Value, before: Option<u64>) -> (&'static str, Value) {
         Some("stopped") => ("not-needed", Value::Null),
         Some("not-managed") => ("not-managed", Value::Null),
         _ => match owner["recovery"]["outcome"].as_str() {
+            // The worker exited before it could finish checking. This is no
+            // more a refusal than a dead owner with no recovery attempt.
+            Some("checking") => ("needs-recovery", Value::Null),
             Some("uncertain") => ("uncertain", owner["recovery"]["outcome"].clone()),
             Some(_) if before.is_some() => ("refused", owner["recovery"]["outcome"].clone()),
             _ => ("needs-recovery", Value::Null),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interrupted_check_is_not_a_refusal_or_prior_service_readiness() {
+        let mut status = json!({"owner":{
+            "state":"running", "recovery":{"outcome":"checking"},
+            "service":{"generation":1,"readyAt":"earlier-process"}
+        }});
+        assert_eq!(decision(&status, Some(0)), ("starting", Value::Null));
+        status["owner"]["state"] = json!("needs-recovery");
+        assert_eq!(decision(&status, Some(0)), ("needs-recovery", Value::Null));
+        assert_eq!(decision(&status, None), ("needs-recovery", Value::Null));
     }
 }
 

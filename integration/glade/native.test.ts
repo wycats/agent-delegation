@@ -836,6 +836,7 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
         acceptedTurn: { ...relation, source: "saved-chat", status: "match" },
       },
     };
+    const { service: previousService, ...ownerWithoutService } = status.owner;
     const replayTurn = {
       id: "replay-7",
       state: "cancelled",
@@ -920,6 +921,22 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
           },
         },
       ],
+      ...[undefined, previousService].map((service) => [
+        "status",
+        {
+          ...status,
+          owner: {
+            ...ownerWithoutService,
+            pid: 9876,
+            connected: false,
+            transportConnected: false,
+            skills: "unavailable",
+            ...(service ? { service } : {}),
+            recovery: { at: "2026-12-01T00:00:03Z", outcome: "checking" },
+          },
+          observation: { ...status.observation, state: "unknown" },
+        },
+      ] as const),
     ] as const) {
       await reply(value);
       assert.deepEqual(await native.invoke(verb, {}), value);

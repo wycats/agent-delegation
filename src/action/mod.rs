@@ -339,19 +339,21 @@ fn recover_expected(
     expected: Option<&ExpectedStart>,
 ) -> Result<Value> {
     let locked = store.lock(original)?;
+    recover_record(&locked.record, expected)
+}
+
+fn recover_record(record: &Record, expected: Option<&ExpectedStart>) -> Result<Value> {
     if let Some(expected) = expected {
         let digest = expected.request.digest()?;
-        if !locked.record.keys.contains(&expected.key) {
+        if !record.keys.contains(&expected.key) {
             return Err("action key absent from operation manifest".into());
         }
-        let retained = locked
-            .record
+        let retained = record
             .actions
             .get(&expected.key)
             .map(|a| &a.request_digest)
             .or_else(|| {
-                locked
-                    .record
+                record
                     .rejections
                     .get(&expected.key)
                     .map(|a| &a.request_digest)
@@ -361,11 +363,10 @@ fn recover_expected(
         }
     }
     Ok(Value::Object(
-        locked
-            .record
+        record
             .keys
             .iter()
-            .map(|key| (key.clone(), locked.record.outcome(key)))
+            .map(|key| (key.clone(), record.outcome(key)))
             .collect(),
     ))
 }

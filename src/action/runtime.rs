@@ -50,6 +50,8 @@ pub(super) struct RecoveryAttempt {
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum RecoveryOutcome {
+    /// This worker holds the lifetime lock but has not verified host state.
+    Checking,
     Restored,
     /// No exact evidence of acceptance; the action stays uncertain and unserved.
     Uncertain,
@@ -130,6 +132,15 @@ impl Health {
         self.service
             .as_ref()
             .map(|service| (service.generation, service.client_seq))
+    }
+    /// Publish the process that now holds the lifetime lock before it checks
+    /// the host. Previous generations and read counters remain historical;
+    /// none of the previous process's live flags describe this worker.
+    pub(super) fn begin_recovery(&mut self) {
+        self.pid = std::process::id();
+        self.earlier_resource_reads = self.resource_reads;
+        self.disconnected("Service recovery is checking the original session.");
+        self.note_recovery(RecoveryOutcome::Checking);
     }
     /// Record a service generation and the sequence it is about to use. The
     /// caller saves this before publishing anything under either.
@@ -387,33 +398,32 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
 
 pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
     let reference = ActionRef::new(req.original.id()?, req.key.clone());
-    let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
-    if recovered[&req.key]["status"] != "not-recorded" {
-        return Ok(recovered[&req.key].clone());
-    }
-    let lifetime = store::open_lock(&store.owner_path(&reference, "lock"))?;
-    for attempt in 0..4 {
+    let mut attempt = 0;
+    let lifetime = loop {
+        let locked = store.lock(&req.original)?;
+        let recovered = recover_record(&locked.record, Some(&expected(&req)))?;
+        if recovered[&req.key]["status"] != "not-recorded" {
+            return Ok(recovered[&req.key].clone());
+        }
+        let lifetime = store::open_lock(&store.owner_path(&reference, "lock"))?;
         match lifetime.try_lock() {
-            Ok(()) => break,
+            Ok(()) => break lifetime,
             Err(std::fs::TryLockError::WouldBlock) if attempt < 3 => {
                 // A short shared status probe is not another dispatch owner.
+                drop(lifetime);
+                drop(locked);
+                attempt += 1;
                 sleep(Duration::from_millis(10)).await;
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Ok(
-                    recover_expected(store, &req.original, Some(&expected(&req)))?[&req.key]
-                        .clone(),
-                );
+                return Ok(recovered[&req.key].clone());
             }
             Err(_) => return Err("cannot acquire owner lifetime lock".into()),
         }
-    }
-    // Competing launch children cannot reconstruct a claim after the original
-    // owner has exited. Check again while holding the independent lifetime lock.
-    let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
-    if recovered[&req.key]["status"] != "not-recorded" {
-        return Ok(recovered[&req.key].clone());
-    }
+    };
+    // The manifest check and lifetime acquisition are one local observation.
+    // A stale launch child cannot borrow a later owner's saved health or
+    // reconstruct its claim after that owner exits.
     let mut health = Health {
         pid: std::process::id(),
         ..Default::default()
@@ -709,15 +719,11 @@ pub(super) async fn serve(
 }
 
 pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
-    // Validate the external address before deriving any owner file path. The
-    // later reread still establishes status after the lifetime probe.
-    drop(store.lock_manifest_ref(reference)?);
-    let path = store.owner_path(reference, "json");
-    let health: Option<Health> = match fs::File::open(&path) {
-        Ok(file) => Some(serde_json::from_reader(file).map_err(|_| "invalid owner status")?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err("owner status unavailable".into()),
-    };
+    // A recovery worker takes this same guard while acquiring its lifetime
+    // lock and publishing its initial health. Never combine an old owner's
+    // health with a replacement's held lock.
+    let locked = store.lock_manifest_ref(reference)?;
+    let health = Health::load(store, reference)?;
     let lifetime = health
         .as_ref()
         .map(|_| store::open_lock(&store.owner_path(reference, "lock")))
@@ -731,10 +737,12 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
     } else {
         false
     };
-    // Shared probes cannot masquerade as live owners to one another. Read the
-    // journal after probing, so an owner that just retained its result appears
-    // terminal rather than dead with a stale active record.
-    let record = store.lock_manifest_ref(reference)?.record.clone();
+    // Shared probes cannot masquerade as live owners to one another. The
+    // journal stays locked through this snapshot, so its result and owner
+    // lifetime belong to the same observation.
+    let record = locked.record.clone();
+    drop(lifetime);
+    drop(locked);
     let a = record.actions.get(&reference.key);
     // Runtime resolution can fail before an owner exists. This diagnostic is
     // retained with the refusal itself, so it survives without a health file.
