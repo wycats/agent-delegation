@@ -107,7 +107,11 @@ pub(super) fn recovery_identity(saved: &Value) -> Result<&str> {
     if identity["version"].as_u64() != Some(1) {
         return Err("unsupported recovery comparison version".into());
     }
-    text(&identity["digest"])
+    let digest = text(&identity["digest"])?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("recovery comparison has no SHA-256 fingerprint".into());
+    }
+    Ok(digest)
 }
 
 /// Provenance for an action recorded on its own session's root chat, checked

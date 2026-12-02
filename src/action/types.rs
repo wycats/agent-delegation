@@ -172,6 +172,9 @@ pub(super) struct ActionRecord {
 pub(super) enum RejectionCode {
     UnsupportedCapability,
     InvalidRoute,
+    // Stored before a route or dispatch owner can be established. Public
+    // callers receive the existing not-dispatched outcome, not a route code.
+    AdmissionUnavailable,
 }
 
 /// A resolved refusal before a dispatch claim exists. It has no owner or remote
@@ -265,6 +268,10 @@ impl Record {
     pub fn outcome(&self, key: &str) -> Value {
         let reference = ActionRef::new(self.original.id().unwrap(), key.into());
         if let Some(rejected) = self.rejections.get(key) {
+            if matches!(rejected.rejection.code, RejectionCode::AdmissionUnavailable) {
+                return serde_json::json!({"status":"not-dispatched", "action":reference,
+                    "reason":rejected.rejection.reason});
+            }
             return serde_json::json!({"status":"rejected", "action":reference,
                 "code":rejected.rejection.code, "reason":rejected.rejection.reason});
         }

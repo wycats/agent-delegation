@@ -170,6 +170,99 @@ pub(super) enum ServiceClaim {
     PolicyChanged,
 }
 
+/// The one point-in-time cache read returned by a fresh initialize. Only root
+/// and exact session channels are requested: chat subscriptions can restore
+/// executable provider state. Missing cache entries remain unavailable.
+pub(super) struct SessionSnapshots {
+    snapshots: Vec<Value>,
+}
+
+impl SessionSnapshots {
+    fn from_initialize(reply: &Value, channels: &[String]) -> Result<Self> {
+        let snapshots = reply["snapshots"]
+            .as_array()
+            .ok_or("initialize omitted its cache snapshots")?;
+        let mut seen = std::collections::BTreeSet::new();
+        for snapshot in snapshots {
+            let resource = snapshot["resource"]
+                .as_str()
+                .ok_or("invalid initial snapshot resource")?;
+            if !channels.iter().any(|channel| channel == resource)
+                || !seen.insert(resource)
+                || !snapshot["state"].is_object()
+                || snapshot["fromSeq"].as_u64().is_none()
+            {
+                return Err("invalid initial cache snapshot".into());
+            }
+        }
+        Ok(Self {
+            snapshots: snapshots.clone(),
+        })
+    }
+
+    pub fn session(&self, session: &str) -> Option<&Value> {
+        self.snapshots
+            .iter()
+            .find(|snapshot| snapshot["resource"] == session)
+            .map(|snapshot| &snapshot["state"])
+    }
+
+    /// Retain the actual snapshot, including its sequence, separately from
+    /// the activity summary. Queue state is absent from this protocol surface.
+    pub fn evidence(&self) -> Value {
+        json!({"basis":"initialize-session-cache","snapshots":self.snapshots,"queue":"unreported","lifecycleEffectsPossible":true})
+    }
+
+    pub fn activity(&self, session: &str, chat: &str) -> Value {
+        let cached = self.session(session);
+        let summary = cached
+            .and_then(|session| session["chats"].as_array())
+            .and_then(|chats| {
+                let mut matches = chats
+                    .iter()
+                    .filter(|candidate| candidate["resource"] == chat);
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+        let status = summary.and_then(|summary| summary["status"].as_u64());
+        let active = status.and_then(|status| {
+            if status & 8 != 0 {
+                Some(true)
+            } else if status & 16 == 0 && status & 3 != 0 {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        json!({"basis":"initialize-session-cache","session":session,"chat":chat,
+            "sessionAvailable":cached.is_some(),"sessionStatus":cached.map(|session| &session["status"]),
+            "chatStatus":status,"turnActive":active,
+            "activity":match active { Some(true) => "active", Some(false) => "inactive", None => "unknown" },
+            "queue":"unreported"})
+    }
+}
+
+fn session_channels(sessions: &[&str]) -> Result<Vec<String>> {
+    let mut channels = vec!["ahp-root://".to_owned()];
+    for session in sessions {
+        let uri = url::Url::parse(session).map_err(|_| "invalid session channel")?;
+        if uri.scheme() != "ahp-session"
+            || uri.host_str().is_some()
+            || uri.query().is_some()
+            || uri.fragment().is_some()
+            || !uri.path().starts_with('/')
+            || uri.path()[1..].is_empty()
+            || uri.path()[1..].contains('/')
+        {
+            return Err("nonrestoring reads require exact session channels".into());
+        }
+        if !channels.iter().any(|channel| channel.as_str() == *session) {
+            channels.push((*session).to_owned());
+        }
+    }
+    Ok(channels)
+}
+
 pub(super) struct Ahp {
     socket: Option<WebSocketStream<LocalStream>>,
     connected: bool,
@@ -348,15 +441,21 @@ impl Ahp {
         }
         Ok(ahp)
     }
-    /// A read-only connection for passive saved reads that belong to no
-    /// single action, such as a checkpoint's. `route` supplies only a valid
-    /// configuration; each read is checked against its own chat's scope.
-    pub async fn observer(route: &Value, transport: Transport) -> Result<Self> {
+    /// A fresh observer of cached session summaries and passive saved history.
+    /// Initial session subscriptions do not restore missing sessions. They do
+    /// affect subscriber residency; callers retain that lifecycle limitation.
+    pub async fn observer_sessions(
+        route: &Value,
+        transport: Transport,
+        sessions: &[&str],
+    ) -> Result<(Self, SessionSnapshots)> {
+        let channels = session_channels(sessions)?;
         let config = Config::from_route(route.clone()).map_err(str::to_owned)?;
         let mut ahp = Self::unconnected(config, route.clone(), Role::Observer, transport, None);
         ahp.open().await?;
-        ahp.initialize().await?;
-        Ok(ahp)
+        let reply = ahp.initialize_with(&channels).await?;
+        let snapshots = SessionSnapshots::from_initialize(&reply, &channels)?;
+        Ok((ahp, snapshots))
     }
     fn unconnected(
         config: Config,
@@ -398,7 +497,10 @@ impl Ahp {
         Ok(())
     }
     async fn initialize(&mut self) -> Result<()> {
-        let init=self.rpc("initialize",json!({"channel":"ahp-root://","clientId":self.client_id,"protocolVersions":["1.1.0"],"initialSubscriptions":[]})).await?;
+        self.initialize_with(&[]).await.map(|_| ())
+    }
+    async fn initialize_with(&mut self, channels: &[String]) -> Result<Value> {
+        let init=self.rpc("initialize",json!({"channel":"ahp-root://","clientId":self.client_id,"protocolVersions":["1.1.0"],"initialSubscriptions":channels})).await?;
         if init["protocolVersion"] != "1.1.0" {
             return Err("actions require AHP 1.1.0".into());
         }
@@ -411,7 +513,7 @@ impl Ahp {
             saved_chat && meta["vscode.readSavedChat.acceptedTurn"].as_u64() == Some(1);
         self.recovery_identity =
             saved_chat && meta["vscode.readSavedChat.recoveryIdentity"].as_u64() == Some(1);
-        Ok(())
+        Ok(init)
     }
     /// Return to the runtime the store's binding names now. The caller resolves
     /// `transport` again for every attempt, so a superseded instance is not kept.
@@ -425,6 +527,16 @@ impl Ahp {
         }
         self.transport = transport;
         self.open().await?;
+        if self.role == Role::Service {
+            // Re-presenting the original client restores its resource routing,
+            // not executable chat state. Never reconnect/subscribe a chat here.
+            let checked = self.initialize_service(action).await;
+            if checked.is_err() {
+                self.connected = false;
+                drop(self.socket.take());
+            }
+            return checked;
+        }
         let reply = self.rpc_envelope("reconnect", json!({"channel":"ahp-root://","clientId":self.client_id,"lastSeenServerSeq":self.server_seq,"subscriptions":[action.session,action.progress.chat()]})).await?;
         if reply["error"]["code"] == -32008 {
             self.initialize().await?;
@@ -448,6 +560,24 @@ impl Ahp {
         self.skills_ready = self.skills_loaded(&session);
         Ok(())
     }
+    async fn initialize_service(&mut self, action: &ActionRecord) -> Result<()> {
+        let channels = session_channels(&[&action.session])?;
+        let reply = self.initialize_with(&channels).await?;
+        let snapshots = SessionSnapshots::from_initialize(&reply, &channels)?;
+        let chat = action.progress.chat().ok_or("recorded chat unavailable")?;
+        let session = snapshots
+            .session(&action.session)
+            .ok_or("cached session unavailable")?;
+        if !matches!(
+            self.service_claim(action, chat, &snapshots)?,
+            ServiceClaim::Free
+        ) || snapshots.activity(&action.session, chat)["turnActive"] != true
+        {
+            return Err("original resource service could not be verified".into());
+        }
+        self.skills_ready = self.skills_loaded(session);
+        Ok(())
+    }
     pub fn is_connected(&self) -> bool {
         self.connected
     }
@@ -463,15 +593,6 @@ impl Ahp {
     }
     fn nonce(&self) -> String {
         crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &self.client_id)
-    }
-    /// A recovery worker carries what its own read-only observer learned
-    /// about this editor instance into the service connection that follows.
-    pub fn witness(&mut self, causal: bool, saved_accepted_turn: bool) {
-        self.causal = causal;
-        self.saved_accepted_turn = saved_accepted_turn;
-    }
-    pub fn watched(&self) -> bool {
-        self.causal
     }
     pub fn looks_up_accepted_turns(&self) -> bool {
         self.saved_accepted_turn
@@ -520,7 +641,17 @@ impl Ahp {
         let deadline = Instant::now() + Duration::from_secs(30);
         timeout_at(deadline, async {
             loop {
-                let state = self.snapshot(session).await?;
+                let state = if self.role == Role::Service {
+                    let (_observer, snapshots) =
+                        Self::observer_sessions(&self.route, self.transport.clone(), &[session])
+                            .await?;
+                    snapshots
+                        .session(session)
+                        .cloned()
+                        .ok_or("cached session unavailable")?
+                } else {
+                    self.snapshot(session).await?
+                };
                 if self.skills_loaded(&state) {
                     self.skills_ready = true;
                     return Ok(());
@@ -744,8 +875,25 @@ impl Ahp {
     }
     /// Whether the exact session can take this action's plugin service back.
     /// Asked with a fresh identity, before the original client is presented.
-    pub async fn service_claim(&mut self, a: &ActionRecord, chat: &str) -> Result<ServiceClaim> {
-        let session = self.recorded_session(a, chat).await?;
+    pub fn service_claim(
+        &self,
+        a: &ActionRecord,
+        chat: &str,
+        snapshots: &SessionSnapshots,
+    ) -> Result<ServiceClaim> {
+        let Some(session) = snapshots.session(&a.session) else {
+            return Ok(ServiceClaim::Unverified);
+        };
+        self.config
+            .verify_workspace(&session["workingDirectories"])
+            .map_err(str::to_owned)?;
+        if session["provider"] != self.config.target.provider.as_deref().unwrap()
+            || !session["chats"].as_array().is_some_and(|chats| {
+                chats.iter().filter(|item| item["resource"] == chat).count() == 1
+            })
+        {
+            return Err("recorded conversation binding differs".into());
+        }
         if !approval_granted(&self.route, &session) {
             return Ok(ServiceClaim::PolicyChanged);
         }
@@ -854,7 +1002,9 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
-    async fn pair(with_plugin: bool) -> (tempfile::TempDir, Ahp, WebSocketStream<LocalStream>) {
+    pub(super) async fn pair(
+        with_plugin: bool,
+    ) -> (tempfile::TempDir, Ahp, WebSocketStream<LocalStream>) {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("skill.txt"), "keep é and binary \0 bytes").unwrap();
         let route = json!({"cli":root.path().join("code"),"profile":root.path(),"instanceId":"editor","workspace":root.path(),"provider":"fixture","model":{"id":"fixture"},"pluginRoot":root.path(),"pluginRevision":"revision","requiredSkills":["rule"]});
@@ -1264,6 +1414,9 @@ impl AssignmentBackend for Ahp {
         result
     }
     async fn observe(&mut self, a: &ActionRecord, chat: &String) -> Result<Option<Value>> {
+        if self.role == Role::Service {
+            return Err("resource services collect through passive accepted-turn lookup".into());
+        }
         let session = self.recorded_session(a, chat).await?;
         let requests = session["inputNeeded"].as_array();
         self.pending_approvals = Some(
@@ -1329,6 +1482,10 @@ impl AssignmentBackend for Ahp {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "nonrestoring_tests.rs"]
+mod nonrestoring_tests;
 
 #[cfg(test)]
 mod send_tests {

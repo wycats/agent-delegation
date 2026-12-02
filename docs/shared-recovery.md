@@ -44,19 +44,23 @@ These limits are reported in results, not hidden:
 - **Other writers are not frozen.** A pause stops registered callers from
   creating sessions and sending prompts. It does not stop a person typing in a
   chat. Checkpoints carry `remoteWritersFrozen: false`.
-- **Host activity is not observed.** A drained checkpoint describes the
-  registered journals. Live session activity and remote queues are not read,
-  and checkpoints and switches carry `remoteActivity.observed: false`.
+- **Cached activity is incomplete.** Checkpoints read exact session summaries
+  through fresh initialize snapshots and block known active work in every
+  recorded chat, including later work of settled actions. Missing cache or
+  status stays unknown; remote queues stay `unreported`.
 - **History is not transferred.** A switch verifies that a destination holds
   the checkpoint's histories. Moving history between hosts belongs to the host
   owner. Switch evidence records `historyTransfer: "not-performed-by-native"`.
 - **Service without a recorded plugin baseline is not recovered.** An owner
   started by an older binary recorded no plugin content digest. Its action
   stays accepted and collectible, and recovery refuses to serve it.
-- **Service recovery is not a passive read.** Before serving, a recovery
-  worker subscribes to the exact session and chat to see that the accepted
-  turn is still running. On a host where a subscription restores provider
-  state, recovery does that. The author tools' saved-chat reads do not.
+- **Resource recovery does not establish turn liveness.** An accepted,
+  unsettled journal and a cached active chat permit restoring the original
+  resource service under its exclusive lease. Chat activity does not identify
+  the running turn. Recovery uses only root/session initialize snapshots and
+  passive accepted-turn reads, including during skill loading and reconnect;
+  it never subscribes to or prepares a chat. Initial session subscriptions
+  still affect residency and may allow later lifecycle events on disconnect.
 - **A fixture is not a host.** The tests use a controlled peer that behaves as
   the saved-chat contract describes. They show native keeps its own promises.
   They do not show how a real editor routes plugin reads after recovery.
@@ -176,17 +180,24 @@ when the registered journals are drained and every chat can be compared:
   `retainedActions` entry keeps a reviewed uncertainty as it is;
 - the committed runtime produced its complete comparison for every chat.
   A chat without one is a `chat-comparison-unavailable` blocker.
+- no recorded chat is known active in the cached session summaries. This
+  includes later work in a chat whose managed action already finished.
 
-"Drained" describes the registered journals. It says nothing about the host.
-Ordinary session and chat subscriptions can restore provider state, so a
-checkpoint does not use them, and it does not read live activity or remote
-queues. Every checkpoint response and record says so:
+"Drained" describes the registered journals plus the available cached activity.
+Ordinary session and chat subscriptions can restore provider state, so a fresh
+observer initializes with only root and the exact session channels. It retains
+the returned `{resource, state, fromSeq}` snapshots. An absent snapshot or chat
+status remains unknown, not idle, and this surface does not report remote queues:
 
 ```json
-{"remoteActivity": {"observed": false, "basis": "registered journals only", "note": "…"}}
+{"remoteActivity": {"observed": true, "basis": "initialize-session-cache", "chats": [{"activity": "unknown", "turnActive": null, "queue": "unreported"}], "queue": "unreported", "lifecycleEffectsPossible": true}}
 ```
 
-The coordinator and the host owner establish that the source is quiet.
+Known activity produces a `recorded-chat-active` blocker; reviewed unresolved
+journals cannot override it. The coordinator and host owner retain responsibility
+for unavailable activity and queue uncertainty. Initial subscriptions affect
+session residency even though they do not restore missing provider sessions.
+Any resulting lifecycle changes remain part of the complete history comparison.
 
 Each chat is read through the host's passive `vscode/readSavedChat`, and the
 checkpoint stores the host's `recoveryIdentity` for it. Native does not hash
@@ -275,7 +286,8 @@ the lock it rereads the journal, resolves the store's binding and, with a
 fresh read-only identity, establishes that:
 
 - the exact session and chat are the conversation the action captured;
-- the accepted turn is still running there under its exact ID;
+- the original action remains accepted and unsettled, and its exact chat's
+  cached status reports activity. This does not establish which turn is active;
 - the session reports the approval policy the route requested;
 - every entry in the session's `activeClients` is the original client. A
   disconnected client stays listed through the host's grace period, so the
@@ -286,12 +298,24 @@ fresh read-only identity, establishes that:
 - the plugin's manifest and required skill files have the digest the original
   owner recorded.
 
+A passive accepted-turn lookup first retains any exact host-recorded terminal
+result. A missing cache or unreported ownership refuses resource recovery without
+restoring a provider session. Replay EOF and chat status never manufacture a
+terminal result, even when later work runs in the same chat.
+
 Then it saves a new service generation and action sequence, and only after
 that connects as the original client. The host sends new resource reads to
 that client's newest connection, so reconnecting is what moves service to the
 replacement. The plugin URI and nonce never change. The plugin is republished
 with `session/activeClientSet` only when the session no longer holds it, as
 after the host's disconnect grace has expired.
+
+The recovered service keeps answering reverse resource reads while polling the
+passive accepted-turn lookup every three seconds. It retains only the original
+accepted ID's host checkpoint and skips rewriting an unchanged successful saved
+read. Its connection and skill readiness do not claim exact-turn progress. On
+reconnect it rechecks the original resource-service predicate; it never restores
+an absent chat to make that check pass.
 
 The host permits two connections under one client ID. The lifetime lock is
 what keeps them from overlapping, which is why it is taken first and held for

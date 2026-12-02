@@ -3,8 +3,10 @@
 //!
 //! Dispatch authority is created once, by the original claim, and is never
 //! reconstructed. A recovery worker instead takes the action's lifetime lock
-//! as a `ServiceLease`, establishes from the journal and the host that the
-//! accepted work is still there, and republishes the original client's plugin.
+//! as a `ServiceLease`, verifies the accepted work remains unsettled and its
+//! cached chat is active, and serves the original client's plugin. Cached chat
+//! activity does not identify the running turn. Passive host-recorded evidence
+//! alone can supply the original accepted turn's terminal result.
 //! Nothing here can reach `createSession` or `chat/turnStarted`: both need a
 //! `SendPermit`, and only an `Owner` can mint one.
 //!
@@ -12,7 +14,7 @@
 //! an action never does.
 use super::{
     backend::ServiceClaim,
-    runtime::{self, Authority, Health, PluginBaseline, RecoveryOutcome},
+    runtime::{self, Health, PluginBaseline, RecoveryOutcome},
     *,
 };
 use crate::lease::FileLease;
@@ -87,21 +89,16 @@ struct Checked {
     action: ActionRecord,
     baseline: PluginBaseline,
     resolved: binding::Resolved,
-    /// The observer saw the exact turn running on this editor instance.
-    watched: bool,
-    /// The host answers accepted-turn lookups.
-    lookup: bool,
 }
 
-/// Establish, with a fresh read-only identity, that the accepted turn is
-/// still running in its exact session on the runtime this store is bound to,
+/// Establish, with a fresh read-only identity, that the original action remains
+/// accepted and unsettled, with its exact chat cached as active on this runtime,
 /// and that the session, its approval policy and the plugin content are what
 /// the action captured. Nothing is published here.
 ///
-/// A terminal state this observer did not watch arrive is not taken at its
-/// word on a host that records terminal evidence: only that evidence retains
-/// a result. Without it the turn is unconfirmed, and there is nothing to
-/// serve.
+/// Chat activity authorizes serving the original resources under the lifetime
+/// lease. It does not identify the running turn or show model progress. Only
+/// passive accepted-turn evidence can retain a result or settle acceptance.
 async fn check(
     store: &Store,
     reference: &ActionRef,
@@ -111,34 +108,14 @@ async fn check(
 ) -> std::result::Result<Checked, Stop> {
     let resolved = binding::resolve(store.root(), &recorded.route)
         .map_err(refused(RecoveryOutcome::BindingUnavailable))?;
-    let mut observer = Ahp::connect(recorded, Role::Observer, resolved.transport.clone())
-        .await
-        .map_err(refused(RecoveryOutcome::HostUnavailable))?;
-    let claim = observer
-        .service_claim(recorded, chat)
-        .await
-        .map_err(refused(RecoveryOutcome::SessionMismatch))?;
-    let turn = observer
-        .observe(recorded, chat)
-        .await
-        .map_err(refused(RecoveryOutcome::SessionMismatch))?;
-    match &turn {
-        Some(turn) => {
-            let trust = observer.trust();
-            commit_observed(store, reference, turn, trust)
-                .map_err(refused(RecoveryOutcome::SessionMismatch))?;
-            if trust == Trust::Identity && terminal_state(turn) {
-                evidence::lookup(store, reference, recorded, chat, &mut observer, &resolved).await;
-            }
-        }
-        // The exact ID is not visible live. The host's mapping may still
-        // settle acceptance or supply its recorded result.
-        None => {
-            evidence::lookup(store, reference, recorded, chat, &mut observer, &resolved).await;
-        }
-    }
-    let (watched, lookup) = (observer.watched(), observer.looks_up_accepted_turns());
-    drop(observer);
+    let (mut observer, snapshots) = Ahp::observer_sessions(
+        &recorded.route,
+        resolved.transport.clone(),
+        &[&recorded.session],
+    )
+    .await
+    .map_err(refused(RecoveryOutcome::HostUnavailable))?;
+    evidence::lookup(store, reference, recorded, chat, &mut observer, &resolved).await;
     let action = store
         .lock_ref(reference)
         .map_err(refused(RecoveryOutcome::SessionMismatch))?
@@ -153,12 +130,14 @@ async fn check(
     if !matches!(action.progress, Stage::Accepted { .. }) {
         return Err(Stop::Refused(RecoveryOutcome::Uncertain));
     }
-    match turn {
-        None => return Err(Stop::Refused(RecoveryOutcome::TurnUnobserved)),
-        Some(turn) if terminal_state(&turn) => {
-            return Err(Stop::Refused(RecoveryOutcome::TerminalUnconfirmed));
-        }
-        Some(_) => {}
+    let claim = observer
+        .service_claim(recorded, chat, &snapshots)
+        .map_err(refused(RecoveryOutcome::SessionMismatch))?;
+    drop(observer);
+    if snapshots.activity(&recorded.session, chat)["turnActive"] != true {
+        // Missing cache is unknown, not an ended turn. Even a cached idle
+        // chat cannot supply this accepted turn's terminal result.
+        return Err(Stop::Refused(RecoveryOutcome::TurnUnobserved));
     }
     match claim {
         ServiceClaim::Free => {}
@@ -194,15 +173,14 @@ async fn check(
         action,
         baseline,
         resolved,
-        watched,
-        lookup,
     })
 }
 
 /// One recovery worker for one action. It returns without replacing anything
 /// when another owner or service holds the lifetime lock, and it serves only
-/// accepted work that is still running. Losing or failing here leaves the
-/// action exactly as dispatchable as before: not at all.
+/// original resources while its accepted work is unsettled and chat active.
+/// Losing or failing here leaves the action exactly as dispatchable as before:
+/// not at all.
 pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<Value> {
     let reference = &handoff.action;
     if !admission::is_registered(store.root())? {
@@ -262,8 +240,6 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
         action,
         baseline,
         resolved,
-        watched,
-        lookup,
     } = checked;
     let mut lease = ServiceLease {
         session: action.session.clone(),
@@ -276,14 +252,7 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
     // The generation and its first sequence are durable before the original
     // client identity is presented to the host.
     let reserved = lease.reserve(store, reference, &mut health, &action)?;
-    // Only a captured plugin needs the original client identity. Work
-    // without one is observed with a fresh identity and adopts nothing.
-    let role = if baseline == PluginBaseline::NotRequired {
-        Role::Observer
-    } else {
-        Role::Service
-    };
-    let mut backend = match Ahp::connect(&action, role, resolved.transport).await {
+    let mut backend = match Ahp::connect(&action, Role::Service, resolved.transport.clone()).await {
         Ok(backend) => backend,
         Err(_) => {
             return refuse(
@@ -294,7 +263,6 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
             );
         }
     };
-    backend.witness(watched, lookup);
     // Connecting as the original client is what moves the host's resource
     // reads to this process. The plugin is republished, unchanged, only when
     // the session no longer holds it, as after the host's disconnect grace.
@@ -313,14 +281,15 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
     }
     health.service_ready(&backend, resolved.generation);
     health.save(store, reference)?;
-    let served = runtime::serve(
+    let served = serve_resources(
         store,
         reference,
         &mut backend,
         &mut health,
-        Authority::Service(&mut lease),
+        &mut lease,
         action,
         &chat,
+        resolved,
     )
     .await;
     if served.is_err() {
@@ -330,6 +299,101 @@ pub(super) async fn serve_recovered(store: &Store, handoff: &Handoff) -> Result<
         health.save(store, reference)?;
     }
     served
+}
+
+/// A recovered resource owner never uses the dispatch owner's live-chat
+/// observer. It serves reverse reads and collects only the host's exact saved
+/// terminal checkpoint; chat activity never becomes turn evidence. Failure to
+/// retain/read a result leaves the service available and the action unsettled.
+async fn serve_resources(
+    store: &Store,
+    reference: &ActionRef,
+    backend: &mut Ahp,
+    health: &mut Health,
+    lease: &mut ServiceLease,
+    mut action: ActionRecord,
+    chat: &String,
+    mut resolved: binding::Resolved,
+) -> Result<Value> {
+    let mut retry_delay = Duration::from_secs(1);
+    let mut next_result_read = Instant::now();
+    let mut last_retained_read = None;
+    loop {
+        if let Ok(locked) = store.lock_ref(reference) {
+            action = locked.record.actions[&reference.key].clone();
+        }
+        health.sample(backend);
+        if action.terminal.is_some() {
+            health.disconnected("Exact host-recorded terminal result retained.");
+            let _ = health.save(store, reference);
+            return super::outcome(store, reference);
+        }
+        if !backend.is_connected() {
+            health.disconnected(
+                "Resource transport lost; the original accepted turn remains unresolved.",
+            );
+            let _ = health.save(store, reference);
+            sleep(retry_delay).await;
+            // Recheck the original binding, policy, bytes, ownership and cached
+            // activity before presenting the original service identity again.
+            let checked = match check(store, reference, &action, chat, health).await {
+                Ok(checked) => checked,
+                Err(Stop::NotNeeded) => continue,
+                Err(Stop::Refused(outcome)) => {
+                    health.note_recovery(outcome);
+                    let _ = health.save(store, reference);
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
+            resolved = checked.resolved;
+            action = checked.action;
+            if backend
+                .reconnect(&action, resolved.transport.clone())
+                .await
+                .is_err()
+            {
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            if backend.needs_customizations() {
+                let reserved = lease.reserve(store, reference, health, &action)?;
+                if backend
+                    .restore_customizations(&action, reserved)
+                    .await
+                    .is_err()
+                {
+                    return Err(
+                        "original resource service could not restore required skills".into(),
+                    );
+                }
+            }
+            health.service_ready(backend, resolved.generation);
+            retry_delay = Duration::from_secs(1);
+            last_retained_read = None;
+            next_result_read = Instant::now();
+        }
+        if Instant::now() >= next_result_read {
+            // Saved history may require a full provider decode. Poll it at a
+            // separate cadence while the resource pump continues below and
+            // inside the RPC receive loop. Equal successful reads need no
+            // second evidence/journal write; changed reads stay unmodified.
+            if let Ok(Some(saved)) = backend.saved_accepted_turn(&action, chat).await
+                && last_retained_read.as_ref() != Some(&saved)
+                && let Ok(evidence::Resolution::Match(mapping)) =
+                    evidence::resolve(&action, chat, &saved)
+                && evidence::retain(store, reference, mapping, &resolved).is_ok()
+            {
+                last_retained_read = Some(saved);
+            }
+            next_result_read = Instant::now() + Duration::from_secs(3);
+        }
+        health.sample(backend);
+        let _ = health.save(store, reference);
+        let _ = backend
+            .serve_until(Instant::now() + Duration::from_millis(250))
+            .await;
+    }
 }
 
 /// Record why a lease holder did not serve. The action is unchanged and its

@@ -191,7 +191,7 @@ impl Health {
         self.observed_turn_digest = Some(digest);
         Ok(())
     }
-    fn sample(&mut self, backend: &Ahp) {
+    pub(super) fn sample(&mut self, backend: &Ahp) {
         self.resource_reads = self.earlier_resource_reads + backend.resource_reads;
         if backend.last_resource_read.is_some() || self.earlier_resource_reads == 0 {
             self.last_resource_read_at = backend.last_resource_read.clone();
@@ -732,13 +732,30 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
     // terminal rather than dead with a stale active record.
     let record = store.lock_manifest_ref(reference)?.record.clone();
     let a = record.actions.get(&reference.key);
+    // Runtime resolution can fail before an owner exists. This diagnostic is
+    // retained with the refusal itself, so it survives without a health file.
+    let admission_refused = record
+        .rejections
+        .get(&reference.key)
+        .is_some_and(|rejected| {
+            matches!(rejected.rejection.code, RejectionCode::AdmissionUnavailable)
+        });
+    let setup_failure = health
+        .as_ref()
+        .and_then(|h| h.setup_failure.clone())
+        .or_else(|| {
+            admission_refused
+                .then(|| backend::SetupDiagnostic::admission(admission::Refusal::Unavailable))
+        });
     let terminal = a.and_then(|a| a.terminal.as_ref());
     let closed = a
         .is_some_and(|a| matches!(a.progress, Stage::Closed { .. } | Stage::Rejected { .. }))
         || record.rejections.contains_key(&reference.key);
     let connected = running && !closed && health.as_ref().is_some_and(|h| h.connected);
     let skill_required = a.is_some_and(|a| a.route.get("pluginRoot").is_some_and(|p| !p.is_null()));
-    let state = if health.is_none() {
+    let state = if admission_refused {
+        "stopped"
+    } else if health.is_none() {
         "not-managed"
     } else if terminal.is_some() || closed {
         "stopped"
@@ -770,7 +787,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "detail":if state == "needs-recovery" { Some(stale_detail) } else { health.as_ref().and_then(|h|h.detail.as_deref()) },
             "resourceReads":health.as_ref().map_or(0,|h|h.resource_reads),
             "lastResourceReadAt":health.as_ref().and_then(|h|h.last_resource_read_at.as_ref()),
-            "setupFailure":health.as_ref().and_then(|h|h.setup_failure.as_ref()),
+            "setupFailure":setup_failure,
         },
         // AHP snapshots may outlive the inner provider. Available diagnostics
         // can start/reconfigure that shared runtime, so observation must not use
@@ -835,6 +852,99 @@ mod tests {
             .prepare(&request.original, ["fable".into(), "neon".into()].into())
             .unwrap();
         (temp, store, request, control, initial)
+    }
+
+    fn enroll_registered(temp: &Path, store: &Store, req: &Start, control: &Path) -> Value {
+        let route: Value = read(req.config.as_ref().unwrap()).unwrap();
+        let request = temp.join("enroll.json");
+        fs::write(&request, json!({
+            "version":1,"scopeId":"managed","expectedRevision":0,"stores":[store.root()],
+            "runtime":{"cli":route["cli"],"profile":route["profile"],"instanceId":route["instanceId"]}
+        }).to_string()).unwrap();
+        admission::run(
+            crate::invocation::AdmissionCommand::Enroll(request),
+            control,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_shared_control_retains_admission_refusal_without_a_route_or_owner() {
+        for managed in [false, true] {
+            let (temp, store, req, control, _) = registered_setup();
+            enroll_registered(temp.path(), &store, &req, &control);
+            let mut route: Value = read(req.config.as_ref().unwrap()).unwrap();
+            for field in ["cli", "profile", "instanceId"] {
+                route.as_object_mut().unwrap().remove(field);
+            }
+            route["runtime"] = json!("shared");
+            fs::write(req.config.as_ref().unwrap(), route.to_string()).unwrap();
+            let state_path = control.join("control.json");
+            let state = fs::read(&state_path).unwrap();
+            fs::remove_file(&state_path).unwrap();
+            let reference = ActionRef::new(req.original.id().unwrap(), req.key.clone());
+            let request = serde_json::to_value(&req).unwrap();
+            let returned = if managed {
+                own(&store, serde_json::from_value(request.clone()).unwrap()).await
+            } else {
+                super::super::start(&store, serde_json::from_value(request.clone()).unwrap()).await
+            }
+            .unwrap();
+            assert_eq!(returned["status"], "not-dispatched");
+            assert_eq!(returned["action"], json!(reference));
+            assert!(returned.get("code").is_none());
+            let inspected = status(&store, &reference).unwrap();
+            assert_eq!(
+                inspected["owner"]["setupFailure"],
+                json!({"phase":"admission","code":"admission-unavailable","rpcCode":null})
+            );
+            let locked = store.lock(&req.original).unwrap();
+            assert!(locked.record.actions.is_empty());
+            assert_eq!(locked.record.rejections.len(), 1);
+            drop(locked);
+            fs::write(state_path, state).unwrap();
+            assert_eq!(
+                super::super::start(&store, serde_json::from_value(request).unwrap())
+                    .await
+                    .unwrap(),
+                returned
+            );
+            assert_eq!(recover(&store, &req.original).unwrap()[&req.key], returned);
+        }
+    }
+
+    #[test]
+    fn missing_or_altered_generation_evidence_never_claims_a_captured_route() {
+        let (temp, store, req, control, _) = registered_setup();
+        let enrolled = enroll_registered(temp.path(), &store, &req, &control);
+        let resume = temp.path().join("resume.json");
+        fs::write(
+            &resume,
+            json!({"expectedRevision":enrolled["revision"],"pauseId":enrolled["pause"]["id"]})
+                .to_string(),
+        )
+        .unwrap();
+        admission::run(
+            crate::invocation::AdmissionCommand::Resume(resume),
+            &control,
+        )
+        .unwrap();
+        let evidence = control.join(enrolled["runtime"]["evidence"]["file"].as_str().unwrap());
+        let original = fs::read(&evidence).unwrap();
+        for missing in [true, false] {
+            if missing {
+                fs::remove_file(&evidence).unwrap();
+            } else {
+                fs::write(&evidence, b"{}").unwrap();
+            }
+            assert!(admission::enter(store.root()).is_ok());
+            assert!(claim_with_runtime(&store, &req, true).is_err());
+            let locked = store.lock(&req.original).unwrap();
+            assert!(locked.record.actions.is_empty());
+            assert!(locked.record.rejections.is_empty());
+            drop(locked);
+            fs::write(&evidence, &original).unwrap();
+        }
     }
 
     #[cfg(unix)]

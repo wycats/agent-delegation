@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, mock, test } from "node:test";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import type { ProductToolInvocation } from "@vercel/glade/products";
 import {
   NativeDelegation,
@@ -10,6 +12,38 @@ import {
   encodeRequest,
   originalCall,
 } from "./native.ts";
+
+// Launch test scripts with this test runner's Node executable. The bridge
+// still owns the real child, pipes, exit handling and request-file lifetime;
+// only registered fixture executables are adapted. Product spawn is unchanged.
+const nodeFixtures = new Set<string>();
+const fixtureChildren = new Set<childProcess.ChildProcess>();
+const spawnProcess = childProcess.spawn;
+mock.method(
+  childProcess,
+  "spawn",
+  (command: string, args: string[], options: childProcess.SpawnOptions) => {
+    if (!nodeFixtures.has(command)) return spawnProcess(command, args, options);
+    const child = spawnProcess(process.execPath, [command, ...args], options);
+    fixtureChildren.add(child);
+    child.once("close", () => fixtureChildren.delete(child));
+    return child;
+  },
+);
+syncBuiltinESMExports();
+after(() => {
+  for (const child of fixtureChildren) child.kill("SIGTERM");
+  mock.restoreAll();
+  syncBuiltinESMExports();
+});
+async function writeNodeFixture(
+  file: string,
+  source: string,
+  _options?: { mode: number },
+) {
+  await fs.writeFile(file, source.replace(/^#![^\n]*\n/, ""), { mode: 0o600 });
+  nodeFixtures.add(file);
+}
 
 test("bridge rejects lossy values before invoking the executable", async () => {
   const native = new NativeDelegation("/must/not/be/executed", "/unused", {});
@@ -85,7 +119,7 @@ for (const verb of ["start", "launch"] as const) {
       );
       try {
         const executable = path.join(root, "fixture.cjs");
-        await fs.writeFile(
+        await writeNodeFixture(
           executable,
           `#!/usr/bin/env node
 const fs = require('node:fs')
@@ -161,7 +195,7 @@ test("bridge preserves a multibyte review split between stdout chunks", async ()
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-unicode-"));
   try {
     const executable = path.join(root, "fixture.cjs");
-    await fs.writeFile(
+    await writeNodeFixture(
       executable,
       `#!/usr/bin/env node
 const value = { status: 'terminal', assignment: { version: 1, operation: 'saved', key: 'fable', kind: 'start' }, session: 'ahp-session:/saved', chat: 'ahp-chat:/saved', turnId: 'turn', turn: { id: 'turn', state: 'complete', message: { text: 'review', model: { id: 'fixture-fable' } }, responseParts: [{ kind: 'markdown', content: 'Fable: café 🦊 — 東京' }] } }
@@ -202,7 +236,7 @@ for (const interruption of ["signal", "spawn"] as const) {
           interruption === "signal" ? "signal.sh" : "missing",
         );
         if (interruption === "signal")
-          await fs.writeFile(interrupted, "#!/bin/sh\nkill -KILL $$\n", {
+          await writeNodeFixture(interrupted, "process.kill(process.pid, 'SIGKILL');\n", {
             mode: 0o700,
           });
         const call = {
@@ -267,7 +301,7 @@ test("bridge validates every response shape and preserves valid turn fields", as
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-shape-"));
   try {
     const executable = path.join(root, "fixture.cjs");
-    await fs.writeFile(
+    await writeNodeFixture(
       executable,
       `#!/usr/bin/env node
 const fs = require('node:fs')
@@ -646,7 +680,7 @@ test("bridge reaches only author operations and joins a shared runtime only on a
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-author-"));
   try {
     const executable = path.join(root, "fixture.cjs");
-    await fs.writeFile(
+    await writeNodeFixture(
       executable,
       `#!/usr/bin/env node
 const fs = require('node:fs')
@@ -740,7 +774,7 @@ test("bridge accepts only the explicit recovery and saved-evidence variants", as
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-evidence-"));
   try {
     const executable = path.join(root, "fixture.cjs");
-    await fs.writeFile(
+    await writeNodeFixture(
       executable,
       `#!/usr/bin/env node
 const fs = require('node:fs')

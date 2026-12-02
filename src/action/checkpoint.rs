@@ -17,9 +17,12 @@
 //!
 //! "Drained" is a statement about the registered journals: no live owner and
 //! no unreviewed unfinished action. It is not a statement about the host.
-//! Ordinary session and chat subscriptions can restore executable provider
-//! state, so they are not used here, and a checkpoint says explicitly that
-//! live activity and remote queues were not observed.
+//! Ordinary subscriptions can restore executable provider state, so activity
+//! is read only from fresh initialize snapshots of the exact session channels.
+//! Known active work blocks, including later work in a settled action's chat.
+//! Missing cache state stays unknown and remote queues stay unreported. These
+//! subscriptions still affect residency; history comparison retains lifecycle
+//! changes rather than filtering them out.
 //!
 //! Rollback is not a separate path. It is the same switch pointed at a former
 //! endpoint, so it also needs a fresh checkpoint of the current source and a
@@ -130,16 +133,21 @@ async fn identity(observer: &mut Ahp, chat: &Chat) -> Result<(String, Value)> {
 /// entries summarize. An entry without the host's comparison is never ready.
 /// Entries hold no chat content; the reads do, and are kept as their own
 /// evidence file.
-async fn read_chats(observer: &mut Ahp, chats: &[Chat]) -> (Vec<Value>, Vec<Value>) {
+async fn read_chats(
+    observer: &mut Ahp,
+    chats: &[Chat],
+    snapshots: &backend::SessionSnapshots,
+) -> (Vec<Value>, Vec<Value>) {
     let (mut entries, mut reads) = (Vec::new(), Vec::new());
     for chat in chats {
+        let activity = snapshots.activity(&chat.session, &chat.chat);
         match identity(observer, chat).await {
             Ok((digest, saved)) => {
-                entries.push(json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"recoveryIdentity":{"version":1,"digest":digest},"savedIdentity":saved["identity"],"turnCount":saved["turns"].as_array().map(Vec::len),"ready":true}));
+                entries.push(json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"recoveryIdentity":{"version":1,"digest":digest},"savedIdentity":saved["identity"],"turnCount":saved["turns"].as_array().map(Vec::len),"ready":true,"activity":activity}));
                 reads.push(json!({"session":chat.session,"chat":chat.chat,"saved":saved}));
             }
             Err(diagnostic) => entries.push(
-                json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"ready":false,"diagnostic":diagnostic}),
+                json!({"session":chat.session,"chat":chat.chat,"actions":chat.actions,"ready":false,"diagnostic":diagnostic,"activity":activity}),
             ),
         }
     }
@@ -147,17 +155,26 @@ async fn read_chats(observer: &mut Ahp, chats: &[Chat]) -> (Vec<Value>, Vec<Valu
 }
 
 /// The complete passive reads behind one set of entries, written once.
-fn record_reads(scope: &Coordinated, transport: &Transport, reads: Vec<Value>) -> Result<Evidence> {
+fn record_reads(
+    scope: &Coordinated,
+    transport: &Transport,
+    reads: Vec<Value>,
+    activity: &Value,
+) -> Result<Evidence> {
     admission::record_evidence(
         scope.control(),
         "reads",
-        &json!({"version":1,"kind":"shared-runtime-saved-reads","readAt":chrono::Utc::now().to_rfc3339(),"transport":transport,"reads":reads}),
+        &json!({"version":1,"kind":"shared-runtime-saved-reads","readAt":chrono::Utc::now().to_rfc3339(),"transport":transport,"reads":reads,"activity":activity}),
     )
 }
 
 /// What a checkpoint or switch did and did not observe about the host.
-fn remote_activity() -> Value {
-    json!({"observed":false,"basis":"registered journals only","note":"Live session activity and remote queues were not read. Ordinary subscriptions can restore provider state and are not used as passive readers."})
+fn remote_activity(entries: &[Value]) -> Value {
+    json!({"observed":!entries.is_empty(),"basis":"initialize-session-cache","chats":entries.iter().map(|entry| &entry["activity"]).collect::<Vec<_>>(),"queue":"unreported","lifecycleEffectsPossible":true,"note":"Missing session or chat status is unknown. Cached activity does not establish an empty remote queue; initial session subscriptions affect residency."})
+}
+
+fn active_blocker(entry: &Value) -> Option<Value> {
+    (entry["activity"]["turnActive"] == true).then(|| json!({"reason":"recorded-chat-active","session":entry["session"],"chat":entry["chat"],"activity":entry["activity"]}))
 }
 
 /// Capture the current registered population and the host's comparison of
@@ -176,28 +193,40 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
     let mut blockers = guard.blockers.clone();
     let chats = population(&guard.members)?;
     let (mut entries, mut reads) = (Vec::new(), Vec::new());
+    let mut activity_reads =
+        json!({"basis":"initialize-session-cache","snapshots":[],"queue":"unreported"});
     if let Some(first) = chats.first() {
         // The committed generation, and nothing discovered in its place.
-        let mut observer = Ahp::observer(&first.route, scope.runtime().transport.clone())
-            .await
-            .map_err(|_| "the committed runtime is unavailable; no other instance was tried")?;
-        (entries, reads) = read_chats(&mut observer, &chats).await;
+        let sessions = chats
+            .iter()
+            .map(|chat| chat.session.as_str())
+            .collect::<Vec<_>>();
+        let (mut observer, snapshots) =
+            Ahp::observer_sessions(&first.route, scope.runtime().transport.clone(), &sessions)
+                .await
+                .map_err(|_| "the committed runtime is unavailable; no other instance was tried")?;
+        (entries, reads) = read_chats(&mut observer, &chats, &snapshots).await;
+        activity_reads = snapshots.evidence();
     }
     for entry in &entries {
         if entry["ready"] != true {
             blockers.push(json!({"reason":"chat-comparison-unavailable","session":entry["session"],"chat":entry["chat"],"diagnostic":entry["diagnostic"]}));
         }
+        if let Some(blocker) = active_blocker(entry) {
+            blockers.push(blocker);
+        }
     }
+    let remote_activity = remote_activity(&entries);
     if migration::record_digests(scope.stores())? != records {
         return Err("a registered journal changed during capture".into());
     }
     let generation = scope.runtime().generation;
     if !blockers.is_empty() {
         return Ok(
-            json!({"ready":false,"checkpoint":null,"generation":generation,"revision":scope.revision(),"blockers":blockers,"remoteActivity":remote_activity()}),
+            json!({"ready":false,"checkpoint":null,"generation":generation,"revision":scope.revision(),"blockers":blockers,"remoteActivity":remote_activity}),
         );
     }
-    let reads = record_reads(&scope, &scope.runtime().transport, reads)?;
+    let reads = record_reads(&scope, &scope.runtime().transport, reads, &activity_reads)?;
     let checkpoint = admission::record_evidence(
         scope.control(),
         "checkpoint",
@@ -212,7 +241,7 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
             // The complete passive reads these entries summarize.
             "reads":reads,
             "comparison":COMPARISON,
-            "remoteActivity":remote_activity(),
+            "remoteActivity":remote_activity,
             // The record that established this generation. Each switch names
             // the checkpoint it used, so earlier evidence stays reachable.
             "previous":scope.runtime().evidence,
@@ -221,7 +250,7 @@ pub(super) async fn capture(control: &Path, request: &Path) -> Result<Value> {
         }),
     )?;
     Ok(
-        json!({"ready":true,"checkpoint":checkpoint,"generation":generation,"revision":scope.revision(),"chats":entries.len(),"blockers":[],"remoteActivity":remote_activity()}),
+        json!({"ready":true,"checkpoint":checkpoint,"generation":generation,"revision":scope.revision(),"chats":entries.len(),"blockers":[],"remoteActivity":remote_activity}),
     )
 }
 
@@ -284,19 +313,27 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
         return Err(stale());
     }
     let (mut checks, mut reads) = (Vec::new(), Vec::new());
+    let mut activity_reads =
+        json!({"basis":"initialize-session-cache","snapshots":[],"queue":"unreported"});
     match chats.first() {
         Some(first) => {
-            let mut observer = Ahp::observer(&first.route, request.destination.clone())
-                .await
-                .map_err(|_| "the destination runtime is unavailable")?;
-            (checks, reads) = read_chats(&mut observer, &chats).await;
+            let sessions = chats
+                .iter()
+                .map(|chat| chat.session.as_str())
+                .collect::<Vec<_>>();
+            let (mut observer, snapshots) =
+                Ahp::observer_sessions(&first.route, request.destination.clone(), &sessions)
+                    .await
+                    .map_err(|_| "the destination runtime is unavailable")?;
+            (checks, reads) = read_chats(&mut observer, &chats, &snapshots).await;
+            activity_reads = snapshots.evidence();
             for (saved, check) in expected.iter().zip(&mut checks) {
                 // Equal digests from the host's own comparison, and nothing
                 // weaker: no turn count, text or ordering stands in for it.
                 let same = check["recoveryIdentity"]["digest"].is_string()
                     && check["recoveryIdentity"] == saved["recoveryIdentity"];
                 check["matchesCheckpoint"] = json!(same);
-                if !same {
+                if !same || active_blocker(check).is_some() {
                     check["ready"] = json!(false);
                 }
             }
@@ -318,7 +355,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
             json!({"committed":false,"generation":runtime.generation,"revision":scope.revision(),"checks":checks}),
         );
     }
-    let reads = record_reads(&scope, &request.destination, reads)?;
+    let reads = record_reads(&scope, &request.destination, reads, &activity_reads)?;
     let evidence = admission::record_evidence(
         scope.control(),
         "switch",
@@ -334,7 +371,7 @@ pub(super) async fn switch(control: &Path, request: &Path) -> Result<Value> {
             "reads":reads,
             "inventory":guard.inventory,
             "comparison":COMPARISON,
-            "remoteActivity":remote_activity(),
+            "remoteActivity":remote_activity(&checks),
             "historyTransfer":"not-performed-by-native",
             "remoteWritersFrozen":false,
             "legacyProcessesRespectGate":false,

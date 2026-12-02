@@ -36,6 +36,8 @@ const SKILL: &str = "Prefer the narrowest change that keeps the promise.\n";
 /// One saved session as a host durably holds it.
 #[derive(Clone, Default)]
 struct Session {
+    /// Durable history may exist while the runtime has no cached session.
+    uncached: bool,
     /// The client that created the session. It stays an active client
     /// through the host's disconnect grace, and is empty once that expires.
     owner: String,
@@ -94,6 +96,8 @@ struct State {
     connections: BTreeMap<String, mpsc::UnboundedSender<Value>>,
     pending: BTreeMap<String, (String, String, String)>,
     requests: u64,
+    subscriptions: Vec<String>,
+    initial_subscriptions: Vec<Value>,
 }
 
 impl State {
@@ -132,6 +136,17 @@ impl State {
             );
         }
         if let Some(session) = self.saved.sessions.get(channel) {
+            if session.uncached {
+                return None;
+            }
+            let status = if Self::presented(session)
+                .iter()
+                .any(|turn| turn.get("state").is_none())
+            {
+                8
+            } else {
+                1
+            };
             // Ownership is an array; the singular form is only a request shape.
             let active = session
                 .others
@@ -143,7 +158,7 @@ impl State {
                 json!({"type":"plugin","id":plugin["uri"],"uri":plugin["uri"],"clientId":plugin["clientId"],"nonce":plugin["nonce"],"load":{"kind":if plugin["loaded"] == true {"loaded"} else {"loading"}},"children":[{"type":"skill","name":"rule"}]})
             }).collect::<Vec<_>>();
             return Some(
-                json!({"resource":channel,"provider":PROVIDER,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat}],"activeClients":active,"customizations":customizations,"inputNeeded":[]}),
+                json!({"resource":channel,"provider":PROVIDER,"status":status,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat,"status":status}],"activeClients":active,"customizations":customizations,"inputNeeded":[]}),
             );
         }
         let session = self.saved.sessions.values().find(|s| s.chat == channel)?;
@@ -169,7 +184,7 @@ impl State {
             "turns":Self::presented(session),
             "workspace":{"kind":"folder","workingDirectories":session.workspace},
             // Independent of public replay IDs: it follows durable history.
-            "recoveryIdentity":{"version":1,"digest":format!("{}#{}", session.chat, session.durable)},
+            "recoveryIdentity":{"version":1,"digest":format!("{:x}", Sha256::digest(format!("{}#{}", session.chat, session.durable)))},
         });
         if let Some(accepted) = params["acceptedTurnId"].as_str() {
             saved["acceptedTurn"] = match &session.turn {
@@ -227,11 +242,25 @@ impl State {
             "initialize" => {
                 *client = params["clientId"].as_str().unwrap().to_owned();
                 self.connections.insert(client.clone(), sender.clone());
-                result(json!({"protocolVersion":"1.1.0","serverSeq":1,"_meta":{
-                    "vscode.readSavedChat":true,
-                    "vscode.readSavedChat.acceptedTurn":1,
-                    "vscode.readSavedChat.recoveryIdentity":1,
-                }}))
+                self.initial_subscriptions
+                    .push(params["initialSubscriptions"].clone());
+                let snapshots = params["initialSubscriptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|channel| {
+                        let channel = channel.as_str()?;
+                        self.snapshot(channel)
+                            .map(|state| json!({"resource":channel,"state":state,"fromSeq":1}))
+                    })
+                    .collect::<Vec<_>>();
+                result(
+                    json!({"protocolVersion":"1.1.0","serverSeq":1,"snapshots":snapshots,"_meta":{
+                        "vscode.readSavedChat":true,
+                        "vscode.readSavedChat.acceptedTurn":1,
+                        "vscode.readSavedChat.recoveryIdentity":1,
+                    }}),
+                )
             }
             "reconnect" => {
                 let known = params["clientId"].as_str().unwrap();
@@ -246,6 +275,7 @@ impl State {
             }
             "subscribe" => {
                 let channel = params["channel"].as_str().unwrap();
+                self.subscriptions.push(channel.to_owned());
                 match self.snapshot(channel) {
                     Some(state) => {
                         result(json!({"snapshot":{"resource":channel,"state":state},"serverSeq":1}))
@@ -750,11 +780,13 @@ async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     kill(&running["owner"]["pid"]);
     owner_state(fixture, &work, "needs-recovery").await;
     // An author's reads observe. They repair nothing and publish nothing.
+    let subscriptions = host.with(|state| state.subscriptions.len());
     let reconciled = fixture
         .action("reconcile", &work.store, json!({"action":work.reference}))
         .await;
     assert_eq!(reconciled["status"], "accepted");
     assert_eq!(reconciled["observed"]["binding"]["generation"], 1);
+    assert_eq!(host.with(|state| state.subscriptions.len()), subscriptions);
     assert_eq!(
         fixture
             .action("result", &work.store, json!({"assignment":work.reference}))
@@ -895,6 +927,83 @@ async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
         assert_eq!(recorded[field], work.action[field], "{field}");
     }
     assert_eq!(recorded["clientSeq"], 1);
+    assert_eq!(
+        host.with(|state| state.subscriptions.len()),
+        subscriptions,
+        "recovery, skill reloading and collection must not ordinary-subscribe"
+    );
+    host.with(|state| {
+        assert!(state.initial_subscriptions.iter().all(|channels| {
+            channels.as_array().unwrap().iter().all(|channel| {
+                channel == "ahp-root://" || channel.as_str().unwrap().starts_with("ahp-session:/")
+            })
+        }))
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn later_chat_activity_serves_resources_without_relabeling_the_original_turn() {
+    let fixture = Fixture::new();
+    let host = fixture.host("g1", Saved::default());
+    fixture.publish(&[&host]);
+    let store = fixture.dir.join("reviews");
+    let enrolled = fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[store],"runtime":fixture.runtime("g1")})).await.unwrap();
+    fixture.resume().await;
+    let route = fixture.route("skilled", None, true);
+    let work = fixture.start(&store, "call-1", &route, false).await;
+    let owner = owner_state(&fixture, &work, "running").await;
+    kill(&owner["owner"]["pid"]);
+    owner_state(&fixture, &work, "needs-recovery").await;
+    let subscriptions = host.with(|state| state.subscriptions.len());
+    let recover =
+        json!({"version":1,"actions":[{"store":enrolled["stores"][0],"action":work.reference}]});
+
+    // Missing cache never triggers a restoring subscription to find activity.
+    host.with(|state| {
+        state
+            .saved
+            .sessions
+            .get_mut(work.session())
+            .unwrap()
+            .uncached = true
+    });
+    let unavailable = fixture.admission("recover", recover.clone()).await.unwrap();
+    assert_eq!(decisions(&unavailable), ["refused"]);
+    assert_eq!(unavailable["actions"][0]["reason"], "turn-unobserved");
+    assert_eq!(host.with(|state| state.subscriptions.len()), subscriptions);
+
+    // A replay can project the original as cancelled while a different turn
+    // is now active. That permits original resource service, not a result or
+    // an assertion that this accepted turn is still running.
+    let later = json!({"id":"different-later-turn","message":{"text":"later work","model":{"id":MODEL}},"responseParts":[]});
+    host.with(|state| {
+        let session = state.saved.sessions.get_mut(work.session()).unwrap();
+        session.uncached = false;
+        session.turn.as_mut().unwrap()["state"] = json!("cancelled");
+        session.later.push(later.clone());
+        session.durable += 1;
+    });
+    let recovered = fixture.admission("recover", recover).await.unwrap();
+    assert_eq!(decisions(&recovered), ["restored"], "{recovered}");
+    let result = fixture
+        .action("result", &work.store, json!({"assignment":work.reference}))
+        .await;
+    assert_eq!(result["status"], "unknown");
+    assert_eq!(result["savedReplay"]["terminalEvidence"], "unconfirmed");
+    assert_eq!(result["savedReplay"]["turn"]["id"], work.action["turnId"]);
+    assert!(journal(&work.record)["actions"]["review"]["terminal"].is_null());
+
+    // Only a host checkpoint naming the original accepted ID settles it.
+    host.finish(work.session(), true);
+    let result = collected(&fixture, &work).await;
+    assert_eq!(result["turn"]["id"], work.action["turnId"]);
+    owner_state(&fixture, &work, "stopped").await;
+    assert_eq!(
+        host.with(|state| state.saved.sessions[work.session()].later.clone()),
+        [later]
+    );
+    assert_eq!(host.with(|state| (state.creates, state.sends)), (1, 1));
+    assert_eq!(host.with(|state| state.subscriptions.len()), subscriptions);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -956,9 +1065,37 @@ async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_co
         let reviewed = format!("{:x}", Sha256::digest(fs::read(&stranded.record).unwrap()));
         json!([{"store":enrolled["stores"][0],"operation":stranded.reference["operation"],"key":"review","recordSha256":reviewed,"reason":"Accepted; its owner stopped before a result"}])
     };
+    // Reviewing an unresolved journal cannot override known active remote work.
+    let active = checkpoint(retained()).await;
+    assert_eq!(active["ready"], false);
+    assert!(
+        active["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["reason"] == "recorded-chat-active")
+    );
+    // A genuinely absent runtime cache remains explicit unknown. Reading the
+    // durable transcript must not materialize it just to decide whether to drain.
+    source.with(|state| {
+        state
+            .saved
+            .sessions
+            .get_mut(stranded.session())
+            .unwrap()
+            .uncached = true
+    });
     let before = checkpoint(retained()).await;
     assert_eq!(before["ready"], true, "{before}");
     assert_eq!(before["chats"], 2);
+    assert!(
+        before["remoteActivity"]["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| chat["session"] == stranded.session() && chat["activity"] == "unknown")
+    );
+    assert_eq!(before["remoteActivity"]["queue"], "unreported");
     let at_first_checkpoint = source.saved();
 
     // Ordinary work continues: a new caller's empty store joins on its first
@@ -973,6 +1110,38 @@ async fn a_switch_follows_the_latest_checkpoint_and_original_references_still_co
     source.append(finished.session());
     assert_eq!(fixture.scope().await["stores"].as_array().unwrap().len(), 2);
     fixture.pause().await;
+
+    // Settled action journals still cover later active work in the same chat.
+    source.with(|state| {
+        let session = state.saved.sessions.get_mut(finished.session()).unwrap();
+        session
+            .later
+            .last_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("state");
+    });
+    let later_active = checkpoint(retained()).await;
+    assert_eq!(later_active["ready"], false);
+    assert!(
+        later_active["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["reason"] == "recorded-chat-active"
+                && blocker["session"] == finished.session())
+    );
+    source.with(|state| {
+        state
+            .saved
+            .sessions
+            .get_mut(finished.session())
+            .unwrap()
+            .later
+            .last_mut()
+            .unwrap()["state"] = json!("complete")
+    });
 
     let switch = |checkpoint: &Value, instance: &str, purpose: &str| {
         let (checkpoint, destination, purpose) = (

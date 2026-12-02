@@ -402,9 +402,32 @@ fn claim_with_runtime(
         }
         return Ok((locked.record.outcome(&req.key), None));
     }
-    // A damaged registration is unavailable storage, not a property of this
-    // request: it fails the call without occupying the action's address.
-    let shared = admission::shared_runtime(store.root())?;
+    // A missing admission control can also prevent resolving the runtime.
+    // Record the refusal before reading a route or granting an owner, so it
+    // remains explicit after repair without ever selecting a captured editor.
+    // If admission is available, invalid runtime evidence is a binding error
+    // and leaves the address unclaimed.
+    let shared = match admission::shared_runtime(store.root()) {
+        Ok(shared) => shared,
+        Err(error) => {
+            if admission::enter(store.root()).err() != Some(admission::Refusal::Unavailable) {
+                return Err(error);
+            }
+            locked.record.rejections.insert(
+                req.key.clone(),
+                RejectedAction {
+                    request,
+                    request_digest,
+                    rejection: RouteRejection {
+                        code: RejectionCode::AdmissionUnavailable,
+                        reason: admission::Refusal::Unavailable.reason().into(),
+                    },
+                },
+            );
+            locked.save()?;
+            return Ok((locked.record.outcome(&req.key), None));
+        }
+    };
     // Read the mutable config only for an unclaimed key. It is never a recovery
     // dependency, and route validation precedes even a session-creation effect.
     let (route, route_digest) = match resolve_route(
@@ -647,29 +670,39 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     };
     let mut observed = None;
     if let Ok((mut backend, resolved)) = connect(store, &a, Role::Observer).await {
-        let accepted_turn = match backend.observe(&a, &chat).await {
-            Ok(Some(turn)) => {
-                let trust = backend.trust();
-                // Bad/absent/newly unreachable evidence cannot regress acceptance.
-                if commit_observed(store, reference, &turn, trust).is_err()
-                    && !matches!(a.progress, Stage::Accepted { .. })
-                {
-                    return Ok(uncertain(reference));
+        // Saved-history reads establish identity and retained terminality
+        // without restoring executable provider state. An enrolled store
+        // without that capability remains unresolved; subscription is not
+        // a safe fallback for its recovery.
+        let accepted_turn = if backend.looks_up_accepted_turns() {
+            evidence::lookup(store, reference, &a, &chat, &mut backend, &resolved).await
+        } else if resolved.generation.is_some() {
+            Some("unsupported")
+        } else {
+            match backend.observe(&a, &chat).await {
+                Ok(Some(turn)) => {
+                    let trust = backend.trust();
+                    // Bad/absent/newly unreachable evidence cannot regress acceptance.
+                    if commit_observed(store, reference, &turn, trust).is_err()
+                        && !matches!(a.progress, Stage::Accepted { .. })
+                    {
+                        return Ok(uncertain(reference));
+                    }
+                    if trust == Trust::Identity && terminal_state(&turn) {
+                        // This observer did not watch the turn run. Its terminal
+                        // state needs the host's recorded evidence.
+                        evidence::lookup(store, reference, &a, &chat, &mut backend, &resolved).await
+                    } else {
+                        Some("direct")
+                    }
                 }
-                if trust == Trust::Identity && terminal_state(&turn) {
-                    // This observer did not watch the turn run. Its terminal
-                    // state needs the host's recorded evidence.
+                // The exact ID is absent from this view of the chat. Only the
+                // host's own accepted-turn mapping may say which saved turn it is.
+                Ok(None) => {
                     evidence::lookup(store, reference, &a, &chat, &mut backend, &resolved).await
-                } else {
-                    Some("direct")
                 }
+                Err(_) => None,
             }
-            // The exact ID is absent from this view of the chat. Only the
-            // host's own accepted-turn mapping may say which saved turn it is.
-            Ok(None) => {
-                evidence::lookup(store, reference, &a, &chat, &mut backend, &resolved).await
-            }
-            Err(_) => None,
         };
         // Report provenance only where it adds something: an enrolled store's
         // generation, or an answer from the saved accepted-turn lookup.

@@ -308,3 +308,41 @@ test("reference tools preserve exact references and reject malformed input befor
     }
   }
 });
+
+test("reopening a recorded start reads its original result without restarting work or its service", async () => {
+  const reference = {
+    version: 1 as const,
+    operation: "original-operation",
+    key: "review",
+    kind: "start" as const,
+  };
+  const original = {
+    reference: { runId: "original-run", stepId: "original-step" },
+    submissionId: "original-submission",
+    callId: "original-call",
+    recordedInput: { target: "work-fable", prompt: "Original review" },
+  } as ProductToolInvocation;
+  for (const submission of [
+    { status: "accepted", action: reference, assignment: reference },
+    { status: "uncertain", action: reference, reason: "No acknowledgement" },
+    { status: "not-dispatched", action: reference, reason: "Admission paused" },
+  ]) {
+    const calls: string[] = [];
+    class SavedStart extends NativeDelegation {
+      override async invoke<T>(verb: string): Promise<T> {
+        calls.push(verb);
+        assert.equal(verb, "recover");
+        return { review: submission } as T;
+      }
+    }
+    const tool = managedReviewTools(new SavedStart("/unused", "/unused", {}, "/shared"))[0]!;
+    const result = await tool.recover!({
+      original,
+      reference: { runId: "later-run", stepId: "later-step" },
+      startedAt: 0,
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(result.output, { type: "json", value: submission });
+    assert.deepEqual(calls, ["recover"]);
+  }
+});

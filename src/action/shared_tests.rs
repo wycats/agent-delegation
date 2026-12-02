@@ -485,8 +485,8 @@ fn old_references_and_future_routes_share_one_committed_generation() {
         Some(2)
     );
 
-    // A damaged binding is unavailable storage: no captured instance is used,
-    // and a new start fails without occupying its address.
+    // Unavailable admission closes this original request before resolving a
+    // route. Its durable refusal survives repair; no captured instance is used.
     let state_path = control.join("control.json");
     let saved = fs::read(&state_path).unwrap();
     fs::write(&state_path, "damaged").unwrap();
@@ -496,17 +496,19 @@ fn old_references_and_future_routes_share_one_committed_generation() {
     store.prepare(&original, ["fable".into()].into()).unwrap();
     let mut second = sibling(&req, "fable", "Review Fable");
     second.original = original.clone();
-    assert!(claim_with_runtime(&store, &second, true).is_err());
+    let (refused, claimed) = claim_with_runtime(&store, &second, true).unwrap();
+    assert!(claimed.is_none());
+    assert_eq!(refused["status"], "not-dispatched");
     assert_eq!(
         recover(&store, &original).unwrap()["fable"]["status"],
-        "not-recorded"
+        "not-dispatched"
     );
     fs::write(&state_path, saved).unwrap();
     assert!(
         claim_with_runtime(&store, &second, true)
             .unwrap()
             .1
-            .is_some()
+            .is_none()
     );
 
     // Outside any shared runtime the declaration is a durable route rejection.
@@ -1066,10 +1068,10 @@ fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     let config = crate::assignment::profile::Config::from_route(action.route.clone()).unwrap();
     let mut compared = exact.clone();
     assert!(evidence::recovery_identity(&compared).is_err());
-    compared["recoveryIdentity"] = json!({"version":1,"digest":"durable-digest"});
+    compared["recoveryIdentity"] = json!({"version":1,"digest":"b".repeat(64)});
     assert_eq!(
         evidence::recovery_identity(&compared).unwrap(),
-        "durable-digest"
+        "b".repeat(64)
     );
     assert!(
         evidence::nominated(&compared, &action.session, chat, Some("fixture"), &config).is_ok()
@@ -1080,6 +1082,10 @@ fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     for identity in [
         json!({"version":2,"digest":"durable-digest"}),
         json!({"version":1,"digest":""}),
+        json!({"version":1,"digest":"durable-digest"}),
+        json!({"version":1,"digest":"a".repeat(63)}),
+        json!({"version":1,"digest":"a".repeat(65)}),
+        json!({"version":1,"digest":"z".repeat(64)}),
         json!({"version":1}),
         json!({"version":1,"digest":"durable-digest","turns":3}),
         json!("durable-digest"),
