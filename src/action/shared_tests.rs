@@ -866,6 +866,165 @@ fn a_directly_retained_result_stays_first() {
 }
 
 #[test]
+fn a_direct_saved_match_allows_one_replayed_newline_but_keeps_terminal_exact() {
+    let (temp, store, mut req) = setup();
+    req.prompt.push_str("\n\n");
+    let (owner, action) = sending(&store, &req, "ahp-chat:/original");
+    let reference = &owner.reference;
+    let chat = "ahp-chat:/original";
+    let mut replay = replayed(&action, &action.turn_id, "cancelled");
+    replay["message"]["text"] = json!(action.request.prompt.strip_suffix('\n').unwrap());
+    let mut saved = saved_chat(
+        &action,
+        temp.path(),
+        matched(&action, &action.turn_id, json!({"kind":"direct"})),
+        json!([replay]),
+    );
+    let resolved = binding::resolve(store.root(), &action.route).unwrap();
+    let Resolution::Match(mapping) = evidence::resolve(&action, chat, &saved).unwrap() else {
+        panic!("the exact direct match must survive replay's one omitted newline")
+    };
+    evidence::retain(&store, reference, mapping, &resolved).unwrap();
+    let observed = result(&store, reference).unwrap();
+    assert_eq!(observed["status"], "unknown");
+    assert_eq!(observed["savedReplay"]["turn"], replay);
+
+    // This is a replay safeguard after identity, not whitespace normalization
+    // or a substitute for the producer's exact direct-ID relation.
+    let mut more_missing = saved.clone();
+    more_missing["turns"][0]["message"]["text"] =
+        json!(action.request.prompt.trim_end_matches('\n'));
+    assert!(evidence::resolve(&action, chat, &more_missing).is_err());
+    let mut other_id = saved.clone();
+    other_id["acceptedTurn"]["replayTurnId"] = json!("another-turn");
+    other_id["turns"][0]["id"] = json!("another-turn");
+    assert!(evidence::resolve(&action, chat, &other_id).is_err());
+
+    // The original accepted terminal is not a replay and still needs the
+    // submitted prompt's exact bytes, including both newlines.
+    saved["acceptedTurn"] = recorded(
+        &action,
+        &action.turn_id,
+        json!({"kind":"direct"}),
+        terminal(&action),
+    );
+    let mut truncated_terminal = saved.clone();
+    truncated_terminal["acceptedTurn"]["terminalEvidence"]["turn"]["message"]["text"] =
+        replay["message"]["text"].clone();
+    assert!(evidence::resolve(&action, chat, &truncated_terminal).is_err());
+    let Resolution::Match(mapping) = evidence::resolve(&action, chat, &saved).unwrap() else {
+        panic!("the recorded original terminal must match")
+    };
+    evidence::retain(&store, reference, mapping, &resolved).unwrap();
+    let collected = result(&store, reference).unwrap();
+    assert_eq!(collected["turn"], terminal(&action));
+    assert_eq!(
+        collected["evidence"]["source"],
+        "recorded-accepted-terminal"
+    );
+}
+
+#[test]
+fn a_saved_terminal_mapping_survives_a_racing_unconfirmed_match() {
+    let (temp, store, req) = setup();
+    let (owner, action) = sending(&store, &req, "ahp-chat:/original");
+    let reference = &owner.reference;
+    let chat = "ahp-chat:/original";
+    let resolved = binding::resolve(store.root(), &action.route).unwrap();
+    let resolve = |accepted: Value, replay: Value| {
+        let saved = saved_chat(&action, temp.path(), accepted, json!([replay]));
+        let Resolution::Match(mapping) = evidence::resolve(&action, chat, &saved).unwrap() else {
+            panic!("fixture mapping must match")
+        };
+        mapping
+    };
+    // The passive reader resolved its answer before another reader retained
+    // the original terminal. Its delayed write must not downgrade that result.
+    let stale = resolve(
+        matched(&action, &action.turn_id, root_event(&action.turn_id)),
+        replayed(&action, &action.turn_id, "error"),
+    );
+    let completed = resolve(
+        recorded(
+            &action,
+            &action.turn_id,
+            root_event(&action.turn_id),
+            terminal(&action),
+        ),
+        replayed(&action, &action.turn_id, "cancelled"),
+    );
+    evidence::retain(&store, reference, completed, &resolved).unwrap();
+    let before = result(&store, reference).unwrap();
+    let observation = runtime::status(&store, reference).unwrap()["observation"].clone();
+    let mapping_bytes = fs::read(store.evidence_path(reference)).unwrap();
+    let journal_bytes = fs::read(journal(&store, reference)).unwrap();
+    evidence::retain(&store, reference, stale, &resolved).unwrap();
+    assert_eq!(result(&store, reference).unwrap(), before);
+    assert_eq!(
+        runtime::status(&store, reference).unwrap()["observation"],
+        observation
+    );
+    assert_eq!(
+        fs::read(store.evidence_path(reference)).unwrap(),
+        mapping_bytes
+    );
+    assert_eq!(fs::read(journal(&store, reference)).unwrap(), journal_bytes);
+
+    // Settled work still diagnoses contradictory identity evidence. The
+    // terminal guard must follow the existing mapping-conflict check.
+    for (replay_id, provenance) in [
+        ("another-replay", root_event("another-replay")),
+        (action.turn_id.as_str(), json!({"kind":"direct"})),
+    ] {
+        let conflicting = resolve(
+            matched(&action, replay_id, provenance),
+            replayed(&action, replay_id, "cancelled"),
+        );
+        assert_eq!(
+            evidence::retain(&store, reference, conflicting, &resolved).unwrap_err(),
+            "a different mapping is already retained for this action"
+        );
+        assert_eq!(
+            fs::read(store.evidence_path(reference)).unwrap(),
+            mapping_bytes
+        );
+        assert_eq!(result(&store, reference).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_live_terminal_prevents_a_racing_saved_mapping_from_attaching() {
+    let (temp, store, req) = setup();
+    let (owner, action) = sending(&store, &req, "ahp-chat:/original");
+    let reference = &owner.reference;
+    let saved = saved_chat(
+        &action,
+        temp.path(),
+        matched(&action, "replay-7", root_event("replay-7")),
+        json!([replayed(&action, "replay-7", "cancelled")]),
+    );
+    let Resolution::Match(stale) =
+        evidence::resolve(&action, "ahp-chat:/original", &saved).unwrap()
+    else {
+        panic!("fixture mapping must match")
+    };
+    let resolved = binding::resolve(store.root(), &action.route).unwrap();
+    commit_evidence(&store, reference, &terminal(&action)).unwrap();
+    let before = result(&store, reference).unwrap();
+    let observation = runtime::status(&store, reference).unwrap()["observation"].clone();
+    let journal_bytes = fs::read(journal(&store, reference)).unwrap();
+    assert!(!store.evidence_path(reference).exists());
+    evidence::retain(&store, reference, stale, &resolved).unwrap();
+    assert!(!store.evidence_path(reference).exists());
+    assert_eq!(result(&store, reference).unwrap(), before);
+    assert_eq!(
+        runtime::status(&store, reference).unwrap()["observation"],
+        observation
+    );
+    assert_eq!(fs::read(journal(&store, reference)).unwrap(), journal_bytes);
+}
+
+#[test]
 fn only_the_nominated_scope_and_a_coherent_answer_resolve() {
     let (temp, store, req) = setup();
     let (_owner, action) = sending(&store, &req, "ahp-chat:/original");

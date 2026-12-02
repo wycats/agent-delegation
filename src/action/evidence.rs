@@ -223,7 +223,7 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
                 ],
             )?;
             let replay = text(&accepted["replayTurnId"])?;
-            let direct = provenance(&accepted["provenance"], replay, &action.turn_id)?;
+            provenance(&accepted["provenance"], replay, &action.turn_id)?;
             let mut matching = turns.iter().filter(|turn| turn["id"] == replay);
             let (Some(turn), None) = (matching.next(), matching.next()) else {
                 return Err("a match must identify exactly one returned turn".into());
@@ -235,7 +235,7 @@ pub(super) fn resolve(action: &ActionRecord, chat: &str, saved: &Value) -> Resul
             let returned = turn["message"]["text"]
                 .as_str()
                 .ok_or("the identified saved turn has no message text")?;
-            if returned != prompt && !(!direct && format!("{returned}\n") == prompt) {
+            if returned != prompt && format!("{returned}\n") != prompt {
                 return Err("the identified saved turn carries a different prompt".into());
             }
             Ok(Resolution::Match(Mapping {
@@ -371,6 +371,12 @@ pub(super) fn retain(
             || existing.accepted_turn["provenance"] != mapping.accepted_turn["provenance"]
     }) {
         return Err("a different mapping is already retained for this action".into());
+    }
+    // A passive read may have resolved before another reader retained the
+    // terminal. Diagnose conflicting relations above, but never replace its
+    // provenance or attach a stale mapping to a directly retained result.
+    if action.terminal.is_some() {
+        return Ok(());
     }
     store::save(
         &store.evidence_path(reference),

@@ -207,6 +207,9 @@ fn coverage(control: &Path, state: &Control) -> Result<()> {
             return Err("admission registration coverage is incomplete".into());
         }
     }
+    if let Some(runtime) = &state.runtime {
+        verify_evidence(control, &runtime.evidence)?;
+    }
     Ok(())
 }
 fn lock_existing(control: &Path, exclusive: bool) -> Result<FileLease> {
@@ -276,11 +279,12 @@ pub(super) fn enter(root: &Path) -> std::result::Result<Option<FileLease>, Refus
         {
             return Err("admission binding differs from configured scope".into());
         }
+        // A pause does not certify damaged registration or generation evidence.
+        // Verify availability before classifying the coordinator's intent.
+        coverage(&control, &state)?;
         if state.pause.is_some() {
             return Ok(None);
         }
-        // A damaged registration cannot silently admit the other stores.
-        coverage(&control, &state)?;
         Ok(Some(lease))
     };
     match attempt() {
@@ -579,14 +583,61 @@ pub(super) fn join(root: &Path, control: &Path) -> Result<()> {
     if !control.is_absolute() || !root.is_absolute() {
         return Err("admission paths must be absolute".into());
     }
-    let control = canonical(control)?;
-    // A complete member needs no gate and is left exactly as it is.
-    if let Some(binding) = artifact(root, BINDING)? {
+    let declarations = [
+        artifact(root, BINDING)?,
+        artifact(root, REQUIRED)?,
+        artifact(root, RUNTIME)?,
+    ];
+    let declared = declarations.iter().flatten().next();
+    if let Some(binding) = declared {
+        if binding.version != 1
+            || binding.scope_id.trim().is_empty()
+            || !binding.control.is_absolute()
+            || declarations.iter().flatten().any(|other| other != binding)
+        {
+            return Err("store admission declarations are invalid or contradictory".into());
+        }
+        let meta = fs::symlink_metadata(root).map_err(|_| "registered store unavailable")?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("registered stores must be directories, not links".into());
+        }
+    }
+    // A missing control cannot be canonicalized. Only the exact stored path
+    // can identify it then; never guess another control or a captured editor.
+    let control = match canonical(control) {
+        Ok(path) => path,
+        Err(error) => {
+            if declarations.iter().all(Option::is_some)
+                && declared.is_some_and(|binding| binding.control == control)
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    if let Some(binding) = declared {
         if binding.control != control {
             return Err("store is registered with a different admission control".into());
         }
-        if shared_runtime(root).ok().flatten().is_some() {
-            return Ok(());
+        match load(&control) {
+            Ok(state) => {
+                if binding != &expected_binding(&control, &state) {
+                    return Err("store admission declarations differ from configured scope".into());
+                }
+                if state.runtime.is_some() && state.scope.stores.contains(&canonical(root)?) {
+                    // Preparation does not grant admission. Preserve the action
+                    // address so launch can durably refuse missing declarations,
+                    // generation evidence or other unavailable coverage.
+                    return Ok(());
+                }
+            }
+            Err(_) if declarations.iter().all(Option::is_some) => {
+                // Complete, agreeing declarations preserve refusal even if a
+                // first join may have been interrupted before membership commit.
+                // This neither asserts membership nor repairs any declaration.
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
     }
     // Owners hold this gate only for a bounded socket write, and another
@@ -1101,7 +1152,8 @@ mod tests {
         let (temp, control, roots, initial) = setup();
         fs::remove_file(roots[1].join(BINDING)).unwrap();
         assert!(resume(temp.path(), &control, &initial).is_err());
-        assert_eq!(enter(&roots[0]).err(), Some(Refusal::Paused));
+        // Even a valid pause cannot make this damaged scope available.
+        assert_eq!(enter(&roots[0]).err(), Some(Refusal::Unavailable));
         let request = write(
             temp.path(),
             "scope.json",

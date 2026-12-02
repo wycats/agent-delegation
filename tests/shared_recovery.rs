@@ -749,6 +749,238 @@ fn decisions(report: &Value) -> Vec<&str> {
         .collect()
 }
 
+#[tokio::test]
+async fn an_enrolled_callers_prepare_and_launch_retain_unavailable_admission() {
+    for damage in [
+        "missing-control",
+        "empty-control",
+        "uncommitted",
+        "corrupt-control",
+        "missing-directory",
+        "missing-binding",
+        "missing-required",
+        "missing-runtime",
+        "paused-missing-runtime",
+        "missing-evidence",
+        "changed-evidence",
+    ] {
+        let fixture = Fixture::new();
+        fs::write(
+            &fixture.cli,
+            "#!/bin/sh\nprintf contacted > \"$0.called\"\nexit 1\n",
+        )
+        .unwrap();
+        let mut store = fixture.dir.join("reviews");
+        let enrolled = fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[store],"runtime":fixture.runtime("g1")})).await.unwrap();
+        if damage != "paused-missing-runtime" {
+            fixture.resume().await;
+        }
+        let old = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"prior","recordedInput":{"prompt":"Earlier work"}});
+        if !matches!(damage, "empty-control" | "uncommitted") {
+            fixture
+                .action(
+                    "prepare",
+                    &store,
+                    json!({"original":old,"keys":["review"],"sharedControl":fixture.control}),
+                )
+                .await;
+        }
+        if damage == "uncommitted" {
+            // A complete interrupted declaration is enough to retain refusal,
+            // but proves neither membership nor permission to dispatch.
+            let fresh = fixture.dir.join("interrupted");
+            fs::create_dir(&fresh).unwrap();
+            for name in [
+                ".admission.json",
+                ".admission-required.json",
+                ".runtime-required.json",
+            ] {
+                fs::copy(store.join(name), fresh.join(name)).unwrap();
+            }
+            store = fresh;
+        }
+        let evidence = fixture
+            .control
+            .join(enrolled["runtime"]["evidence"]["file"].as_str().unwrap());
+        match damage {
+            "missing-control" | "empty-control" | "uncommitted" => {
+                fs::remove_file(fixture.control.join("control.json")).unwrap()
+            }
+            "corrupt-control" => {
+                fs::write(fixture.control.join("control.json"), b"broken").unwrap()
+            }
+            "missing-directory" => fs::remove_dir_all(&fixture.control).unwrap(),
+            "missing-binding" => fs::remove_file(store.join(".admission.json")).unwrap(),
+            "missing-required" => fs::remove_file(store.join(".admission-required.json")).unwrap(),
+            "missing-runtime" | "paused-missing-runtime" => {
+                fs::remove_file(store.join(".runtime-required.json")).unwrap()
+            }
+            "missing-evidence" => fs::remove_file(evidence).unwrap(),
+            "changed-evidence" => fs::write(evidence, b"{}").unwrap(),
+            _ => unreachable!(),
+        }
+        let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"after-damage","recordedInput":{"prompt":"Review the change"}});
+        let prepared = fixture
+            .native(
+                &["action", "prepare", store.to_str().unwrap()],
+                Some(
+                    &json!({"original":original,"keys":["review"],"sharedControl":fixture.control}),
+                ),
+            )
+            .await
+            .expect(damage);
+        // Even a missing route cannot replace the admission diagnosis.
+        let request = json!({"original":original,"key":"review","kind":"start","target":"work","config":fixture.dir.join("absent-route.json"),"prompt":"Review the change"});
+        let outcome = fixture.action("launch", &store, request.clone()).await;
+        assert_eq!(outcome["status"], "not-dispatched", "{damage}: {outcome}");
+        let status = fixture.status(&store, &outcome["action"]).await;
+        assert_eq!(
+            status["owner"]["setupFailure"]["code"], "admission-unavailable",
+            "{damage}: {status}"
+        );
+        let path = store
+            .join(prepared["operation"].as_str().unwrap())
+            .join("record.json");
+        let before = fs::read(&path).unwrap();
+        let record = journal(&path);
+        assert!(
+            record["actions"].as_object().unwrap().is_empty(),
+            "{damage}"
+        );
+        assert_eq!(
+            record["rejections"].as_object().unwrap().len(),
+            1,
+            "{damage}"
+        );
+        assert_eq!(
+            fixture.action("launch", &store, request).await,
+            outcome,
+            "{damage}"
+        );
+        assert_eq!(fs::read(path).unwrap(), before, "{damage}");
+        assert!(!fixture.dir.join("code.called").exists(), "{damage}");
+        if damage == "uncommitted" {
+            assert!(!fixture.control.join("control.json").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepare_refuses_unenrolled_broken_or_contradictory_controls() {
+    for damage in [
+        "fresh",
+        "partial-join",
+        "different-control",
+        "contradictory",
+    ] {
+        let fixture = Fixture::new();
+        let member = fixture.dir.join("member");
+        fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[member],"runtime":fixture.runtime("g1")})).await.unwrap();
+        let store = if matches!(damage, "different-control" | "contradictory") {
+            member.clone()
+        } else {
+            fixture.dir.join("fresh")
+        };
+        if damage == "partial-join" {
+            fs::create_dir(&store).unwrap();
+            fs::copy(
+                member.join(".runtime-required.json"),
+                store.join(".runtime-required.json"),
+            )
+            .unwrap();
+        }
+        if damage == "contradictory" {
+            let path = store.join(".admission-required.json");
+            let mut declaration = journal(&path);
+            declaration["scopeId"] = json!("another-scope");
+            fs::write(path, declaration.to_string()).unwrap();
+        }
+        fs::remove_file(fixture.control.join("control.json")).unwrap();
+        let control = if damage == "different-control" {
+            fixture.dir.join("another-control")
+        } else {
+            fixture.control.clone()
+        };
+        let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"unregistered","recordedInput":{}});
+        assert!(
+            fixture
+                .native(
+                    &["action", "prepare", store.to_str().unwrap()],
+                    Some(&json!({"original":original,"keys":["review"],"sharedControl":control}))
+                )
+                .await
+                .is_err(),
+            "{damage}"
+        );
+        if store.exists() {
+            assert!(
+                fs::read_dir(&store).unwrap().all(|entry| !entry
+                    .unwrap()
+                    .file_type()
+                    .unwrap()
+                    .is_dir()),
+                "{damage}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn damaged_generation_evidence_refuses_resume_and_new_members() {
+    for missing in [false, true] {
+        let fixture = Fixture::new();
+        let store = fixture.dir.join("member");
+        let enrolled = fixture.admission("enroll", json!({"version":1,"scopeId":"reviews","expectedRevision":null,"stores":[store],"runtime":fixture.runtime("g1")})).await.unwrap();
+        let before = fs::read(fixture.control.join("control.json")).unwrap();
+        let evidence = fixture
+            .control
+            .join(enrolled["runtime"]["evidence"]["file"].as_str().unwrap());
+        if missing {
+            fs::remove_file(evidence).unwrap();
+        } else {
+            fs::write(evidence, b"{}").unwrap();
+        }
+        assert!(fixture.admission("resume", json!({"expectedRevision":enrolled["revision"],"pauseId":enrolled["pause"]["id"]})).await.is_err());
+        let fresh = fixture.dir.join("fresh");
+        let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"fresh","recordedInput":{}});
+        assert!(fixture.native(&["action", "prepare", fresh.to_str().unwrap()], Some(&json!({"original":original,"keys":["review"],"sharedControl":fixture.control}))).await.is_err());
+        assert!(!fresh.exists());
+        assert_eq!(
+            fs::read(fixture.control.join("control.json")).unwrap(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_owner_failure_before_recording_is_a_launch_error() {
+    let fixture = Fixture::new();
+    let store = fixture.dir.join("legacy");
+    let original = json!({"reference":{"runId":"run","stepId":"review"},"submissionId":"submission","callId":"broken-route","recordedInput":{}});
+    let prepared = fixture
+        .action(
+            "prepare",
+            &store,
+            json!({"original":original,"keys":["review"]}),
+        )
+        .await;
+    let path = store
+        .join(prepared["operation"].as_str().unwrap())
+        .join("record.json");
+    let before = fs::read(&path).unwrap();
+    // The detached child fails before claiming an action. A missing route
+    // would instead produce a valid, durable invalid-route rejection.
+    fs::create_dir(
+        path.parent()
+            .unwrap()
+            .join(format!("owner-{:x}.lock", Sha256::digest(b"review"))),
+    )
+    .unwrap();
+    let outcome = fixture.native(&["action", "launch", store.to_str().unwrap()], Some(&json!({"original":original,"key":"review","kind":"start","target":"work","config":fixture.dir.join("missing-route.json"),"prompt":"Review the change"}))).await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_owner_is_replaced_by_one_service_that_never_dispatches() {
     let owned = Fixture::new();

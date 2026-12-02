@@ -405,8 +405,8 @@ fn claim_with_runtime(
     // A missing admission control can also prevent resolving the runtime.
     // Record the refusal before reading a route or granting an owner, so it
     // remains explicit after repair without ever selecting a captured editor.
-    // If admission is available, invalid runtime evidence is a binding error
-    // and leaves the address unclaimed.
+    // Shared generation evidence is part of admission coverage. Other binding
+    // or route errors keep their distinct handling while admission is verifiable.
     let shared = match admission::shared_runtime(store.root()) {
         Ok(shared) => shared,
         Err(error) => {

@@ -366,16 +366,20 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
         ) {
             return Ok(outcome);
         }
-        if child
+        let exited = child
             .try_wait()
-            .map_err(|_| "cannot inspect owner handoff")?
-            .is_some()
-            || Instant::now() >= deadline
-        {
+            .map_err(|_| "cannot inspect owner handoff")?;
+        if exited.is_some() || Instant::now() >= deadline {
             // The child may have committed between our read and its exit.
-            return Ok(
-                recover_expected(store, &req.original, Some(&expected(&req)))?[&req.key].clone(),
-            );
+            // Preserve that durable outcome, but do not disguise an owner
+            // failure before publication as a normal not-recorded result.
+            let outcome =
+                recover_expected(store, &req.original, Some(&expected(&req)))?[&req.key].clone();
+            if exited.is_some_and(|status| !status.success()) && outcome["status"] == "not-recorded"
+            {
+                return Err("assignment owner exited before recording an outcome; inspect the original action".into());
+            }
+            return Ok(outcome);
         }
         sleep(Duration::from_millis(50)).await;
     }
@@ -937,11 +941,16 @@ mod tests {
             } else {
                 fs::write(&evidence, b"{}").unwrap();
             }
-            assert!(admission::enter(store.root()).is_ok());
-            assert!(claim_with_runtime(&store, &req, true).is_err());
+            assert_eq!(
+                admission::enter(store.root()).err(),
+                Some(admission::Refusal::Unavailable)
+            );
+            let (outcome, owner) = claim_with_runtime(&store, &req, true).unwrap();
+            assert_eq!(outcome["status"], "not-dispatched");
+            assert!(owner.is_none());
             let locked = store.lock(&req.original).unwrap();
             assert!(locked.record.actions.is_empty());
-            assert!(locked.record.rejections.is_empty());
+            assert_eq!(locked.record.rejections.len(), 1);
             drop(locked);
             fs::write(&evidence, &original).unwrap();
         }
