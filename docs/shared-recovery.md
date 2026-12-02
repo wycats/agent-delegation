@@ -251,9 +251,11 @@ checkpoint of the current source and a destination that equals it. An old
 instance being reachable is not evidence that it holds the latest history.
 `purpose` is recorded and changes nothing.
 
-Saved receipt pairs are outside this population. A checkpoint does not cover
-them and a switch does not move them. `ahp migration` and `ahp reconnect`
-remain their operations.
+Explicitly enrolled [saved receipt pairs](shared-saved-pairs.md) share this
+population, checkpoint and switch while retaining their original configs,
+receipt identities and results. Unenrolled pairs keep their existing
+`ahp migration` and `ahp reconnect` operations; shared members use this
+coordinator to replace their runtime.
 
 ## Service recovery
 
