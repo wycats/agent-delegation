@@ -36,10 +36,11 @@ mod fixture {
             self.seq += 1;
         }
         fn checkpoint(&self, session: Option<&str>, chat: Option<&str>, stage: &str) -> Value {
-            let store = self.root.parent().unwrap().join("store");
-            let actions: Vec<Value> = fs::read_dir(store)
-                .unwrap()
-                .flatten()
+            let root = self.root.parent().unwrap();
+            let actions: Vec<Value> = [root.join("store"), root.join("store-second")]
+                .into_iter()
+                .filter(|store| store.is_dir())
+                .flat_map(|store| fs::read_dir(store).unwrap().flatten())
                 .filter(|e| e.path().is_dir())
                 .flat_map(|entry| {
                     let record: Value = serde_json::from_slice(
@@ -114,14 +115,19 @@ mod fixture {
                 .root
                 .join(format!("provider-failed-{}", s["tag"].as_str().unwrap()))
                 .exists();
+            let settlement = self
+                .root
+                .join(format!("local-settlement-{}", s["tag"].as_str().unwrap()))
+                .exists();
             let active = !turn.is_null()
+                && !settlement
                 && (provider_failed
                     || !(s["lateSkill"].is_string()
                         && self
                             .root
                             .join(format!("finish-{}", s["tag"].as_str().unwrap()))
                             .exists()));
-            if active {
+            if active || settlement {
                 let progress = self
                     .root
                     .join(format!("progress-{}", s["tag"].as_str().unwrap()));
@@ -137,7 +143,20 @@ mod fixture {
             {
                 turn["message"]["model"]["config"]["reasoningEffort"] = json!("low");
             }
-            if !turn.is_null() && !active {
+            if !turn.is_null() && settlement {
+                turn["state"] = json!("error");
+                turn["responseParts"].as_array_mut().unwrap().push(json!({
+                    "kind":"error",
+                    "error":{
+                        "message":"The original configuration update failed.",
+                        "_meta":{"vscode.copilot.localSettlement":{
+                            "version":1, "reason":"configuration-failure",
+                            "abortAcknowledgement":"timed-out",
+                            "remoteOutcome":"unconfirmed", "sessionReuse":"quarantined"
+                        }}
+                    }
+                }));
+            } else if !turn.is_null() && !active {
                 turn["state"] = json!("complete");
                 turn["responseParts"] = json!([{"kind":"markdown","content":format!("{} used the late skill: {}",s["tag"].as_str().unwrap(),s["lateSkill"].as_str().unwrap())}]);
             }

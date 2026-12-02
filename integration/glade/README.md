@@ -126,6 +126,51 @@ returns `owner.setupFailure` with a bounded `phase`, `code`, and numeric `rpcCod
 (or `null`), such as `create-session` / `managed-settings-timeout`. Raw host error
 messages and data are not returned. A setup failure does not authorize a resend.
 
+When the host explicitly settles a configuration failure, inspection and
+collection expose `localSettlement`. It records the abort acknowledgement as
+`received`, `timed-out`, or `failed`, while `remoteOutcome` stays `unconfirmed`
+and `sessionReuse` stays `quarantined`. This closes the accepted host turn as an
+error and retains its partial answer; it does not claim that remote work was
+cancelled or its effects undone. The original assignment reference remains
+usable for collection. Unsupported or conflicting evidence produces `null`;
+older clients can omit the field. The full raw terminal remains retained.
+
+The coordinator can pause new submissions across a configured set of private
+stores. This is a host operation, outside the model's four-tool catalog:
+
+```sh
+agent-delegation ahp admission configure /absolute/control /absolute/scope.json
+agent-delegation ahp admission status /absolute/control
+agent-delegation ahp admission resume /absolute/control /absolute/resume.json
+agent-delegation ahp admission pause /absolute/control /absolute/pause.json
+```
+
+`scope.json` contains `{ "version": 1, "scopeId": "reviews", "stores": [...] }`
+with absolute paths to new empty stores. Configure starts paused at revision 0;
+resume supplies the returned `pause.id` as `pauseId` and `revision` as
+`expectedRevision`. A later pause supplies the current revision, a new `pauseId`,
+and a short reason. A stale release cannot reopen a newer pause. The coordinator
+must finish registration and verify all stores before launching callers. Existing
+unregistered stores remain compatible and are outside this pause's scope; adopting
+active production stores is not implemented here.
+
+Pause is acknowledged only with exclusive access to the dispatch boundary. If a
+socket write holds it, pause reports busy without changing the state; the
+coordinator may explicitly retry. An acknowledged pause prevents later creation
+and prompt writes. Earlier writes can still have uncertain outcomes, so a pause
+is not a remote drain or cancellation. Accepted owners keep serving skills and
+collecting results. A blocked new action closes as `not-dispatched` with
+`owner.setupFailure.phase: "admission"` and code `admission-paused` or
+`admission-unavailable`; reopening or resuming never sends its prompt.
+
+Registered stores keep an admission requirement separately from their binding;
+losing either artifact fails closed. Their control and scope coverage must also
+remain valid. A directory without either artifact is an unregistered legacy
+store, outside this guarantee.
+Registration spans separate directories: a crash can leave not-yet-bound stores
+unregistered, so it is not an atomic production-wide switch. The qualification
+completes configuration before callers use any member store.
+
 For local use, install the native executable and copy the four runtime files into
 the host's source tree, where its Glade and Zod dependencies resolve normally:
 
@@ -143,6 +188,15 @@ supplies private absolute paths; none belong in published product instructions.
 The native binary must
 support `action launch` and `action status`. Existing saved-chat targets and
 `ahp submit/watch` continue using their existing receipts.
+
+Qualify and distribute the native executable and these copied runtime files as
+one versioned integration. The bridge accepts older responses with absent optional
+evidence, but deliberately rejects unsupported normalized settlement variants.
+A newer binary that adds such a variant therefore needs a matching bridge update
+and recovery check before adoption. Keeping raw terminal data is separate from
+understanding its normalized meaning; compatibility must not invent that meaning
+or turn a validation failure into permission to start again. Retain old assignment
+references and stores across the paired update.
 
 The controlled owner proof runs separately from the original ten recovery
 scenarios:
@@ -163,6 +217,10 @@ node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence bad-e
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence health-write-failure
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence reconnect
 node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence provider-failed
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence pause-before-create
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence pause-before-send
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence host-local-settlement
+node integration/glade/run-owned.ts /path/to/built/glade /path/to/evidence quiet-active
 ```
 
 Two real Glade caller processes use the same model in distinct remote
@@ -218,6 +276,16 @@ accepted reference. A successful late skill read proves the service remains
 usable while the provider cannot finish. Reconciliation and reopening do not
 send another prompt. Restoring the controlled provider lets the ordinary trace
 retain the exact result; this fixture does not claim to recover a real provider.
+
+The admission traces pause across two registered stores, retain the first
+accepted review and its late skill service, and refuse another action before
+creation or before its prompt write. Later collection and reopening do not
+resend either action. `host-local-settlement` preserves a partial answer and
+explicit local error with an unconfirmed remote outcome, including offline
+collection. `quiet-active` keeps a quiet accepted turn usable without inferring
+provider failure. These controlled peers qualify native/Glade consumption;
+the real host's timeout, quarantine and late-event containment need separate
+owning-source tests.
 
 Exact-turn identity remains required during reconciliation. A replay that
 replaces the original turn ID remains uncertain even when its prompt matches;

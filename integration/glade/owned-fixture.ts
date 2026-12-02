@@ -48,6 +48,11 @@ const first = [
   'first-mid-launch',
   'resume-first',
   'reconcile-first',
+  'inspect-first-slice',
+  'inspect-first-slice-again',
+  'inspect-first-slice-terminal',
+  'collect-original',
+  'collect-original-offline',
 ].includes(phase)
 const observer = [
   'recover-first',
@@ -63,14 +68,21 @@ const save = (name: string, value: unknown) =>
   fs.writeFile(path.join(root, name), JSON.stringify(value, null, 2))
 class RecordedNative extends NativeDelegation {
   override async invoke<T>(verb: string, request: unknown): Promise<T> {
-    await append('native-calls.jsonl', { phase, verb, request })
+    await append('native-calls.jsonl', { phase, store: this.store, verb, request })
     try {
       const result = await super.invoke<T>(verb, request)
-      await append('native-results.jsonl', { phase, verb, request, result })
+      await append('native-results.jsonl', {
+        phase,
+        store: this.store,
+        verb,
+        request,
+        result,
+      })
       return result
     } catch (error) {
       await append('native-errors.jsonl', {
         phase,
+        store: this.store,
         verb,
         error: String(error),
       })
@@ -88,6 +100,13 @@ let callerInput: {
   expectedStartReason?: string
   expectedLastChangedAt?: string
   legacyTools?: boolean
+  independentStores?: boolean
+  expectedObservation?: {
+    state: 'active' | 'terminal'
+    localSettlement: unknown
+    lastChangedAt?: string | null
+  }
+  expectedLocalSettlement?: unknown
 } = {
   target: 'work-fable',
   prompts: {
@@ -102,7 +121,11 @@ try {
 } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
 }
-const native = new RecordedNative(binary, path.join(root, 'store'), {
+const ownStore = path.join(
+  root,
+  callerInput.independentStores && caller === 'second' ? 'store-second' : 'store',
+)
+const native = new RecordedNative(binary, ownStore, {
   [callerInput.target]: path.join(root, 'route.json'),
 })
 const tools = managedReviewTools(native)
@@ -169,8 +192,8 @@ const definition = defineProduct()(
   }),
 )
 
-// The second caller receives the first reference as an explicit user handoff.
-// Every subsequent reference is taken from actual Glade model-context messages.
+// Same-store callers may receive the first reference as an explicit handoff.
+// Independent-store callers only use references from their own Glade context.
 const stream: PiStreamFunction = (model, context, options) => {
   const results = context.messages.filter((m) => m.role === 'toolResult')
   const value = (m: (typeof results)[number]) =>
@@ -207,6 +230,69 @@ const stream: PiStreamFunction = (model, context, options) => {
     ? JSON.parse(originalMessage.slice('Review handoff: '.length))
     : null
   let step: PiScriptStep
+  if (
+    phase.startsWith('inspect-first-slice') ||
+    phase.startsWith('collect-original') ||
+    phase === 'reconcile-refused'
+  ) {
+    assert.ok(started, 'The original start must remain in Glade context')
+    const own = value(started)
+    const inspect = phase.startsWith('inspect-first-slice')
+    const reconcile = phase === 'reconcile-refused'
+    const name = inspect
+      ? 'inspect_review'
+      : reconcile
+        ? 'reconcile_review'
+        : 'collect_review'
+    const found = results.find((m) => m.toolCallId === phase)
+    if (!found) {
+      step = {
+        type: 'tools',
+        calls: [
+          {
+            id: phase,
+            name,
+            arguments:
+              inspect || reconcile
+                ? { action: own.action }
+                : { assignment: own.assignment },
+          },
+        ],
+      }
+    } else {
+      const saved = value(found)
+      if (inspect) {
+        assert.deepEqual(saved.submission, own)
+        assert.equal(Object.hasOwn(saved.owner, 'connected'), false)
+        for (const [key, expected] of Object.entries(
+          callerInput.expectedObservation ?? {},
+        ))
+          assert.deepEqual(saved.observation[key], expected)
+      } else if (reconcile) {
+        assert.equal(saved.status, 'not-dispatched')
+        assert.deepEqual(saved, own)
+      } else {
+        assert.equal(saved.status, 'terminal')
+        assert.equal(saved.turn.id, saved.turnId)
+        assert.deepEqual(saved.assignment, own.assignment)
+        assert.deepEqual(
+          saved.localSettlement,
+          callerInput.expectedLocalSettlement ?? null,
+        )
+      }
+      step = {
+        type: 'text',
+        text: inspect
+          ? 'The original assignment and the available observation are retained; silence does not establish provider failure.'
+          : reconcile
+            ? 'The original action remains refused. Reopening admission did not resend it.'
+            : saved.localSettlement
+              ? 'The original local error and partial work are collected. The remote outcome is unconfirmed.'
+              : 'The exact original result is collected without another prompt.',
+      }
+    }
+    return createScriptedPiStream([step], () => {})(model, context, options)
+  }
   if (observer) {
     assert.ok(
       original?.action,
@@ -321,7 +407,11 @@ const stream: PiStreamFunction = (model, context, options) => {
           ? 'The assignment remains accepted and skills are serving; its latest turn evidence is unverified.'
           : 'The assignment remains accepted; its skill service needs recovery.',
     }
-  } else if (!first && inspections.length === 0) {
+  } else if (
+    !first &&
+    !callerInput.independentStores &&
+    inspections.length === 0
+  ) {
     assert.ok(
       original?.action,
       'The reference must arrive in the actual second caller user message',
@@ -342,7 +432,7 @@ const stream: PiStreamFunction = (model, context, options) => {
       text: 'The original start result is not in this context. No new review was sent.',
     }
   } else if (!started) {
-    if (!first) {
+    if (!first && !callerInput.independentStores) {
       const status = value(inspections[0]!)
       if (callerInput.expectedPendingApprovals !== undefined)
         assert.equal(
@@ -589,13 +679,21 @@ try {
       'recover-first',
       'collect-recovered',
       'collect-recovered-again',
+      'inspect-first-slice',
+      'inspect-first-slice-again',
+      'inspect-first-slice-terminal',
+      'collect-original',
+      'collect-original-offline',
+      'reconcile-refused',
     ].includes(phase)
   ) {
     const text =
       phase === 'recover-first'
         ? 'Review handoff: ' + (await recoveryHandoff())
         : phase === 'second'
-          ? 'Review handoff: ' + (await reviewHandoff())
+          ? callerInput.independentStores
+            ? 'Start an independent review in this caller’s store.'
+            : 'Review handoff: ' + (await reviewHandoff())
           : phase === 'first' ||
               phase === 'first-suspend' ||
               phase === 'first-mid-launch'

@@ -1,8 +1,10 @@
 //! Durable, single-owner actions. The journal grants one dispatch claim; taking
 //! its storage lock later never grants another. Recovery only reads evidence.
+pub(crate) mod admission;
 mod backend;
 mod migration;
 mod runtime;
+mod settlement;
 pub(crate) use migration::{MigrationGuard, migration_guard};
 mod store;
 mod types;
@@ -70,9 +72,18 @@ struct SendPermit {
     session: String,
     turn_id: String,
     step: &'static str,
+    admission: Option<crate::lease::FileLease>,
+}
+enum Begin {
+    Admitted(ActionRecord, SendPermit),
+    Refused(admission::Refusal),
+}
+enum Admission {
+    Granted(Option<crate::lease::FileLease>),
+    Refused(admission::Refusal),
 }
 impl SendPermit {
-    fn check(self, action: &ActionRecord, step: &str) -> Result<()> {
+    fn check(self, action: &ActionRecord, step: &str) -> Result<Option<crate::lease::FileLease>> {
         if self.owner != action.owner
             || self.session != action.session
             || self.turn_id != action.turn_id
@@ -80,7 +91,7 @@ impl SendPermit {
         {
             return Err("send permit differs from recorded intent".into());
         }
-        Ok(())
+        Ok(self.admission)
     }
 }
 impl Owner {
@@ -120,7 +131,73 @@ impl Owner {
         locked.save()?;
         Ok(action)
     }
+    fn admission(
+        &self,
+        store: &Store,
+        before_close: impl FnOnce(admission::Refusal) -> Result<()>,
+    ) -> Result<Admission> {
+        match admission::enter(store.root()) {
+            Ok(lease) => Ok(Admission::Granted(lease)),
+            Err(failure) => {
+                // Only the original owner knows it has not written this prompt.
+                // A durable refusal occupies the address forever, including
+                // after the coordinator resumes admission.
+                // Managed diagnostics publish before the terminal outcome. If
+                // that write fails, the occupied address stays uncertain and
+                // this owner returns without acquiring any send authority.
+                before_close(failure)?;
+                self.advance(
+                    store,
+                    Stage::Closed {
+                        reason: failure.reason().into(),
+                    },
+                )?;
+                Ok(Admission::Refused(failure))
+            }
+        }
+    }
+    fn preflight_admission(
+        &self,
+        store: &Store,
+        before_close: impl FnOnce(admission::Refusal) -> Result<()>,
+    ) -> Result<bool> {
+        match self.admission(store, before_close)? {
+            Admission::Granted(lease) => {
+                // Discovery and connection do not retain admission authority.
+                // Both actual mutations check again with their own permits.
+                drop(lease);
+                Ok(true)
+            }
+            Admission::Refused(_) => Ok(false),
+        }
+    }
+    fn begin_checked(
+        &self,
+        store: &Store,
+        next: Stage,
+        before_close: impl FnOnce(admission::Refusal) -> Result<()>,
+    ) -> Result<Begin> {
+        match self.admission(store, before_close)? {
+            Admission::Granted(lease) => {
+                let (action, permit) = self.begin_admitted(store, next, lease)?;
+                Ok(Begin::Admitted(action, permit))
+            }
+            Admission::Refused(failure) => Ok(Begin::Refused(failure)),
+        }
+    }
+    #[cfg(test)]
     fn begin(&self, store: &Store, next: Stage) -> Result<(ActionRecord, SendPermit)> {
+        match self.begin_checked(store, next, |_| Ok(()))? {
+            Begin::Admitted(action, permit) => Ok((action, permit)),
+            Begin::Refused(failure) => Err(failure.reason().into()),
+        }
+    }
+    fn begin_admitted(
+        &self,
+        store: &Store,
+        next: Stage,
+        admission: Option<crate::lease::FileLease>,
+    ) -> Result<(ActionRecord, SendPermit)> {
         let step = match &next {
             Stage::Creating => "create",
             Stage::Sending { .. } => "turn",
@@ -132,6 +209,7 @@ impl Owner {
             session: a.session.clone(),
             turn_id: a.turn_id.clone(),
             step,
+            admission,
         };
         Ok((a, permit))
     }
@@ -328,6 +406,9 @@ async fn start(store: &Store, req: Start) -> Result<Value> {
     let Some((owner, a)) = claimed else {
         return Ok(outcome);
     };
+    if !owner.preflight_admission(store, |_| Ok(()))? {
+        return self::outcome(store, &owner.reference);
+    }
     let mut backend = match Ahp::connect(&a, false).await {
         Ok(backend) => backend,
         Err(_) => {
@@ -351,7 +432,10 @@ async fn execute_owner<B: AssignmentBackend<Intent = ActionRecord, Locator = Str
     owner: &Owner,
     backend: &mut B,
 ) -> Result<Value> {
-    let (a, permit) = owner.begin(store, Stage::Creating)?;
+    let Begin::Admitted(a, permit) = owner.begin_checked(store, Stage::Creating, |_| Ok(()))?
+    else {
+        return outcome(store, &owner.reference);
+    };
     let chat = match backend.create(&a, permit).await {
         Ok(chat) => chat,
         Err(_) => return outcome(store, &owner.reference),
@@ -362,7 +446,11 @@ async fn execute_owner<B: AssignmentBackend<Intent = ActionRecord, Locator = Str
     // If publication fails, the function returns immediately. In particular a
     // known created chat is never used to send before it has been retained.
     owner.advance(store, Stage::Located { chat: chat.clone() })?;
-    let (a, permit) = owner.begin(store, Stage::Sending { chat: chat.clone() })?;
+    let Begin::Admitted(a, permit) =
+        owner.begin_checked(store, Stage::Sending { chat: chat.clone() }, |_| Ok(()))?
+    else {
+        return outcome(store, &owner.reference);
+    };
     if backend.start(&a, &chat, permit).await.is_err() {
         return outcome(store, &owner.reference);
     }
@@ -479,7 +567,7 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
     };
     verify_evidence(a, turn)?;
     Ok(
-        json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn}),
+        json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn,"localSettlement":settlement::local_settlement(turn)}),
     )
 }
 

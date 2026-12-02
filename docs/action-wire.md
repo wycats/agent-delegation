@@ -194,12 +194,12 @@ the count of `toolConfirmation` entries for the exact chat and turn;
 when no current observation exists, rather than an invented zero. Resource
 read diagnostics include no file bytes, endpoint tokens or chat excerpts.
 If managed setup closes before sending, `owner.setupFailure` contains a local
-typed diagnostic: `phase` (`create-session`, `verify-session`, or `load-skills`),
+typed diagnostic: `phase` (`admission`, `create-session`, `verify-session`, or `load-skills`),
 `code`, and an optional numeric `rpcCode`. The submission reason and owner detail
 use fixed local wording. Only the exact known editor managed-settings timeout
 message maps to `managed-settings-timeout`; a local response timeout maps to
 `client-timeout`. Unknown host refusals remain `host-refused`. Raw remote error
-messages and data are never retained. This diagnostic does not retry session
+messages and data are never retained in this setup diagnostic. This diagnostic does not retry session
 creation or make the closed action dispatchable again.
 Status does not contact AHP. Reconcile is the explicit read-only refresh and
 never serves, publishes, adopts or unloads the owner's plugin.
@@ -221,6 +221,114 @@ The server's exact turn is checked with the existing saved-result verifier;
 result does not discover an editor or consult a mutable target/configuration.
 An accepted active turn may have no retained terminal result yet. Call reconcile
 to observe its captured route, then result again; neither command sends a prompt.
+
+## Local host settlement
+
+Terminal results include nullable `localSettlement`; status includes the same
+projection at `observation.localSettlement`. The raw exact terminal turn is
+retained unchanged, including the original error, partial output, and unknown
+fields. Acceptance remains `accepted`. A terminal host error does not establish
+remote cancellation, and provider health remains `unknown`.
+
+The projection is recognized only on an exact turn with `state:"error"`, inside
+an error response part whose `resumable` is absent or explicitly false. The
+host's `createErrorResponsePart(error, false)` omits that field by design:
+
+```json
+{"kind":"error","error":{"errorType":"original-type","message":"original failure","_meta":{"vscode.copilot.localSettlement":{"version":1,"reason":"configuration-failure","abortAcknowledgement":"timed-out","remoteOutcome":"unconfirmed","sessionReuse":"quarantined"}}}}
+```
+
+The metadata object has exactly these five fields. `abortAcknowledgement` is
+`received`, `timed-out`, or `failed`; all other values are fixed as shown.
+Even `received` reports `remoteOutcome:"unconfirmed"`. Identical valid instances
+may agree. Any recognized malformed or conflicting instance, unsupported
+version, or an explicit `resumable` value other than false yields a null
+projection. In particular, null and nonboolean values do not mean the default.
+Old records and turns without this evidence also yield null. Metadata inside
+tools or arbitrary nested content is not evidence. Inspection and collection
+use the same parser and never reinterpret the retained raw result.
+
+## Coordinator admission control
+
+Admission is an explicit operator capability, separate from the model's review
+tools and from provider observation. It covers every route used through each
+registered store. It does not rewrite routes, receipts, or accepted action
+records and does not infer a pause from silence or a failure.
+
+```text
+agent-delegation ahp admission configure CONTROL scope.json
+agent-delegation ahp admission status CONTROL
+agent-delegation ahp admission pause CONTROL pause.json
+agent-delegation ahp admission resume CONTROL resume.json
+```
+
+Configure only new empty stores, before launching any callers. All paths are
+absolute. The scope file is:
+
+```json
+{"version":1,"scopeId":"shared-provider-qualification","stores":["/absolute/fable-store","/absolute/neon-store"]}
+```
+
+Configuration starts paused at revision 0 and returns:
+
+```json
+{"version":1,"scopeId":"shared-provider-qualification","state":"paused","revision":0,"pause":{"id":"generated-pause-id","reason":"Initial registration requires coordinator resume."}}
+```
+
+Resume with `{"expectedRevision":0,"pauseId":"generated-pause-id"}`. It verifies
+complete registration and returns open revision 1 with `pause:null`. To pause:
+
+```json
+{"expectedRevision":1,"pauseId":"operator-chosen-unique-id","reason":"Explicit containment qualification"}
+```
+
+Success returns paused revision 2 with that ID and reason. Resume requires that
+same pause ID and revision. A repeated identical current pause is idempotent;
+stale revisions or mismatched releases fail without changing state. The pause
+survives coordinator exit and never expires or resumes automatically.
+
+Each original owner checks admission locally before editor discovery or
+connection, releasing that preflight lease immediately. Paused or unavailable
+admission therefore refuses without touching the editor. The owner checks again
+before recording either creation or send intent. Its mutation lease lasts through the bounded socket write, and ends
+before waiting for a remote reply. Pause uses an exclusive lease. A busy gate
+returns an error without acknowledging a pause; the coordinator may explicitly
+retry. Owners tolerate brief exclusive coordinator operations by retrying a
+contended shared lock for up to 250 ms, in intervals of at most 10 ms. They read
+the resulting open/paused state only after acquiring it. Persistent contention
+reports unavailable; it never waits indefinitely. Coordinator requests are
+parsed before taking the exclusive lease. Acknowledged pause prevents subsequent create/send writes through these
+registered callers. Previously written requests can still reach the host or
+settle later; pause does not drain remote queues or cancel accepted work.
+Failed or timed-out sends destroy their transport before releasing the lease,
+so later observation cannot flush an old buffered prompt. After send intent,
+the original action stays uncertain or accepted according to exact evidence.
+
+If pause wins before creation or between creation and send, the original owner
+permanently closes that action as `not-dispatched`. Managed status reports
+`owner.setupFailure` with `phase:"admission"`, `rpcCode:null`, and
+`code:"admission-paused"` or `"admission-unavailable"`. Reopening the reference
+or resuming admission never starts that action. Already accepted owners keep
+serving skills and observing; offline result/status and read-only reconciliation
+remain available. Existing migration drain gates retain their separate purpose.
+Managed refusal diagnostics publish before the closed outcome becomes visible.
+If publishing the diagnostic fails, the owner stops before dispatch and the
+occupied action address remains uncertain; reopening cannot acquire a new owner.
+
+Stores retain both an immutable `.admission-required.json` declaration and an
+`.admission.json` locator. Losing or corrupting either artifact independently
+fails closed; open admission also checks the other registered stores' coverage.
+Missing or corrupt central state denies admission. Legacy compatibility applies
+only where neither store artifact exists. Deleting both artifacts is therefore
+outside the retained-registration guarantee. These are cooperating local callers,
+not a protection boundary against arbitrary filesystem writers or old binaries.
+
+Registration across separate directories is not atomic. Configuration keeps the
+central state paused while publishing registrations and resume verifies every
+member. An interrupted configuration must be completed before launching callers;
+a store not yet marked cannot infer the intended registration. Active production
+retrofit, automatic session replacement, and provider generation management are
+outside this slice.
 
 ## Scripted AHP host requirements
 

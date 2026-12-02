@@ -1,6 +1,6 @@
 use crate::invocation::{
-    ActionCommand, AssignmentCommand, ChatAction, ChatCommand, Editor, HelpTopic, Invocation,
-    MigrationCommand, ProviderArgs, UsageError,
+    ActionCommand, AdmissionCommand, AssignmentCommand, ChatAction, ChatCommand, Editor, HelpTopic,
+    Invocation, MigrationCommand, ProviderArgs, UsageError,
 };
 use ahp_types::state::PendingMessageKind;
 use serde::Deserialize;
@@ -99,6 +99,22 @@ impl AssignmentFiles {
 
 fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocation, UsageError> {
     let (verb, operands) = args.split_first().ok_or(UsageError::Chat)?;
+    if verb == "admission" && target.is_none() {
+        let (command, control) = match operands {
+            [command, control] if command == "status" => (AdmissionCommand::Status, control),
+            [command, control, request] => (match command.as_str() {
+                "configure" => AdmissionCommand::Configure(request.into()),
+                "pause" => AdmissionCommand::Pause(request.into()),
+                "resume" => AdmissionCommand::Resume(request.into()),
+                _ => return Err("unknown admission command".into()),
+            }, control),
+            _ => return Err("use ahp admission status <control>; configure|pause|resume <control> <request.json>".into()),
+        };
+        return Ok(Invocation::Admission {
+            command,
+            control: control.into(),
+        });
+    }
     if verb == "migration" && target.is_none() {
         let (command, plan) = match operands {
             [command, request, snapshot] if command == "capture" => (MigrationCommand::Capture(request.into()), snapshot),
@@ -395,6 +411,51 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn admission_is_an_explicit_coordinator_surface() {
+        assert_eq!(
+            direct(&argv(&["ahp", "admission", "status", "/control"])).unwrap(),
+            Invocation::Admission {
+                command: AdmissionCommand::Status,
+                control: "/control".into(),
+            }
+        );
+        for (verb, command) in [
+            (
+                "configure",
+                AdmissionCommand::Configure("request.json".into()),
+            ),
+            ("pause", AdmissionCommand::Pause("request.json".into())),
+            ("resume", AdmissionCommand::Resume("request.json".into())),
+        ] {
+            assert_eq!(
+                direct(&argv(&[
+                    "ahp",
+                    "admission",
+                    verb,
+                    "/control",
+                    "request.json"
+                ]))
+                .unwrap(),
+                Invocation::Admission {
+                    command,
+                    control: "/control".into()
+                }
+            );
+        }
+        assert!(direct(&argv(&["ahp", "admission", "resume", "/control"])).is_err());
+        assert!(
+            direct(&argv(&[
+                "ahp",
+                "admission",
+                "restart",
+                "/control",
+                "request.json"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

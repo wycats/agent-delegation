@@ -23,6 +23,10 @@ assert.ok(
     'health-write-failure',
     'reconnect',
     'provider-failed',
+    'pause-before-create',
+    'pause-before-send',
+    'host-local-settlement',
+    'quiet-active',
   ].includes(scenario),
 )
 assert.ok(
@@ -180,7 +184,25 @@ let restoreHealth: (() => Promise<void>) | undefined
 const native = new NativeDelegation(binary, path.join(root, 'store'), {
   'work-fable': path.join(root, 'route.json'),
 })
+const secondNative = new NativeDelegation(binary, path.join(root, 'store-second'), {
+  'work-fable': path.join(root, 'route.json'),
+})
 const owners = new Map<number, ActionRef>()
+const pauseScenario =
+  scenario === 'pause-before-create' || scenario === 'pause-before-send'
+const control = path.join(root, 'admission-control')
+let admissionStep = 0
+async function admission(verb: string, request?: unknown) {
+  const name = `admission-${++admissionStep}-${verb}`
+  const args = ['ahp', 'admission', verb, control]
+  if (request !== undefined) {
+    const file = path.join(root, name + '.json')
+    await save(file, request)
+    args.push(file)
+  }
+  await command(binary, args, name)
+  return read(path.join(root, name + '.log'))
+}
 async function child(phase: string) {
   return command(
     process.execPath,
@@ -292,6 +314,29 @@ async function acceptance() {
     },
     Boolean,
   )
+  let admissionState: any
+  if (pauseScenario) {
+    const configured = await admission('configure', {
+      version: 1,
+      scopeId: 'controlled-owned-runtime',
+      stores: [native.store, secondNative.store],
+    })
+    assert.equal(configured.state, 'paused')
+    assert.equal(configured.revision, 0)
+    admissionState = await admission('resume', {
+      expectedRevision: configured.revision,
+      pauseId: configured.pause.id,
+    })
+    assert.equal(admissionState.state, 'open')
+    await save(path.join(root, 'caller-input.json'), {
+      target: 'work-fable',
+      independentStores: true,
+      prompts: {
+        first: 'Apply late-rule to the first example.',
+        second: 'Apply late-rule to the independent second example.',
+      },
+    })
+  }
   const expectedSetupFailure =
     scenario === 'missing-required-skill'
       ? {
@@ -572,6 +617,327 @@ async function acceptance() {
   owners.set(status1.owner.pid, first.action)
   assert.notEqual(status1.owner.pid, caller1.pid)
   assert.equal((await native.result(first.assignment)).status, 'unknown')
+  if (
+    pauseScenario ||
+    scenario === 'host-local-settlement' ||
+    scenario === 'quiet-active'
+  ) {
+    const baseInput = {
+      target: 'work-fable',
+      independentStores: pauseScenario,
+      prompts: {
+        first: 'Apply late-rule to the first example.',
+        second: 'Apply late-rule to the independent second example.',
+      },
+    }
+    let refused: any
+    if (pauseScenario) {
+      await save(path.join(root, 'caller-input.json'), {
+        ...baseInput,
+        expectedStartOutcome: 'not-dispatched',
+        expectedSetupFailure: {
+          phase: 'admission',
+          code: 'admission-paused',
+          rpcCode: null,
+        },
+      })
+      let pending: ReturnType<typeof child> | undefined
+      let heldCreate: any
+      if (scenario === 'pause-before-send') {
+        await fs.writeFile(path.join(ahp, 'hold-create-session'), '')
+        pending = child('second')
+        // Retain rejection until awaited below; do not leave an unhandled promise.
+        void pending.catch(() => {})
+        const held = await wait(
+          'second session create reply is held before admission pauses',
+          () => rows(path.join(ahp, 'held-create-sessions.jsonl'), true),
+          (events) => events.length === 1,
+        )
+        heldCreate = held[0]
+        const beforePause = await rows(path.join(ahp, 'wire.jsonl'))
+        const creates = beforePause.filter((e) => e.kind === 'createSession')
+        assert.equal(creates.length, 2)
+        assert.equal(heldCreate.session, creates[1].session)
+        assert.notEqual(heldCreate.session, creates[0].session)
+        assert.equal(beforePause.filter((e) => e.kind === 'turnStarted').length, 1)
+      }
+      const paused = await admission('pause', {
+        expectedRevision: admissionState.revision,
+        pauseId: randomUUID(),
+        reason: 'Controlled explicit pause while accepted work continues.',
+      })
+      assert.equal(paused.state, 'paused')
+      assert.equal(paused.revision, admissionState.revision + 1)
+      admissionState = paused
+      if (pending) {
+        // Pause has acknowledged while the create reply is still held.
+        await fs.access(path.join(ahp, 'hold-create-session'))
+        await save(path.join(root, 'pause-before-send.json'), {
+          heldCreate,
+          acknowledgedPause: paused,
+          createReplyStillHeld: true,
+          promptsBeforeReplyRelease: (await rows(path.join(ahp, 'wire.jsonl')))
+            .filter((e) => e.kind === 'turnStarted').length,
+        })
+        await fs.unlink(path.join(ahp, 'hold-create-session'))
+        await pending
+      } else await child('second')
+      refused = await read(path.join(root, 'second-reference.json'))
+      assert.equal(refused.status, 'not-dispatched')
+      const stopped = await secondNative.status(refused.action)
+      assert.deepEqual(stopped.owner.setupFailure, {
+        phase: 'admission',
+        code: 'admission-paused',
+        rpcCode: null,
+      })
+      assert.equal(stopped.owner.state, 'stopped')
+      const refusalInspection = (
+        await rows(path.join(root, 'tool-results.jsonl'))
+      ).find((entry) => entry.phase === 'second' && entry.name === 'inspect_review')
+      assert.ok(refusalInspection, 'Glade must inspect the refused second action')
+      assert.deepEqual(refusalInspection.result.output.value.submission, refused)
+      assert.deepEqual(
+        refusalInspection.result.output.value.owner.setupFailure,
+        stopped.owner.setupFailure,
+      )
+      const mutations = await rows(path.join(ahp, 'wire.jsonl'))
+      assert.equal(
+        mutations.filter((e) => e.kind === 'createSession').length,
+        scenario === 'pause-before-send' ? 2 : 1,
+      )
+      assert.equal(mutations.filter((e) => e.kind === 'turnStarted').length, 1)
+    }
+    const partial =
+      'I have examined the ownership boundary; the original review is unfinished.'
+    if (scenario === 'host-local-settlement') {
+      await fs.writeFile(path.join(ahp, 'progress-review-1'), partial)
+      await wait(
+        'partial exact-turn evidence is observed',
+        () => native.status(first.action),
+        (s) =>
+          s.observation.lastChangedAt !== status1.observation.lastChangedAt,
+      )
+    }
+    const quietStarted = Date.now()
+    let quietObservationDurationMs: number | null = null
+    const before = await native.status(first.action)
+    await save(path.join(root, 'caller-input.json'), {
+      ...baseInput,
+      expectedObservation: {
+        state: 'active',
+        localSettlement: null,
+        lastChangedAt: before.observation.lastChangedAt,
+      },
+    })
+    await child('inspect-first-slice')
+    if (scenario === 'quiet-active') {
+      const later = await wait(
+        'quiet exact turn is observed again',
+        () => native.status(first.action),
+        (s) => s.observation.observedAt !== before.observation.observedAt,
+      )
+      assert.equal(
+        later.observation.lastChangedAt,
+        before.observation.lastChangedAt,
+      )
+      assert.deepEqual(later.submission, first)
+      assert.equal(later.owner.pid, status1.owner.pid)
+      assert.equal(later.owner.transportConnected, true)
+      assert.deepEqual(later.provider, {
+        state: 'unknown',
+        reason: 'no-provider-health-signal',
+      })
+      assert.equal((await native.result(first.assignment)).status, 'unknown')
+      await child('inspect-first-slice-again')
+      quietObservationDurationMs = Date.now() - quietStarted
+    }
+    const rule = `---\nname: late-rule\ndescription: Apply the current rule.\n---\nUse the retained token ${randomUUID()}.\n`
+    await fs.writeFile(
+      path.join(root, 'plugin/skills/late-rule/SKILL.md'),
+      rule,
+    )
+    await fs.writeFile(path.join(ahp, 'read-review-1'), rule)
+    const resources = await wait(
+      'accepted owner serves after callers exit and any pause',
+      () => rows(path.join(ahp, 'resources.jsonl'), true),
+      (events) =>
+        events.some((e) => e.kind === 'response' && e.phase === 'late'),
+    )
+    assert.equal(
+      resources.find((e) => e.kind === 'response' && e.phase === 'late').body,
+      rule,
+    )
+    const serving = await native.status(first.action)
+    assert.equal(serving.owner.pid, status1.owner.pid)
+    assert.deepEqual(serving.submission, first)
+    const callsBeforeReopen = await rows(path.join(root, 'native-calls.jsonl'))
+    await child('reopen-first')
+    if (pauseScenario) await child('reopen-second')
+    assert.deepEqual(
+      await rows(path.join(root, 'native-calls.jsonl')),
+      callsBeforeReopen,
+    )
+    const settlement =
+      scenario === 'host-local-settlement'
+        ? {
+            version: 1,
+            reason: 'configuration-failure',
+            abortAcknowledgement: 'timed-out',
+            remoteOutcome: 'unconfirmed',
+            sessionReuse: 'quarantined',
+          }
+        : null
+    await fs.writeFile(
+      path.join(
+        ahp,
+        scenario === 'host-local-settlement'
+          ? 'local-settlement-review-1'
+          : 'finish-review-1',
+      ),
+      '',
+    )
+    const terminal = await wait(
+      'exact original result retained without a caller',
+      () => native.result(first.assignment),
+      (r) => r.status === 'terminal',
+    )
+    assert.ok(terminal.status === 'terminal')
+    assert.deepEqual(terminal.localSettlement, settlement)
+    assert.equal(terminal.turn.state, settlement ? 'error' : 'complete')
+    if (settlement) {
+      assert.equal(terminal.turn.responseParts?.[0]?.content, partial)
+      const error = terminal.turn.responseParts?.find(
+        (part) => part.kind === 'error',
+      )
+      assert.deepEqual(
+        (error?.error as any)?._meta['vscode.copilot.localSettlement'],
+        settlement,
+      )
+      assert.ok(error)
+      assert.equal(Object.hasOwn(error, 'resumable'), false)
+    }
+    const stopped = await wait(
+      'owner stops after exact terminal retention',
+      () => native.status(first.action),
+      (s) => s.owner.state === 'stopped',
+    )
+    assert.deepEqual(stopped.observation.localSettlement, settlement)
+    assert.equal(stopped.observation.turnId, terminal.turnId)
+    await save(path.join(root, 'caller-input.json'), {
+      ...baseInput,
+      expectedLocalSettlement: settlement,
+      expectedObservation: { state: 'terminal', localSettlement: settlement },
+    })
+    await child('inspect-first-slice-terminal')
+    await child('collect-original')
+    if (pauseScenario) {
+      assert.deepEqual(await admission('status'), admissionState)
+      admissionState = await admission('resume', {
+        expectedRevision: admissionState.revision,
+        pauseId: admissionState.pause.id,
+      })
+      assert.equal(admissionState.state, 'open')
+      await child('reconcile-refused')
+      assert.deepEqual(await secondNative.reconcile(refused.action), refused)
+    }
+    const wire = await rows(path.join(ahp, 'wire.jsonl'))
+    assert.equal(wire.filter((e) => e.kind === 'turnStarted').length, 1)
+    assert.equal(wire.filter((e) => e.kind === 'activeClientSet').length, 0)
+    assert.equal(
+      terminal.turnId,
+      wire.find((e) => e.kind === 'turnStarted').turnId,
+    )
+    await stopHost()
+    await child('collect-original-offline')
+    const collections = (
+      await rows(path.join(root, 'tool-results.jsonl'))
+    ).filter((entry) => entry.name === 'collect_review')
+    assert.equal(collections.length, 2)
+    for (const entry of collections)
+      assert.deepEqual(entry.result.output.value, terminal)
+    const calls = await rows(path.join(root, 'native-calls.jsonl'))
+    if (pauseScenario) {
+      assert.notEqual(first.action.operation, refused.action.operation)
+      for (const call of calls) {
+        const reference = call.request.action ?? call.request.assignment
+        if (reference) {
+          assert.ok(
+            reference.operation === first.action.operation ||
+              reference.operation === refused.action.operation,
+          )
+          assert.equal(
+            call.store,
+            reference.operation === first.action.operation
+              ? native.store
+              : secondNative.store,
+          )
+        } else
+          assert.equal(
+            call.store,
+            call.phase === 'second' ? secondNative.store : native.store,
+          )
+      }
+      assert.ok(
+        calls.some((call) => call.verb === 'status' && call.store === secondNative.store),
+      )
+      for (const [adapter, reference, other] of [
+        [native, first.action, secondNative],
+        [secondNative, refused.action, native],
+      ] as const) {
+        await fs.access(
+          path.join(adapter.store, reference.operation, 'record.json'),
+        )
+        await assert.rejects(
+          fs.access(path.join(other.store, reference.operation, 'record.json')),
+          { code: 'ENOENT' },
+        )
+      }
+      await save(path.join(root, 'store-authority.json'), {
+        first: { store: native.store, action: first.action },
+        second: { store: secondNative.store, action: refused.action },
+        originalInspectedAndCollectedByFirstCaller: true,
+        refusalInspectedBySecondCaller: true,
+        referencesNeverCrossedStores: true,
+      })
+    }
+    await child('reopen-first')
+    if (pauseScenario) await child('reopen-second')
+    assert.deepEqual(await rows(path.join(root, 'native-calls.jsonl')), calls)
+    assert.deepEqual(await rows(path.join(ahp, 'wire.jsonl')), wire)
+    const report = {
+      passed: true,
+      scenario,
+      callersExited: true,
+      exactTurnId: terminal.turnId,
+      acceptedReferencePreserved: true,
+      skillsReadAfterCallerExit: true,
+      firstOwnerUnchanged: true,
+      lateResultCollectedThroughGlade: true,
+      localSettlement: settlement,
+      localSettlementEvidence: settlement ? 'controlled-peer-consumer-proof' : null,
+      hostAbortContainmentProved: false,
+      remoteCancellationClaimed: false,
+      pauseBlockedNewDispatch: pauseScenario,
+      registeredStores: pauseScenario ? [native.store, secondNative.store] : [],
+      independentStoreAuthorityPreserved: pauseScenario,
+      refusalInspectedThroughGlade: pauseScenario,
+      refusedActionNotRevived: pauseScenario,
+      pauseAcknowledgedBeforeCreateReply: scenario === 'pause-before-send',
+      quietObservationDurationMs,
+      absenceOfMetadataPreserved: settlement === null,
+      creates: wire.filter((e) => e.kind === 'createSession').length,
+      promptsSent: 1,
+      adoptions: 0,
+      reopenNativeCalls: 0,
+      offlineCollection: true,
+      limits: [
+        'Real Glade with controlled AHP peer; host abort deadline and generation fencing are qualified by owning host tests, not this fixture.',
+      ],
+    }
+    await save(path.join(root, 'acceptance.json'), report)
+    console.log(JSON.stringify(report))
+    return
+  }
   if (scenario === 'owner-killed' || scenario === 'host-disconnected') {
     const wire = await rows(path.join(ahp, 'wire.jsonl'))
     if (scenario === 'owner-killed') {
@@ -742,7 +1108,7 @@ async function acceptance() {
       restoreHealth = undefined
     }
     await fs.mkdir(health)
-    const before = (await rows(path.join(ahp, 'observations.jsonl'))).filter(
+    const before = (await rows(path.join(ahp, 'observations.jsonl'), true)).filter(
       (e) =>
         e.clientId === firstCreate.clientId && e.channel === firstCreate.chat,
     ).length
@@ -995,7 +1361,7 @@ async function acceptance() {
     [first.action],
   )
   await native.reconcile(first.action)
-  const observations = await rows(path.join(ahp, 'observations.jsonl'))
+  const observations = await rows(path.join(ahp, 'observations.jsonl'), true)
   assert.ok(
     observations.some(
       (e) =>
@@ -1123,30 +1489,33 @@ try {
   await fs.writeFile(path.join(root, 'host.log'), hostOutput)
   // Cleanup only owned fixture processes whose current native status matches the
   // exact PID and action recorded from this test; never touch another owner.
-  try {
-    for (const entry of await fs.readdir(path.join(root, 'store'), {
-      withFileTypes: true,
-    }))
-      if (entry.isDirectory()) {
-        const record = await read(
-          path.join(root, 'store', entry.name, 'record.json'),
-        )
-        for (const key of Object.keys(record.actions)) {
-          const action: ActionRef = {
-            version: 1,
-            operation: entry.name,
-            key,
-            kind: 'start',
-          }
-          const status = await native.status(action)
-          if (status.owner.state === 'running' && status.owner.pid !== null)
-            owners.set(status.owner.pid, action)
-        }
-      }
-  } catch {}
-  for (const [pid, action] of owners) {
+  const cleanupOwners = new Map(
+    [...owners].map(([pid, action]) => [pid, { adapter: native, action }]),
+  )
+  for (const adapter of pauseScenario ? [native, secondNative] : [native]) {
     try {
-      const status = await native.status(action)
+      for (const entry of await fs.readdir(adapter.store, { withFileTypes: true }))
+        if (entry.isDirectory()) {
+          const record = await read(
+            path.join(adapter.store, entry.name, 'record.json'),
+          )
+          for (const key of Object.keys(record.actions)) {
+            const action: ActionRef = {
+              version: 1,
+              operation: entry.name,
+              key,
+              kind: 'start',
+            }
+            const status = await adapter.status(action)
+            if (status.owner.state === 'running' && status.owner.pid !== null)
+              cleanupOwners.set(status.owner.pid, { adapter, action })
+          }
+        }
+    } catch {}
+  }
+  for (const [pid, { adapter, action }] of cleanupOwners) {
+    try {
+      const status = await adapter.status(action)
       if (status.owner.state === 'running' && status.owner.pid === pid)
         process.kill(pid, 'SIGTERM')
     } catch {}

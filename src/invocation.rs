@@ -3,6 +3,10 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
 pub enum Invocation {
+    Admission {
+        command: AdmissionCommand,
+        control: PathBuf,
+    },
     SavedChat {
         config: PathBuf,
         receipt: PathBuf,
@@ -33,6 +37,14 @@ pub enum Invocation {
     },
     Claude(ProviderArgs),
     Google(ProviderArgs),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AdmissionCommand {
+    Configure(PathBuf),
+    Status,
+    Pause(PathBuf),
+    Resume(PathBuf),
 }
 
 #[derive(Debug, PartialEq)]

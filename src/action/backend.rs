@@ -6,7 +6,7 @@ use crate::{
     assignment::{plugin::Plugin, profile::Config},
     code_agent, connect_endpoint,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -38,6 +38,7 @@ pub(super) trait AssignmentBackend {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum SetupPhase {
+    Admission,
     CreateSession,
     VerifySession,
     LoadSkills,
@@ -46,6 +47,8 @@ enum SetupPhase {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum SetupCode {
+    AdmissionPaused,
+    AdmissionUnavailable,
     HostRefused,
     ManagedSettingsTimeout,
     ClientTimeout,
@@ -98,13 +101,26 @@ pub(super) struct SetupDiagnostic {
     rpc_code: Option<i64>,
 }
 impl SetupDiagnostic {
+    pub fn admission(failure: super::admission::Refusal) -> Self {
+        Self {
+            phase: SetupPhase::Admission,
+            code: match failure {
+                super::admission::Refusal::Paused => SetupCode::AdmissionPaused,
+                super::admission::Refusal::Unavailable => SetupCode::AdmissionUnavailable,
+            },
+            rpc_code: None,
+        }
+    }
     pub fn reason(&self) -> String {
         let phase = match self.phase {
+            SetupPhase::Admission => "Admission",
             SetupPhase::CreateSession => "Session creation",
             SetupPhase::VerifySession => "Session verification",
             SetupPhase::LoadSkills => "Required skill loading",
         };
         let cause = match self.code {
+            SetupCode::AdmissionPaused => "its coordinator explicitly paused new work",
+            SetupCode::AdmissionUnavailable => "its control could not be verified",
             SetupCode::HostRefused => "the editor refused the request",
             SetupCode::ManagedSettingsTimeout => {
                 "the editor reported that its organization settings did not load in time"
@@ -123,7 +139,7 @@ impl SetupDiagnostic {
 }
 
 pub(super) struct Ahp {
-    socket: WebSocketStream<LocalStream>,
+    socket: Option<WebSocketStream<LocalStream>>,
     connected: bool,
     config: Config,
     route: Value,
@@ -141,6 +157,34 @@ pub(super) struct Ahp {
     pub input_needed: Option<bool>,
     rpc_failure: Option<RpcFailure>,
     pub setup_failure: Option<SetupDiagnostic>,
+}
+
+/// Cancelling SinkExt::send does not remove a buffered frame from the sink.
+/// Destroy a failed transport before its admission lease can be released; a
+/// later observation must never flush the old prompt after pause acknowledges.
+async fn send_frame<S: Sink<Message> + Unpin>(
+    socket: &mut Option<S>,
+    message: Message,
+    budget: Duration,
+) -> Result<()> {
+    let sent = timeout(
+        budget,
+        socket.as_mut().ok_or("host disconnected")?.send(message),
+    )
+    .await;
+    match sent {
+        Ok(Ok(())) => Ok(()),
+        failed => {
+            // Do not gracefully close: close may itself flush queued writes.
+            drop(socket.take());
+            Err(if failed.is_err() {
+                "host send timed out"
+            } else {
+                "host disconnected"
+            }
+            .into())
+        }
+    }
 }
 impl Ahp {
     pub fn validate_route(route: &Value) -> std::result::Result<(), RouteRejection> {
@@ -229,7 +273,7 @@ impl Ahp {
             action.client_id.clone()
         };
         let mut ahp = Self {
-            socket,
+            socket: Some(socket),
             connected: true,
             config,
             route: action.route.clone(),
@@ -268,7 +312,8 @@ impl Ahp {
     pub async fn reconnect(&mut self, action: &ActionRecord) -> Result<()> {
         self.skills_ready = false;
         self.connected = false;
-        self.socket = Self::socket(&self.config).await?;
+        drop(self.socket.take());
+        self.socket = Some(Self::socket(&self.config).await?);
         self.connected = true;
         let reply = self.rpc_envelope("reconnect", json!({"channel":"ahp-root://","clientId":self.client_id,"lastSeenServerSeq":self.server_seq,"subscriptions":[action.session,action.progress.chat()]})).await?;
         if reply["error"]["code"] == -32008 {
@@ -374,16 +419,17 @@ impl Ahp {
         .map_err(|_| "required owner plugin skills did not load")?
     }
     async fn send(&mut self, value: Value) -> Result<()> {
-        let sent = timeout(
+        let sent = send_frame(
+            &mut self.socket,
+            Message::text(value.to_string()),
             Duration::from_secs(30),
-            self.socket.send(Message::text(value.to_string())),
         )
-        .await
-        .map_err(|_| "host send timed out")?;
-        sent.map_err(|_| {
+        .await;
+        if sent.is_err() {
             self.connected = false;
-            "host disconnected".into()
-        })
+            self.skills_ready = false;
+        }
+        sent
     }
     fn action(&mut self, envelope: &Value) {
         self.server_seq = self
@@ -399,7 +445,8 @@ impl Ahp {
         }
     }
     async fn receive_until(&mut self, deadline: Instant) -> Result<Option<Value>> {
-        let Ok(frame) = timeout_at(deadline, self.socket.next()).await else {
+        let socket = self.socket.as_mut().ok_or("host disconnected")?;
+        let Ok(frame) = timeout_at(deadline, socket.next()).await else {
             return Ok(None);
         };
         let frame = match frame {
@@ -458,10 +505,19 @@ impl Ahp {
         Ok(())
     }
     async fn rpc_envelope(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_envelope_admitted(method, params, None).await
+    }
+    async fn rpc_envelope_admitted(
+        &mut self,
+        method: &str,
+        params: Value,
+        admission: Option<crate::lease::FileLease>,
+    ) -> Result<Value> {
         self.sequence += 1;
         let id = self.sequence;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
+        drop(admission);
         // The editor reports a managed-settings refusal only after its own
         // 30-second timer. Leave headroom to receive that exact setup outcome;
         // the launcher's shorter wait bounds handoff, not owner setup.
@@ -484,11 +540,22 @@ impl Ahp {
         .map_err(|_| "host request timed out")?
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_admitted(method, params, None).await
+    }
+    async fn rpc_admitted(
+        &mut self,
+        method: &str,
+        params: Value,
+        admission: Option<crate::lease::FileLease>,
+    ) -> Result<Value> {
         self.rpc_failure = None;
-        let value = self.rpc_envelope(method, params).await.map_err(|error| {
-            self.rpc_failure = Some(RpcFailure::transport(&error));
-            error
-        })?;
+        let value = self
+            .rpc_envelope_admitted(method, params, admission)
+            .await
+            .map_err(|error| {
+                self.rpc_failure = Some(RpcFailure::transport(&error));
+                error
+            })?;
         if !value["error"].is_null() {
             self.rpc_failure = Some(RpcFailure::refusal(&value["error"]));
             return Err("host rejected request".into());
@@ -551,7 +618,7 @@ mod tests {
         let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
         let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
         let ahp = Ahp {
-            socket: left,
+            socket: Some(left),
             connected: true,
             config: Config::from_route(route.clone()).unwrap(),
             route,
@@ -863,13 +930,13 @@ impl AssignmentBackend for Ahp {
     type Intent = ActionRecord;
     type Locator = String;
     async fn create(&mut self, a: &ActionRecord, permit: SendPermit) -> Result<String> {
-        permit.check(a, "create")?;
+        let admission = permit.check(a, "create")?;
         let workspace = url::Url::from_file_path(&self.config.target.workspace)
             .map_err(|_| "invalid workspace path")?;
         let policy = self.route.get("sessionPolicy").cloned().unwrap_or_else(
             || json!({"isolation":"folder","mode":"interactive","autoApprove":"default"}),
         );
-        self.rpc(
+        self.rpc_admitted(
             "createSession",
             json!({
                 "channel": a.session,
@@ -883,6 +950,7 @@ impl AssignmentBackend for Ahp {
                     "customizations": self.customizations()
                 }
             }),
+            admission,
         )
         .await
         .map_err(|_| self.setup_error(SetupPhase::CreateSession, SetupCode::InvalidResponse))?;
@@ -915,27 +983,30 @@ impl AssignmentBackend for Ahp {
         Ok(chat)
     }
     async fn start(&mut self, a: &ActionRecord, chat: &String, permit: SendPermit) -> Result<()> {
-        permit.check(a, "turn")?;
+        let admission = permit.check(a, "turn")?;
         let model = self.config.target.model.selection();
-        self.send(json!({
-            "jsonrpc": "2.0",
-            "method": "dispatchAction",
-            "params": {
-                "channel": chat,
-                "clientSeq": a.client_seq,
-                "action": {
-                    "type": "chat/turnStarted",
-                    "turnId": a.turn_id,
-                    "startedAt": chrono::Utc::now().to_rfc3339(),
-                    "message": {
-                        "origin": {"kind":"user"},
-                        "text": a.request.prompt,
-                        "model": model
+        let result = self
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "dispatchAction",
+                "params": {
+                    "channel": chat,
+                    "clientSeq": a.client_seq,
+                    "action": {
+                        "type": "chat/turnStarted",
+                        "turnId": a.turn_id,
+                        "startedAt": chrono::Utc::now().to_rfc3339(),
+                        "message": {
+                            "origin": {"kind":"user"},
+                            "text": a.request.prompt,
+                            "model": model
+                        }
                     }
                 }
-            }
-        }))
-        .await
+            }))
+            .await;
+        drop(admission);
+        result
     }
     async fn observe(&mut self, a: &ActionRecord, chat: &String) -> Result<Option<Value>> {
         let session = self.snapshot(&a.session).await?;
@@ -1001,5 +1072,213 @@ impl AssignmentBackend for Ahp {
             return Err("exact turn request differs from action".into());
         }
         Ok(Some((*turn).clone()))
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+    use crate::{
+        action::{self, Stage, admission, store::Store},
+        invocation::AdmissionCommand,
+    };
+    use std::{
+        pin::Pin,
+        sync::{Arc, Mutex},
+        task::{Context, Poll},
+    };
+
+    #[derive(Default)]
+    struct Trace {
+        buffered: Vec<String>,
+        delivered: Vec<String>,
+        dropped: usize,
+        closed: usize,
+    }
+    struct Backpressure {
+        trace: Arc<Mutex<Trace>>,
+        started: Arc<tokio::sync::Notify>,
+        blocked: bool,
+        pending: Option<Message>,
+    }
+    impl Sink<Message> for Backpressure {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: Pin<&mut Self>,
+            message: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            self.trace
+                .lock()
+                .unwrap()
+                .buffered
+                .push(message.to_string());
+            self.pending = Some(message);
+            self.started.notify_one();
+            Ok(())
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            if self.blocked {
+                return Poll::Pending;
+            }
+            if let Some(message) = self.pending.take() {
+                self.trace
+                    .lock()
+                    .unwrap()
+                    .delivered
+                    .push(message.to_string());
+            }
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            // A graceful close would release the buffered prompt: the production
+            // timeout path must drop the transport rather than invoke this.
+            self.trace.lock().unwrap().closed += 1;
+            if let Some(message) = self.pending.take() {
+                self.trace
+                    .lock()
+                    .unwrap()
+                    .delivered
+                    .push(message.to_string());
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl Drop for Backpressure {
+        fn drop(&mut self) {
+            self.trace.lock().unwrap().dropped += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_buffered_prompt_is_disposed_before_pause_and_cannot_flush_on_observation() {
+        let (temp, _legacy, request) = action::tests::setup();
+        let control = temp.path().join("admission");
+        let root = temp.path().join("registered");
+        let write = |name: &str, value: Value| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, value.to_string()).unwrap();
+            path
+        };
+        let configured = admission::run(
+            AdmissionCommand::Configure(write(
+                "scope.json",
+                json!({"version":1,"scopeId":"timeout","stores":[root]}),
+            )),
+            &control,
+        )
+        .unwrap();
+        admission::run(
+            AdmissionCommand::Resume(write(
+                "resume.json",
+                json!({"expectedRevision":0,"pauseId":configured["pause"]["id"]}),
+            )),
+            &control,
+        )
+        .unwrap();
+        let pause = write(
+            "pause.json",
+            json!({"expectedRevision":1,"pauseId":"after-timeout","reason":"test write boundary"}),
+        );
+        let store = Store::new(&root);
+        store
+            .prepare(&request.original, [request.key.clone()].into())
+            .unwrap();
+        let (_, claimed) = action::claim(&store, &request).unwrap();
+        let (owner, _) = claimed.unwrap();
+        let (creating, permit) = owner.begin(&store, Stage::Creating).unwrap();
+        drop(permit.check(&creating, "create").unwrap());
+        owner
+            .advance(
+                &store,
+                Stage::Located {
+                    chat: "ahp-chat:/original".into(),
+                },
+            )
+            .unwrap();
+        let (sending, permit) = owner
+            .begin(
+                &store,
+                Stage::Sending {
+                    chat: "ahp-chat:/original".into(),
+                },
+            )
+            .unwrap();
+        let lease = permit.check(&sending, "turn").unwrap();
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let mut socket = Some(Backpressure {
+            trace: trace.clone(),
+            started: started.clone(),
+            blocked: true,
+            pending: None,
+        });
+        let mut sending_once = Box::pin(async {
+            let result = send_frame(
+                &mut socket,
+                Message::text("original prompt"),
+                Duration::from_millis(50),
+            )
+            .await;
+            drop(lease);
+            result
+        });
+        tokio::select! {
+            result = &mut sending_once => panic!("send ended before backpressure checkpoint: {result:?}"),
+            _ = started.notified() => {}
+        }
+        assert!(admission::run(AdmissionCommand::Pause(pause.clone()), &control).is_err());
+        assert_eq!(sending_once.await.unwrap_err(), "host send timed out");
+        assert!(socket.is_none());
+        assert_eq!(trace.lock().unwrap().dropped, 1);
+        admission::run(AdmissionCommand::Pause(pause), &control).unwrap();
+        assert_eq!(
+            action::outcome(&store, &owner.reference).unwrap()["status"],
+            "uncertain"
+        );
+        let recorded =
+            store.lock_ref(&owner.reference).unwrap().record.actions[&request.key].clone();
+        assert_eq!(recorded.turn_id, sending.turn_id);
+        assert_eq!(recorded.session, sending.session);
+        assert_eq!(recorded.route, sending.route);
+        assert!(
+            send_frame(
+                &mut socket,
+                Message::text("observe"),
+                Duration::from_millis(50)
+            )
+            .await
+            .is_err()
+        );
+        // Reconnection uses a fresh transport. Only observation is written;
+        // the original prompt was never retained in a reconnect/send queue.
+        socket = Some(Backpressure {
+            trace: trace.clone(),
+            started,
+            blocked: false,
+            pending: None,
+        });
+        send_frame(
+            &mut socket,
+            Message::text("observe original turn"),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.closed, 0);
+        assert_eq!(trace.buffered, ["original prompt", "observe original turn"]);
+        assert_eq!(trace.delivered, ["observe original turn"]);
     }
 }

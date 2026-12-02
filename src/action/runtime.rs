@@ -94,6 +94,31 @@ fn expected(req: &Start) -> ExpectedStart {
     }
 }
 
+fn admission_failure(
+    store: &Store,
+    owner: &Owner,
+    health: &mut Health,
+    failure: admission::Refusal,
+) -> Result<()> {
+    health.setup_failure = Some(backend::SetupDiagnostic::admission(failure));
+    health.disconnected(failure.reason());
+    health.save(store, &owner.reference)
+}
+
+fn begin(
+    store: &Store,
+    owner: &Owner,
+    health: &mut Health,
+    next: Stage,
+) -> Result<Option<(ActionRecord, SendPermit)>> {
+    match owner.begin_checked(store, next, |failure| {
+        admission_failure(store, owner, health, failure)
+    })? {
+        Begin::Admitted(action, permit) => Ok(Some((action, permit))),
+        Begin::Refused(_) => Ok(None),
+    }
+}
+
 fn rejected(store: &Store, owner: &Owner, health: &mut Health) -> Result<Value> {
     let detail = "The host rejected the exact original turn; no retry was sent.";
     let chat = store.lock_ref(&owner.reference)?.record.actions[&owner.reference.key]
@@ -232,6 +257,11 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         return Ok(outcome);
     };
     health.save(store, &reference)?;
+    if !owner.preflight_admission(store, |failure| {
+        admission_failure(store, &owner, &mut health, failure)
+    })? {
+        return super::outcome(store, &reference);
+    }
     let mut backend = match Ahp::connect(&a, false).await {
         Ok(backend) => backend,
         Err(_) => {
@@ -253,7 +283,9 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         // The original owner can prove it never reached turn dispatch even if
         // session creation happened remotely before an acknowledgement failed.
         // Closing here must never make this address dispatchable again.
-        let (creating, permit) = owner.begin(store, Stage::Creating)?;
+        let Some((creating, permit)) = begin(store, &owner, &mut health, Stage::Creating)? else {
+            return super::outcome(store, &reference);
+        };
         let chat = match backend.create(&creating, permit).await {
             Ok(chat) => chat,
             Err(_) => {
@@ -278,7 +310,9 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
             }
         };
         owner.advance(store, Stage::Located { chat: chat.clone() })?;
-        let (sending, permit) = owner.begin(store, Stage::Sending { chat: chat.clone() })?;
+        let Some((sending, permit)) = begin(store, &owner, &mut health, Stage::Sending { chat: chat.clone() })? else {
+            return super::outcome(store, &reference);
+        };
         // Once sending begins, a lost acknowledgement is uncertainty. Never
         // invoke start again, even if the transport reports an error.
         let _ = backend.start(&sending, &chat, permit).await;
@@ -392,9 +426,11 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
     if run.is_err() {
         // Error details are static local descriptions, never raw remote payloads
         // that could contain endpoint tokens or transcript content.
-        health.disconnected(
-            "Owner stopped before retaining a terminal result; recovery is required.",
-        );
+        if health.setup_failure.is_none() {
+            health.disconnected(
+                "Owner stopped before retaining a terminal result; recovery is required.",
+            );
+        }
         health.save(store, &reference)?;
     }
     drop(lifetime);
@@ -479,6 +515,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "observedAt":sampled.and_then(|h|h.observed_at.as_ref()),
             "lastChangedAt":sampled.and_then(|h|h.last_changed_at.as_ref()),
             "turnId":a.map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
+            "localSettlement":terminal.and_then(settlement::local_settlement),
             "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
             "inputNeeded":if terminal.is_some() { Some(false) } else { observed.and_then(|h|h.input_needed) },
         }
@@ -489,6 +526,172 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
 mod tests {
     use super::super::tests::{setup, terminal};
     use super::*;
+
+    fn registered_setup() -> (tempfile::TempDir, Store, Start, PathBuf, Value) {
+        let (temp, _legacy, request) = setup();
+        let control = temp.path().join("admission");
+        let root = temp.path().join("registered");
+        let scope = temp.path().join("scope.json");
+        fs::write(
+            &scope,
+            json!({"version":1,"scopeId":"managed","stores":[root]}).to_string(),
+        )
+        .unwrap();
+        let initial = admission::run(
+            crate::invocation::AdmissionCommand::Configure(scope),
+            &control,
+        )
+        .unwrap();
+        let store = Store::new(&root);
+        store
+            .prepare(&request.original, ["fable".into(), "neon".into()].into())
+            .unwrap();
+        (temp, store, request, control, initial)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paused_or_unavailable_preflight_never_discovers_or_connects_to_the_editor() {
+        use std::os::unix::fs::PermissionsExt;
+        for managed in [false, true] {
+            for unavailable in [false, true] {
+                let (temp, store, req, control, _initial) = registered_setup();
+                let cli = temp.path().join("record-discovery");
+                fs::write(
+                    &cli,
+                    "#!/bin/sh\nprintf contacted > \"$0.called\"\nexit 1\n",
+                )
+                .unwrap();
+                fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+                let mut route: Value =
+                    serde_json::from_reader(File::open(req.config.as_ref().unwrap()).unwrap())
+                        .unwrap();
+                route["cli"] = json!(cli);
+                fs::write(req.config.as_ref().unwrap(), route.to_string()).unwrap();
+                if unavailable {
+                    fs::remove_file(control.join("control.json")).unwrap();
+                }
+                let reference = ActionRef::new(req.original.id().unwrap(), req.key.clone());
+                let returned = if managed {
+                    own(&store, req).await
+                } else {
+                    super::super::start(&store, req).await
+                }
+                .unwrap();
+                assert_eq!(returned["status"], "not-dispatched");
+                assert!(!temp.path().join("record-discovery.called").exists());
+                assert!(returned["reason"].as_str().unwrap().contains("Admission"));
+                if managed {
+                    let inspected = status(&store, &reference).unwrap();
+                    assert_eq!(inspected["owner"]["setupFailure"]["phase"], "admission");
+                    assert_eq!(
+                        inspected["owner"]["setupFailure"]["code"],
+                        if unavailable {
+                            "admission-unavailable"
+                        } else {
+                            "admission-paused"
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_immediate_launch_return_and_status_always_include_the_admission_diagnostic() {
+        for before_send in [false, true] {
+            let (temp, store, req, control, initial) = registered_setup();
+            let (owner, _) = claim_with_runtime(&store, &req, true).unwrap().1.unwrap();
+            let next = if before_send {
+                let resume = temp.path().join("resume.json");
+                fs::write(
+                    &resume,
+                    json!({"expectedRevision":0,"pauseId":initial["pause"]["id"]}).to_string(),
+                )
+                .unwrap();
+                admission::run(
+                    crate::invocation::AdmissionCommand::Resume(resume),
+                    &control,
+                )
+                .unwrap();
+                owner.begin(&store, Stage::Creating).unwrap();
+                owner
+                    .advance(
+                        &store,
+                        Stage::Located {
+                            chat: "ahp-chat:/created".into(),
+                        },
+                    )
+                    .unwrap();
+                let pause = temp.path().join("pause.json");
+                fs::write(&pause, json!({"expectedRevision":1,"pauseId":"before-send","reason":"check ordered refusal"}).to_string()).unwrap();
+                admission::run(crate::invocation::AdmissionCommand::Pause(pause), &control)
+                    .unwrap();
+                Stage::Sending {
+                    chat: "ahp-chat:/created".into(),
+                }
+            } else {
+                Stage::Creating
+            };
+            let mut health = Health {
+                pid: std::process::id(),
+                connected: true,
+                ..Default::default()
+            };
+            health.save(&store, &owner.reference).unwrap();
+            assert!(begin(&store, &owner, &mut health, next).unwrap().is_none());
+            // launch's ordinary completed-address path returns as soon as Closed
+            // is visible. Its immediately following inspect must have the cause.
+            let returned = launch(&store, store.root(), req).await.unwrap();
+            assert_eq!(returned["status"], "not-dispatched");
+            let inspected = status(&store, &owner.reference).unwrap();
+            assert_eq!(inspected["owner"]["state"], "stopped");
+            assert_eq!(inspected["owner"]["setupFailure"]["phase"], "admission");
+            assert_eq!(
+                inspected["owner"]["setupFailure"]["code"],
+                "admission-paused"
+            );
+            assert_eq!(inspected["owner"]["detail"], returned["reason"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_admission_diagnostic_publication_cannot_expose_closed_or_reopen_dispatch() {
+        let (_temp, store, req, _control, _initial) = registered_setup();
+        let (owner, _) = claim_with_runtime(&store, &req, true).unwrap().1.unwrap();
+        let mut health = Health {
+            pid: std::process::id(),
+            ..Default::default()
+        };
+        health.save(&store, &owner.reference).unwrap();
+        let path = store.owner_path(&owner.reference, "json");
+        let original_health = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(begin(&store, &owner, &mut health, Stage::Creating).is_err());
+        assert_eq!(
+            super::super::outcome(&store, &owner.reference).unwrap()["status"],
+            "uncertain"
+        );
+        assert!(matches!(
+            store.lock_ref(&owner.reference).unwrap().record.actions[&req.key].progress,
+            Stage::Claimed
+        ));
+        assert!(claim_with_runtime(&store, &req, true).unwrap().1.is_none());
+        fs::remove_dir(&path).unwrap();
+        fs::write(path, original_health).unwrap();
+        assert_eq!(
+            launch(
+                &store,
+                store.root(),
+                serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap()
+            )
+            .await
+            .unwrap()["status"],
+            "uncertain"
+        );
+        assert_eq!(own(&store, req).await.unwrap()["status"], "uncertain");
+    }
 
     #[tokio::test]
     async fn lifetime_lock_overrides_stale_pid_and_reopening_never_recreates_an_owner() {
@@ -567,16 +770,28 @@ mod tests {
         assert_eq!(cached["provider"]["state"], "unknown");
         assert_eq!(cached["observation"]["state"], "active");
         assert_eq!(cached["observation"]["observedAt"], "2026-11-30T20:05:00Z");
-        assert_eq!(cached["observation"]["lastChangedAt"], "2026-11-30T20:00:01Z");
-        assert_ne!(cached["owner"]["updatedAt"], cached["observation"]["observedAt"]);
+        assert_eq!(
+            cached["observation"]["lastChangedAt"],
+            "2026-11-30T20:00:01Z"
+        );
+        assert_ne!(
+            cached["owner"]["updatedAt"],
+            cached["observation"]["observedAt"]
+        );
         health.observed = false;
         health.save(&store, &owner.reference).unwrap();
         let unknown = status(&store, &owner.reference).unwrap();
         assert_eq!(unknown["owner"]["skills"], "serving");
         assert_eq!(unknown["observation"]["state"], "unknown");
         assert_eq!(unknown["observation"]["source"], "host-snapshot");
-        assert_eq!(unknown["observation"]["observedAt"], cached["observation"]["observedAt"]);
-        assert_eq!(unknown["observation"]["lastChangedAt"], cached["observation"]["lastChangedAt"]);
+        assert_eq!(
+            unknown["observation"]["observedAt"],
+            cached["observation"]["observedAt"]
+        );
+        assert_eq!(
+            unknown["observation"]["lastChangedAt"],
+            cached["observation"]["lastChangedAt"]
+        );
         assert!(unknown["observation"]["pendingApprovals"].is_null());
         assert!(unknown["observation"]["inputNeeded"].is_null());
         health.observed = true;

@@ -48,16 +48,18 @@ impl AssignmentBackend for Remote {
     type Intent = ActionRecord;
     type Locator = String;
     async fn create(&mut self, a: &ActionRecord, permit: SendPermit) -> Result<String> {
-        permit.check(a, "create")?;
+        let admission = permit.check(a, "create")?;
         self.creates += 1;
+        drop(admission);
         if self.fail_create {
             return Err("connection lost after session creation".into());
         }
         Ok("ahp-chat:/created".into())
     }
     async fn start(&mut self, a: &ActionRecord, _chat: &String, permit: SendPermit) -> Result<()> {
-        permit.check(a, "turn")?;
+        let admission = permit.check(a, "turn")?;
         self.turns += 1;
+        drop(admission);
         self.last = Some(terminal(a));
         if self.fail_send {
             return Err("connection lost after turn creation".into());
@@ -903,4 +905,58 @@ fn rejection_and_dispatch_cannot_both_occupy_an_address() {
     let rejected = record.rejections.remove("neon").unwrap();
     record.rejections.insert("fable".into(), rejected);
     assert!(record.validate(&req.original).is_err());
+}
+
+#[test]
+fn local_settlement_preserves_the_exact_accepted_result_and_partial_output() {
+    for acknowledgement in ["received", "timed-out", "failed", "unsupported"] {
+        let (_temp, store, req) = setup();
+        let (_, claimed) = claim(&store, &req).unwrap();
+        let (owner, _) = claimed.unwrap();
+        owner.begin(&store, Stage::Creating).unwrap();
+        owner
+            .advance(
+                &store,
+                Stage::Located {
+                    chat: "ahp-chat:/original".into(),
+                },
+            )
+            .unwrap();
+        let (action, permit) = owner
+            .begin(
+                &store,
+                Stage::Sending {
+                    chat: "ahp-chat:/original".into(),
+                },
+            )
+            .unwrap();
+        drop(permit.check(&action, "turn").unwrap());
+        let metadata = json!({"version":1,"reason":"configuration-failure","abortAcknowledgement":acknowledgement,"remoteOutcome":"unconfirmed","sessionReuse":"quarantined"});
+        let mut exact = terminal(&action);
+        exact["state"] = json!("error");
+        exact["responseParts"].as_array_mut().unwrap().push(json!({"kind":"error","resumable":false,"error":{"errorType":"original-type","message":"original failure","_meta":{"vscode.copilot.localSettlement":metadata}}}));
+        exact["extraOriginalField"] = json!("preserved");
+        commit_evidence(&store, &owner.reference, &exact).unwrap();
+        let retained = result(&store, &owner.reference).unwrap();
+        let inspected = runtime::status(&store, &owner.reference).unwrap();
+        assert_eq!(retained["turn"], exact);
+        assert_eq!(retained["turnId"], action.turn_id);
+        assert_eq!(
+            retained["assignment"],
+            serde_json::to_value(&owner.reference).unwrap()
+        );
+        assert_eq!(inspected["submission"]["status"], "accepted");
+        assert_eq!(inspected["provider"]["state"], "unknown");
+        assert_eq!(inspected["observation"]["terminalState"], "error");
+        let expected = if acknowledgement == "unsupported" {
+            Value::Null
+        } else {
+            metadata
+        };
+        assert_eq!(retained["localSettlement"], expected);
+        assert_eq!(inspected["observation"]["localSettlement"], expected);
+        // A later replay cannot replace the original local settlement or turn.
+        commit_evidence(&store, &owner.reference, &terminal(&action)).unwrap();
+        assert_eq!(result(&store, &owner.reference).unwrap(), retained);
+    }
 }

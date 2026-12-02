@@ -198,7 +198,7 @@ pub(super) fn open_lock(path: &Path) -> Result<File> {
     opts.open(path)
         .map_err(|_| "cannot open journal lock".into())
 }
-fn save(path: &Path, record: &Record) -> Result<()> {
+pub(super) fn save(path: &Path, record: &impl serde::Serialize) -> Result<()> {
     let parent = path.parent().ok_or("invalid journal path")?;
     let mut file =
         NamedTempFile::new_in(parent).map_err(|_| "cannot prepare journal checkpoint")?;
