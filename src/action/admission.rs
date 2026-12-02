@@ -1,7 +1,15 @@
 //! Explicit coordinator admission, independent of provider health and migration.
 //! Registration precedes callers. Only registered stores are covered; legacy
 //! stores remain compatible. A pause fences socket writes, not remote queues.
-use super::{read, store, types::Result};
+//!
+//! The same registration can also carry a shared runtime: one committed editor
+//! binding for every member store. Populated stores join by explicit
+//! enrollment, which writes sidecars and never a journal.
+use super::{
+    binding::Transport,
+    read, store,
+    types::{Result, Stage, hash},
+};
 use crate::{invocation::AdmissionCommand, lease::FileLease};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +23,10 @@ const BINDING: &str = ".admission.json";
 // An independent immutable declaration that this store requires admission.
 // Losing either file must not turn a registered store into a legacy store.
 const REQUIRED: &str = ".admission-required.json";
+// Declares that this store's connections resolve through the shared runtime.
+// It is separate from both admission artifacts so that losing any one of the
+// three cannot restore an action's captured editor instance.
+const RUNTIME: &str = ".runtime-required.json";
 const STATE: &str = "control.json";
 const GATE: &str = ".admission.lock";
 const SHARED_WAIT: Duration = Duration::from_millis(250);
@@ -46,6 +58,52 @@ struct Control {
     scope: Scope,
     revision: u64,
     pause: Option<Pause>,
+    // Absent for an admission-only scope, whose stores keep captured editors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<Runtime>,
+}
+/// The one editor binding every enrolled store connects through.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Runtime {
+    pub generation: u64,
+    pub transport: Transport,
+    /// The immutable record that justified this generation.
+    pub evidence: Evidence,
+}
+/// An immutable, uniquely named file in the control directory.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Evidence {
+    pub file: String,
+    pub sha256: String,
+}
+impl Evidence {
+    fn valid(&self) -> bool {
+        Path::new(&self.file).components().count() == 1
+            && self.file.ends_with(".json")
+            && !self.file.starts_with('.')
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+/// A store's committed shared runtime, as the binding resolver consumes it.
+pub(super) struct SharedRuntime {
+    pub generation: u64,
+    pub transport: Transport,
+    pub evidence: Evidence,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnrollRequest {
+    version: u32,
+    scope_id: String,
+    // Null creates the control; otherwise the paused revision being extended.
+    expected_revision: Option<u64>,
+    stores: Vec<PathBuf>,
+    runtime: Transport,
+    #[serde(default)]
+    retained_actions: Vec<Value>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -95,13 +153,38 @@ fn load(control: &Path) -> Result<Control> {
             .pause
             .as_ref()
             .is_some_and(|p| p.id.trim().is_empty() || p.reason.trim().is_empty())
+        || state.runtime.as_ref().is_some_and(|runtime| {
+            runtime.generation == 0
+                || runtime.transport.validate().is_err()
+                || !runtime.evidence.valid()
+        })
     {
         return Err("invalid admission control".into());
     }
     Ok(state)
 }
 fn summary(state: &Control) -> Value {
-    json!({"version":1,"scopeId":state.scope.scope_id,"state":if state.pause.is_some(){"paused"}else{"open"},"revision":state.revision,"pause":state.pause})
+    let mut value = json!({"version":1,"scopeId":state.scope.scope_id,"state":if state.pause.is_some(){"paused"}else{"open"},"revision":state.revision,"pause":state.pause});
+    if let Some(runtime) = &state.runtime {
+        // A shared scope also reports its membership and single committed
+        // generation. Admission-only scopes keep their original summary.
+        value["stores"] = json!(state.scope.stores);
+        value["runtime"] = json!({"generation":runtime.generation,"cli":runtime.transport.cli,"profile":runtime.transport.profile,"instanceId":runtime.transport.instance_id,"evidence":runtime.evidence});
+    }
+    value
+}
+/// A registration artifact is a regular file owned by its store. A link could
+/// make two stores share, or silently lose, one declaration.
+fn artifact(root: &Path, name: &str) -> Result<Option<Binding>> {
+    let path = root.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => read::<Binding>(&path)
+            .map(Some)
+            .map_err(|_| "invalid registration artifact".into()),
+        Ok(_) => Err("registration artifact must be a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("registration artifact unavailable".into()),
+    }
 }
 fn expected_binding(control: &Path, state: &Control) -> Binding {
     Binding {
@@ -116,6 +199,9 @@ fn coverage(control: &Path, state: &Control) -> Result<()> {
         if canonical(root)? != *root
             || read::<Binding>(&root.join(BINDING))? != expected
             || read::<Binding>(&root.join(REQUIRED))? != expected
+            // A shared runtime and each member's declaration exist together.
+            || artifact(root, RUNTIME)?.map(|declared| declared == expected)
+                != state.runtime.as_ref().map(|_| true)
         {
             return Err("admission registration coverage is incomplete".into());
         }
@@ -162,7 +248,11 @@ pub(super) fn enter(root: &Path) -> std::result::Result<Option<FileLease>, Refus
             if a.kind() == std::io::ErrorKind::NotFound
                 && b.kind() == std::io::ErrorKind::NotFound =>
         {
-            return Ok(None);
+            // The runtime declaration alone still marks a registered store.
+            return match fs::symlink_metadata(root.join(RUNTIME)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(Refusal::Unavailable),
+            };
         }
         _ => return Err(Refusal::Unavailable),
     };
@@ -260,7 +350,7 @@ fn configure(control: &Path, request: &Path) -> Result<Value> {
             let name = entry
                 .map_err(|_| "cannot inspect registration store")?
                 .file_name();
-            if name != ".migration.lock" && name != BINDING && name != REQUIRED {
+            if name != ".migration.lock" && name != BINDING && name != REQUIRED && name != RUNTIME {
                 return Err("admission registration requires new empty stores".into());
             }
         }
@@ -272,6 +362,7 @@ fn configure(control: &Path, request: &Path) -> Result<Value> {
             id: uuid::Uuid::new_v4().to_string(),
             reason: "Initial registration requires coordinator resume.".into(),
         }),
+        runtime: None,
     });
     // Publish paused state before any binding can grant access to it.
     store::save(&control.join(STATE), &state)?;
@@ -299,9 +390,390 @@ fn configure(control: &Path, request: &Path) -> Result<Value> {
     Ok(summary(&state))
 }
 
+/// The store's committed shared runtime: `None` for a legacy store and for an
+/// admission-only scope. A partial, damaged or contradictory registration is
+/// an error, so an enrolled store never reverts to a captured editor instance.
+pub(super) fn shared_runtime(root: &Path) -> Result<Option<SharedRuntime>> {
+    let binding = artifact(root, BINDING)?;
+    let required = artifact(root, REQUIRED)?;
+    let declared = artifact(root, RUNTIME)?;
+    let (binding, required) = match (binding, required) {
+        (None, None) if declared.is_none() => return Ok(None),
+        (Some(binding), Some(required)) => (binding, required),
+        _ => return Err("store registration is incomplete".into()),
+    };
+    if required != binding {
+        return Err("admission binding and required declaration differ".into());
+    }
+    let control = canonical(&binding.control)?;
+    if control != binding.control {
+        return Err("admission binding path differs".into());
+    }
+    let state = load(&control)?;
+    if binding != expected_binding(&control, &state)
+        || !state.scope.stores.contains(&canonical(root)?)
+    {
+        return Err("store registration differs from its configured scope".into());
+    }
+    match (&state.runtime, declared) {
+        (None, None) => Ok(None),
+        (Some(runtime), Some(declared)) if declared == binding => Ok(Some(SharedRuntime {
+            generation: runtime.generation,
+            transport: runtime.transport.clone(),
+            evidence: runtime.evidence.clone(),
+        })),
+        _ => Err("shared runtime enrollment is incomplete".into()),
+    }
+}
+
+/// Whether both admission artifacts mark this store as registered.
+pub(super) fn is_registered(root: &Path) -> Result<bool> {
+    Ok(artifact(root, BINDING)?.is_some() && artifact(root, REQUIRED)?.is_some())
+}
+
+/// A fully covered registration, read without changing or pausing it.
+pub(super) struct Registered {
+    pub scope_id: String,
+    pub stores: Vec<PathBuf>,
+}
+pub(super) fn registered(control: &Path) -> Result<Registered> {
+    let control = canonical(control)?;
+    let state = load(&control)?;
+    coverage(&control, &state)?;
+    Ok(Registered {
+        scope_id: state.scope.scope_id,
+        stores: state.scope.stores,
+    })
+}
+
+/// Coordinator evidence is written once under a unique name. The control state
+/// is the only file a coordinator operation ever replaces.
+pub(super) fn record_evidence(control: &Path, kind: &str, value: &Value) -> Result<Evidence> {
+    let file = format!("{kind}-{}.json", uuid::Uuid::new_v4());
+    let path = control.join(&file);
+    store::save(&path, value)?;
+    let bytes = fs::read(&path).map_err(|_| "coordinator evidence unavailable")?;
+    Ok(Evidence {
+        file,
+        sha256: hash(&bytes),
+    })
+}
+pub(super) fn read_evidence(control: &Path, evidence: &Evidence, kind: &str) -> Result<Value> {
+    if !evidence.valid() || !evidence.file.starts_with(&format!("{kind}-")) {
+        return Err("invalid coordinator evidence address".into());
+    }
+    let bytes =
+        fs::read(control.join(&evidence.file)).map_err(|_| "coordinator evidence unavailable")?;
+    if hash(&bytes) != evidence.sha256 {
+        return Err("coordinator evidence differs from its recorded digest".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "invalid coordinator evidence".into())
+}
+
+/// Exclusive coordinator access to a paused, fully registered shared scope.
+/// Checkpoint and switch read and replace the runtime only through this.
+pub(super) struct Coordinated {
+    control: PathBuf,
+    state: Control,
+    runtime: Runtime,
+    pause_id: String,
+    _gate: FileLease,
+}
+impl Coordinated {
+    pub fn open(control: &Path, expected_revision: u64) -> Result<Self> {
+        let control = canonical(control)?;
+        let gate = lock_existing(&control, true)?;
+        let state = load(&control)?;
+        if state.revision != expected_revision {
+            return Err("admission revision differs".into());
+        }
+        let pause_id = state
+            .pause
+            .as_ref()
+            .map(|pause| pause.id.clone())
+            .ok_or("this operation requires an explicit admission pause")?;
+        let runtime = state
+            .runtime
+            .clone()
+            .ok_or("this scope has no shared runtime; enroll its stores first")?;
+        // A missing member or lost declaration is not a smaller scope.
+        coverage(&control, &state)?;
+        Ok(Self {
+            control,
+            state,
+            runtime,
+            pause_id,
+            _gate: gate,
+        })
+    }
+    pub fn control(&self) -> &Path {
+        &self.control
+    }
+    pub fn scope_id(&self) -> &str {
+        &self.state.scope.scope_id
+    }
+    pub fn revision(&self) -> u64 {
+        self.state.revision
+    }
+    pub fn pause_id(&self) -> &str {
+        &self.pause_id
+    }
+    pub fn stores(&self) -> &[PathBuf] {
+        &self.state.scope.stores
+    }
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+    /// The single commit point. One atomic replacement of the control state
+    /// publishes the verified generation to every enrolled store at once; no
+    /// reader can observe some stores on the old endpoint and some on the new.
+    pub fn commit(mut self, transport: Transport, evidence: Evidence) -> Result<Value> {
+        self.state.runtime = Some(Runtime {
+            generation: self
+                .runtime
+                .generation
+                .checked_add(1)
+                .ok_or("runtime generation exhausted")?,
+            transport,
+            evidence,
+        });
+        self.state.revision = self
+            .state
+            .revision
+            .checked_add(1)
+            .ok_or("admission revision exhausted")?;
+        store::save(&self.control.join(STATE), &self.state)?;
+        Ok(summary(&self.state))
+    }
+}
+
+/// Bring populated or new stores into one shared runtime. Only sidecars at
+/// each store root and files in the control directory are written; every
+/// journal, reference and retained result keeps its exact bytes.
+///
+/// Enrollment cannot stop a process that predates these gates. Such a process
+/// keeps using the editor its route captured, which is why the result reports
+/// `legacyProcessesRespectGate: false` instead of claiming a fence.
+fn enroll(control: &Path, request: &Path) -> Result<Value> {
+    let request_sha256 = hash(&fs::read(request).map_err(|_| "cannot open action request")?);
+    let mut request: EnrollRequest = read(request)?;
+    if request.version != 1 || request.scope_id.trim().is_empty() || request.stores.is_empty() {
+        return Err("invalid enrollment request".into());
+    }
+    if !control.is_absolute() || request.stores.iter().any(|p| !p.is_absolute()) {
+        return Err("admission paths must be absolute".into());
+    }
+    request.runtime.validate()?;
+    fs::create_dir_all(control).map_err(|_| "cannot create admission control")?;
+    let control = canonical(control)?;
+    let gate = store::open_lock(&control.join(GATE))?;
+    gate.try_lock()
+        .map_err(|_| "admission enrollment is busy")?;
+    let _gate = FileLease::acquired(gate);
+    let existing = match fs::metadata(control.join(STATE)) {
+        Ok(_) => Some(load(&control)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("admission control unavailable".into()),
+    };
+    for root in &mut request.stores {
+        *root = match fs::symlink_metadata(&*root) {
+            // A link standing in for the store would let two names enroll one journal.
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("registered stores must be directories, not links".into());
+            }
+            Ok(meta) if meta.is_dir() => canonical(root)?,
+            Ok(_) => return Err("registered stores must be directories, not links".into()),
+            // A store that does not exist yet is named through its existing
+            // parent. Nothing is created until the whole request validates.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                canonical(root.parent().ok_or("invalid registered store path")?)?
+                    .join(root.file_name().ok_or("invalid registered store path")?)
+            }
+            Err(_) => return Err("registered store unavailable".into()),
+        };
+        if root.starts_with(&control) || control.starts_with(&*root) {
+            return Err("admission control and stores must be separate directories".into());
+        }
+    }
+    let mut requested = request.stores.clone();
+    requested.sort();
+    if requested.windows(2).any(|p| p[0] == p[1]) {
+        return Err("admission stores must be distinct and nonoverlapping".into());
+    }
+    // Membership only grows: every existing member stays, in the same scope.
+    let mut stores: Vec<PathBuf> = existing
+        .iter()
+        .flat_map(|state| state.scope.stores.iter().cloned())
+        .chain(requested)
+        .collect();
+    stores.sort();
+    stores.dedup();
+    if stores.windows(2).any(|p| p[1].starts_with(&p[0])) {
+        return Err("admission stores must be distinct and nonoverlapping".into());
+    }
+    if let Some(state) = &existing {
+        if state.scope.scope_id != request.scope_id {
+            return Err("admission scope cannot be rebound".into());
+        }
+        if state
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.transport != request.runtime)
+        {
+            return Err(
+                "stores enroll against the committed shared runtime; the requested runtime differs"
+                    .into(),
+            );
+        }
+        // The same enrollment, acknowledged again after a lost reply, finds
+        // its own result already committed and complete.
+        let committed = state.runtime.is_some()
+            && state.scope.stores == stores
+            && coverage(&control, state).is_ok();
+        match request.expected_revision {
+            Some(expected) if expected == state.revision => {}
+            Some(expected) if committed && expected.checked_add(1) == Some(state.revision) => {
+                return Ok(summary(state));
+            }
+            None if committed && state.revision == 0 => return Ok(summary(state)),
+            None => {
+                return Err(
+                    "admission control already exists; supply its expected revision".into(),
+                );
+            }
+            Some(_) => return Err("admission revision differs".into()),
+        }
+        if state.pause.is_none() {
+            return Err("enrollment requires an explicit admission pause".into());
+        }
+    } else if request.expected_revision.is_some() {
+        return Err("admission control does not exist at the expected revision".into());
+    }
+    let scope = Scope {
+        version: 1,
+        scope_id: request.scope_id.clone(),
+        stores,
+    };
+    let binding = Binding {
+        version: 1,
+        control: control.clone(),
+        scope_id: scope.scope_id.clone(),
+    };
+    for root in &scope.stores {
+        for name in [RUNTIME, REQUIRED, BINDING] {
+            if artifact(root, name)?.is_some_and(|found| found != binding) {
+                return Err("action store already belongs to another admission scope".into());
+            }
+        }
+    }
+    super::migration::canonical_retained(&mut request.retained_actions)?;
+    for root in &scope.stores {
+        fs::create_dir_all(root).map_err(|_| "cannot create registered action store")?;
+    }
+    // Validates every journal and owner lifetime in every member store, and
+    // holds their gates so nothing is claimed or rewritten while sidecars land.
+    let guard = super::migration_guard(&scope.stores, &request.retained_actions)?;
+    let records = super::migration::record_digests(&scope.stores)?;
+    for member in &guard.members {
+        let Some(action) = &member.action else {
+            continue;
+        };
+        if member.terminal {
+            continue;
+        }
+        if member.owner_running
+            && matches!(
+                action.progress,
+                Stage::Claimed | Stage::Creating | Stage::Located { .. }
+            )
+        {
+            return Err(
+                "an original owner is still preparing dispatch; enroll after it settles".into(),
+            );
+        }
+        // Unfinished work must already live on the runtime being declared.
+        // A reviewed historical exception is named by its exact record.
+        if Transport::captured(&action.route)? != request.runtime && !member.retained {
+            return Err(
+                "an unresolved action was captured against a different editor binding; retain its reviewed record exactly or enroll against its source"
+                    .into(),
+            );
+        }
+    }
+    let generation = existing
+        .as_ref()
+        .and_then(|state| state.runtime.as_ref())
+        .map_or(1, |runtime| runtime.generation);
+    let evidence = record_evidence(
+        &control,
+        "enrollment",
+        &json!({
+            "version":1,"kind":"shared-runtime-enrollment",
+            "recordedAt":chrono::Utc::now().to_rfc3339(),
+            "requestSha256":request_sha256,"scopeId":scope.scope_id,
+            "previousRevision":existing.as_ref().map(|state| state.revision),
+            "stores":scope.stores,"enrolled":request.stores,
+            "runtime":{"generation":generation,"transport":request.runtime},
+            "previous":existing.as_ref().and_then(|state| state.runtime.as_ref()).map(|runtime| &runtime.evidence),
+            "inventory":guard.inventory,"retainedActions":request.retained_actions,
+            "blockers":guard.blockers,"records":records,
+            "legacyProcessesRespectGate":false,
+        }),
+    )?;
+    // Declarations precede the control state that names their stores. An
+    // interruption leaves a marked store refusing admission and transport
+    // until this same enrollment completes; it never reverts to legacy.
+    for root in &scope.stores {
+        for name in [RUNTIME, REQUIRED, BINDING] {
+            if artifact(root, name)?.is_none() {
+                store::save(&root.join(name), &binding)?;
+            }
+        }
+    }
+    if super::migration::record_digests(&scope.stores)? != records {
+        return Err("a registered journal changed during enrollment".into());
+    }
+    let state = Control {
+        scope,
+        revision: match &existing {
+            Some(state) => state
+                .revision
+                .checked_add(1)
+                .ok_or("admission revision exhausted")?,
+            None => 0,
+        },
+        pause: existing
+            .as_ref()
+            .and_then(|state| state.pause.clone())
+            .or_else(|| {
+                Some(Pause {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    reason: "Initial registration requires coordinator resume.".into(),
+                })
+            }),
+        runtime: Some(Runtime {
+            generation,
+            transport: request.runtime.clone(),
+            evidence,
+        }),
+    };
+    store::save(&control.join(STATE), &state)?;
+    coverage(&control, &state)?;
+    let mut result = summary(&state);
+    result["enrolled"] = json!(request.stores);
+    result["inventory"] = guard.inventory.clone();
+    result["blockers"] = json!(guard.blockers);
+    result["recordsUnchanged"] = json!(true);
+    result["legacyProcessesRespectGate"] = json!(false);
+    Ok(result)
+}
+
 pub(crate) fn run(command: AdmissionCommand, control: &Path) -> Result<Value> {
     if let AdmissionCommand::Configure(request) = &command {
         return configure(control, request);
+    }
+    if let AdmissionCommand::Enroll(request) = &command {
+        return enroll(control, request);
     }
     let control = canonical(control)?;
     if matches!(command, AdmissionCommand::Status) {
@@ -327,7 +799,8 @@ pub(crate) fn run(command: AdmissionCommand, control: &Path) -> Result<Value> {
             }
             Change::Resume(request)
         }
-        _ => unreachable!(),
+        // Checkpoint, switch and recovery contact a host; `coordinate` runs them.
+        _ => return Err("unsupported admission command".into()),
     };
     let _gate = lock_existing(&control, true)?;
     let mut state = load(&control)?;

@@ -1,6 +1,7 @@
 //! A managed assignment has one native service owner. Launch transfers the
 //! request over a private pipe; only the detached child can claim dispatch.
 //! Reopening a reference can observe it, never recreate that authority.
+use super::service::ServiceLease;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, process::Stdio};
@@ -11,9 +12,54 @@ use tokio::{
     time::{Duration, Instant, sleep},
 };
 
+/// A recovered service, recorded apart from the original dispatch identity in
+/// the journal. The original owner has no such record.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServiceRecord {
+    /// Counts service owners after the original: the first recovery is 1.
+    pub generation: u64,
+    /// This service's own action sequence on the original client identity.
+    /// The journal's original dispatch sequence is never reused or changed.
+    pub client_seq: u64,
+    pub started_at: String,
+    pub plugin_baseline: PluginBaseline,
+}
+/// Whether the original owner recorded plugin content to compare against.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PluginBaseline {
+    Original,
+    Unrecorded,
+    NotRequired,
+}
+/// The last recovery attempt that held the service lease.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecoveryAttempt {
+    pub at: String,
+    pub outcome: RecoveryOutcome,
+}
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum RecoveryOutcome {
+    Restored,
+    /// No exact evidence of acceptance; the action stays uncertain and unserved.
+    Uncertain,
+    /// The accepted turn is not visible by its exact ID on the bound runtime.
+    TurnUnobserved,
+    UnrelatedActiveClient,
+    SkillBindingChanged,
+    PluginContentChanged,
+    SkillsUnavailable,
+    BindingUnavailable,
+    HostUnavailable,
+    SessionMismatch,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Health {
+pub(super) struct Health {
     pid: u32,
     connected: bool,
     skills: bool,
@@ -34,8 +80,75 @@ struct Health {
     last_changed_at: Option<String>,
     #[serde(default)]
     observed_turn_digest: Option<String>,
+    // The shared binding generation this process last connected through;
+    // absent for a store outside any shared runtime and in older files.
+    #[serde(default)]
+    pub(super) binding_generation: Option<u64>,
+    // The declared plugin content when the original owner began serving.
+    #[serde(default)]
+    plugin_sha256: Option<String>,
+    #[serde(default)]
+    service: Option<ServiceRecord>,
+    #[serde(default)]
+    recovery: Option<RecoveryAttempt>,
+    // Reads served by earlier processes for this action.
+    #[serde(skip)]
+    earlier_resource_reads: u64,
 }
 impl Health {
+    /// The saved health of an action that has had a managed owner.
+    pub(super) fn load(store: &Store, reference: &ActionRef) -> Result<Option<Self>> {
+        match fs::File::open(store.owner_path(reference, "json")) {
+            Ok(file) => serde_json::from_reader(file)
+                .map(Some)
+                .map_err(|_| "invalid owner status".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("owner status unavailable".into()),
+        }
+    }
+    pub(super) fn plugin_sha256(&self) -> Option<&str> {
+        self.plugin_sha256.as_deref()
+    }
+    /// The service generation and sequence a new recovery continues from.
+    pub(super) fn last_service(&self) -> Option<(u64, u64)> {
+        self.service
+            .as_ref()
+            .map(|service| (service.generation, service.client_seq))
+    }
+    /// This process now serves the action in place of an owner that is gone.
+    /// Counters continue; the dead process's live flags do not.
+    pub(super) fn begin_service(
+        &mut self,
+        service: ServiceRecord,
+        backend: &Ahp,
+        binding_generation: Option<u64>,
+    ) {
+        self.pid = std::process::id();
+        self.connected = backend.is_connected();
+        self.skills = backend.has_skills();
+        self.observed = false;
+        self.pending_approvals = None;
+        self.input_needed = None;
+        self.detail = None;
+        self.earlier_resource_reads = self.resource_reads;
+        self.binding_generation = binding_generation;
+        self.recovery = Some(RecoveryAttempt {
+            at: service.started_at.clone(),
+            outcome: RecoveryOutcome::Restored,
+        });
+        self.service = Some(service);
+    }
+    pub(super) fn note_service_sequence(&mut self, sequence: u64) {
+        if let Some(service) = &mut self.service {
+            service.client_seq = sequence;
+        }
+    }
+    pub(super) fn note_recovery(&mut self, outcome: RecoveryOutcome) {
+        self.recovery = Some(RecoveryAttempt {
+            at: chrono::Utc::now().to_rfc3339(),
+            outcome,
+        });
+    }
     fn observe_turn(&mut self, turn: &Value, at: String) -> Result<()> {
         let digest = turn_digest(turn)?;
         if self.observed_turn_digest.as_ref() != Some(&digest) {
@@ -46,12 +159,14 @@ impl Health {
         Ok(())
     }
     fn sample(&mut self, backend: &Ahp) {
-        self.resource_reads = backend.resource_reads;
-        self.last_resource_read_at = backend.last_resource_read.clone();
+        self.resource_reads = self.earlier_resource_reads + backend.resource_reads;
+        if backend.last_resource_read.is_some() || self.earlier_resource_reads == 0 {
+            self.last_resource_read_at = backend.last_resource_read.clone();
+        }
         self.pending_approvals = backend.pending_approvals;
         self.input_needed = backend.input_needed;
     }
-    fn save(&mut self, store: &Store, reference: &ActionRef) -> Result<()> {
+    pub(super) fn save(&mut self, store: &Store, reference: &ActionRef) -> Result<()> {
         self.updated_at = chrono::Utc::now().to_rfc3339();
         let path = store.owner_path(reference, "json");
         let parent = path.parent().ok_or("invalid owner status path")?;
@@ -64,7 +179,7 @@ impl Health {
             .map_err(|_| "cannot publish owner status")?;
         Ok(())
     }
-    fn disconnected(&mut self, detail: &str) {
+    pub(super) fn disconnected(&mut self, detail: &str) {
         self.connected = false;
         self.skills = false;
         self.observed = false;
@@ -138,12 +253,16 @@ fn rejected(store: &Store, owner: &Owner, health: &mut Health) -> Result<Value> 
     outcome(store, &owner.reference)
 }
 
-pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Value> {
-    let reference = ActionRef::new(req.original.id()?, req.key.clone());
-    let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
-    if recovered[&req.key]["status"] != "not-recorded" {
-        return Ok(recovered[&req.key].clone());
-    }
+/// Start this executable as a detached native process for one action and
+/// hand it a private request. An original owner and a recovery worker share
+/// these mechanics; the subcommand alone decides what the child is able to do.
+pub(super) async fn spawn_detached(
+    store: &Store,
+    root: &Path,
+    reference: &ActionRef,
+    subcommand: &str,
+    handoff: &[u8],
+) -> Result<tokio::process::Child> {
     let executable =
         std::env::current_exe().map_err(|_| "cannot locate native owner executable")?;
     let mut log_options = fs::OpenOptions::new();
@@ -154,11 +273,11 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
         log_options.mode(0o600);
     }
     let log = log_options
-        .open(store.owner_path(&reference, "log"))
+        .open(store.owner_path(reference, "log"))
         .map_err(|_| "cannot open owner log")?;
     let mut command = Command::new(executable);
     command
-        .args(["action", "owner"])
+        .args(["action", subcommand])
         .arg(root)
         .arg("-")
         .stdin(Stdio::piped())
@@ -182,11 +301,10 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
         .spawn()
         .map_err(|_| "cannot launch native assignment owner")?;
     let mut input = child.stdin.take().ok_or("owner handoff unavailable")?;
-    let bytes = serde_json::to_vec(&req).map_err(|_| "cannot encode owner handoff")?;
     // A partial handoff is not valid JSON. The child parses through EOF before
     // it can acquire a claim, including when the launch process disappears.
     input
-        .write_all(&bytes)
+        .write_all(handoff)
         .await
         .map_err(|_| "owner handoff interrupted; inspect the original action")?;
     input
@@ -194,6 +312,17 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
         .await
         .map_err(|_| "owner handoff interrupted; inspect the original action")?;
     drop(input);
+    Ok(child)
+}
+
+pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Value> {
+    let reference = ActionRef::new(req.original.id()?, req.key.clone());
+    let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
+    if recovered[&req.key]["status"] != "not-recorded" {
+        return Ok(recovered[&req.key].clone());
+    }
+    let bytes = serde_json::to_vec(&req).map_err(|_| "cannot encode owner handoff")?;
+    let mut child = spawn_detached(store, root, &reference, "owner", &bytes).await?;
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
@@ -256,14 +385,20 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
     let Some((owner, a)) = claimed else {
         return Ok(outcome);
     };
+    // Recorded so a later recovered service can show it serves the same
+    // declared plugin content. Unavailable content records no baseline.
+    health.plugin_sha256 = crate::assignment::migration::plugin_fingerprint(&a.route);
     health.save(store, &reference)?;
     if !owner.preflight_admission(store, |failure| {
         admission_failure(store, &owner, &mut health, failure)
     })? {
         return super::outcome(store, &reference);
     }
-    let mut backend = match Ahp::connect(&a, false).await {
-        Ok(backend) => backend,
+    let mut backend = match connect(store, &a, Role::Owner).await {
+        Ok((backend, resolved)) => {
+            health.binding_generation = resolved.generation;
+            backend
+        }
         Err(_) => {
             health.disconnected("Preflight failed before any remote mutation.");
             health.save(store, &reference)?;
@@ -310,117 +445,28 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
             }
         };
         owner.advance(store, Stage::Located { chat: chat.clone() })?;
-        let Some((sending, permit)) = begin(store, &owner, &mut health, Stage::Sending { chat: chat.clone() })? else {
+        let Some((sending, permit)) = begin(
+            store,
+            &owner,
+            &mut health,
+            Stage::Sending { chat: chat.clone() },
+        )?
+        else {
             return super::outcome(store, &reference);
         };
         // Once sending begins, a lost acknowledgement is uncertainty. Never
         // invoke start again, even if the transport reports an error.
         let _ = backend.start(&sending, &chat, permit).await;
-        let mut action = sending;
-        let mut retry_delay = Duration::from_secs(1);
-        let mut persistence_failed = false;
-        loop {
-            // After dispatch, local bookkeeping and evidence errors must not
-            // destroy the service on which the accepted remote work depends.
-            // Keep the immutable original identity in memory while retrying
-            // persistence; no branch can mint another send permit.
-            let journal_read = match store.lock_ref(&reference) {
-                Ok(locked) => {
-                    action = locked.record.actions[&reference.key].clone();
-                    true
-                }
-                Err(_) => false,
-            };
-            health.sample(&backend);
-            if action.terminal.is_some() {
-                health.disconnected("Exact terminal result retained.");
-                let _ = health.save(store, &reference);
-                return super::outcome(store, &reference);
-            }
-            if matches!(action.progress, Stage::Rejected { .. }) {
-                health.disconnected("Exact original rejection retained; no prompt was resent.");
-                let _ = health.save(store, &reference);
-                return super::outcome(store, &reference);
-            }
-            if matches!(action.progress, Stage::Accepted { .. }) {
-                // A delayed refusal cannot undo previously verified acceptance.
-                backend.rejected = false;
-            } else if backend.rejected {
-                match rejected(store, &owner, &mut health) {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(_) => {
-                        health.detail = Some("Exact rejection could not yet be retained.".into());
-                    }
-                }
-            }
-            if !backend.is_connected() {
-                health.disconnected("Connection lost; observing the original turn only.");
-                let _ = health.save(store, &reference);
-                sleep(retry_delay).await;
-                // This process retains its original client and skill service.
-                // An observer cannot restart it or acquire dispatch authority.
-                match backend.reconnect(&action).await {
-                    Ok(()) => retry_delay = Duration::from_secs(1),
-                    Err(error) => {
-                        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
-                        health.sample(&backend);
-                        health.connected = backend.is_connected();
-                        health.detail = Some(if error == "host message exceeds the 64 MiB receive limit" {
-                            "Original host message exceeds the 64 MiB receive limit; no prompt was resent."
-                        } else if health.connected {
-                            "Connected to the original host; observation could not be verified."
-                        } else {
-                            "Original host unavailable; no prompt was resent."
-                        }.into());
-                        let _ = health.save(store, &reference);
-                        continue;
-                    }
-                }
-            }
-            match backend.observe(&action, &chat).await {
-                Ok(turn) => {
-                    health.connected = backend.is_connected();
-                    health.skills = backend.has_skills();
-                    health.observed = turn.is_some();
-                    health.detail = backend.skill_readiness_detail().map(str::to_owned);
-                    if let Some(turn) = turn {
-                        match commit_evidence(store, &reference, &turn).and_then(|()| {
-                            health.observe_turn(&turn, chrono::Utc::now().to_rfc3339())
-                        }) {
-                            Ok(()) if matches!(turn["state"].as_str(), Some("complete" | "error" | "cancelled")) => continue,
-                            Ok(()) => (),
-                            Err(_) => {
-                                health.observed = false;
-                                health.detail = Some("Original turn evidence could not be verified or retained; the skill service remains available.".into());
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    health.connected = backend.is_connected();
-                    health.skills = health.connected && backend.has_skills();
-                    health.observed = false;
-                    health.detail = Some(if error == "host message exceeds the 64 MiB receive limit" {
-                        "Original host message exceeds the 64 MiB receive limit; no prompt was resent."
-                    } else {
-                        "Original turn observation is unavailable; no prompt was resent."
-                    }.into());
-                }
-            }
-            health.sample(&backend);
-            if !journal_read {
-                health.observed = false;
-                health.detail = Some("The action journal is temporarily unavailable; the original skill service continues.".into());
-            }
-            let failed = health.save(store, &reference).is_err();
-            if failed && !persistence_failed {
-                eprintln!("Owner status could not be saved; continuing the original skill service.");
-            }
-            persistence_failed = failed;
-            // A failed read/validation/persistence does not replace a healthy
-            // socket. Reverse resource requests remain serviced between polls.
-            let _ = backend.serve_until(Instant::now() + Duration::from_millis(250)).await;
-        }
+        serve(
+            store,
+            &reference,
+            &mut backend,
+            &mut health,
+            Authority::Dispatch(&owner),
+            sending,
+            &chat,
+        )
+        .await
     }
     .await;
     if run.is_err() {
@@ -435,6 +481,177 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
     }
     drop(lifetime);
     run
+}
+
+/// Which authority keeps an action's service running.
+pub(super) enum Authority<'a> {
+    /// The original owner, which may still learn its exact turn was refused.
+    Dispatch(&'a Owner),
+    /// A recovered service. It exists only for committed acceptance and may
+    /// republish the captured plugin; it can never create a session or send.
+    Service(&'a mut ServiceLease),
+}
+
+/// Serve the captured plugin and observe the exact turn until its terminal
+/// result, or the original refusal, is retained. The original owner and a
+/// recovered service both run this loop. Neither can mint a send permit here,
+/// so no failure inside it can dispatch the prompt again.
+pub(super) async fn serve(
+    store: &Store,
+    reference: &ActionRef,
+    backend: &mut Ahp,
+    health: &mut Health,
+    mut authority: Authority<'_>,
+    mut action: ActionRecord,
+    chat: &String,
+) -> Result<Value> {
+    let mut retry_delay = Duration::from_secs(1);
+    let mut persistence_failed = false;
+    loop {
+        // After dispatch, local bookkeeping and evidence errors must not
+        // destroy the service on which the accepted remote work depends.
+        // Keep the immutable original identity in memory while retrying
+        // persistence; no branch can mint another send permit.
+        let journal_read = match store.lock_ref(reference) {
+            Ok(locked) => {
+                action = locked.record.actions[&reference.key].clone();
+                true
+            }
+            Err(_) => false,
+        };
+        health.sample(backend);
+        if action.terminal.is_some() {
+            health.disconnected("Exact terminal result retained.");
+            let _ = health.save(store, reference);
+            return super::outcome(store, reference);
+        }
+        if matches!(action.progress, Stage::Rejected { .. }) {
+            health.disconnected("Exact original rejection retained; no prompt was resent.");
+            let _ = health.save(store, reference);
+            return super::outcome(store, reference);
+        }
+        if matches!(action.progress, Stage::Accepted { .. }) {
+            // A delayed refusal cannot undo previously verified acceptance.
+            backend.rejected = false;
+        } else if backend.rejected {
+            match &authority {
+                Authority::Dispatch(owner) => match rejected(store, owner, health) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(_) => {
+                        health.detail = Some("Exact rejection could not yet be retained.".into());
+                    }
+                },
+                // Recovery serves only committed acceptance. A refusal echo for
+                // unaccepted work means this lease should never have served.
+                Authority::Service(_) => {
+                    return Err("a service authority cannot record a refusal".into());
+                }
+            }
+        }
+        if !backend.is_connected() {
+            health.disconnected("Connection lost; observing the original turn only.");
+            let _ = health.save(store, reference);
+            sleep(retry_delay).await;
+            // This process retains its original client and skill service.
+            // An observer cannot restart it or acquire dispatch authority.
+            // The store's binding names the runtime to return to on every
+            // attempt, so a superseded instance is never retried in its place.
+            let resolved = binding::resolve(store.root(), &action.route);
+            let unbound = resolved.is_err();
+            let reconnected = match resolved {
+                Ok(resolved) => {
+                    health.binding_generation = resolved.generation;
+                    backend.reconnect(&action, resolved.transport).await
+                }
+                Err(error) => Err(error),
+            };
+            match reconnected {
+                Ok(()) => retry_delay = Duration::from_secs(1),
+                Err(error) => {
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                    health.sample(backend);
+                    health.connected = backend.is_connected();
+                    health.detail = Some(if unbound {
+                        "The store's runtime binding is unavailable; no captured instance was substituted and no prompt was resent."
+                    } else if error == "host message exceeds the 64 MiB receive limit" {
+                        "Original host message exceeds the 64 MiB receive limit; no prompt was resent."
+                    } else if health.connected {
+                        "Connected to the original host; observation could not be verified."
+                    } else {
+                        "Original host unavailable; no prompt was resent."
+                    }.into());
+                    let _ = health.save(store, reference);
+                    continue;
+                }
+            }
+            // The original owner never republishes its plugin. Restoring it
+            // is exactly what a service lease is for.
+            if let Authority::Service(lease) = &mut authority
+                && backend.needs_customizations()
+            {
+                if backend
+                    .restore_customizations(&action, lease)
+                    .await
+                    .is_err()
+                {
+                    health.detail = Some("Required skills could not be restored on the original session; exact-turn observation continues.".into());
+                }
+                health.note_service_sequence(lease.sequence());
+            }
+        }
+        match backend.observe(&action, chat).await {
+            Ok(turn) => {
+                health.connected = backend.is_connected();
+                health.skills = backend.has_skills();
+                health.observed = turn.is_some();
+                health.detail = backend.skill_readiness_detail().map(str::to_owned);
+                if let Some(turn) = turn {
+                    match commit_evidence(store, reference, &turn)
+                        .and_then(|()| health.observe_turn(&turn, chrono::Utc::now().to_rfc3339()))
+                    {
+                        Ok(())
+                            if matches!(
+                                turn["state"].as_str(),
+                                Some("complete" | "error" | "cancelled")
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Ok(()) => (),
+                        Err(_) => {
+                            health.observed = false;
+                            health.detail = Some("Original turn evidence could not be verified or retained; the skill service remains available.".into());
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                health.connected = backend.is_connected();
+                health.skills = health.connected && backend.has_skills();
+                health.observed = false;
+                health.detail = Some(if error == "host message exceeds the 64 MiB receive limit" {
+                    "Original host message exceeds the 64 MiB receive limit; no prompt was resent."
+                } else {
+                    "Original turn observation is unavailable; no prompt was resent."
+                }.into());
+            }
+        }
+        health.sample(backend);
+        if !journal_read {
+            health.observed = false;
+            health.detail = Some("The action journal is temporarily unavailable; the original skill service continues.".into());
+        }
+        let failed = health.save(store, reference).is_err();
+        if failed && !persistence_failed {
+            eprintln!("Owner status could not be saved; continuing the original skill service.");
+        }
+        persistence_failed = failed;
+        // A failed read/validation/persistence does not replace a healthy
+        // socket. Reverse resource requests remain serviced between polls.
+        let _ = backend
+            .serve_until(Instant::now() + Duration::from_millis(250))
+            .await;
+    }
 }
 
 pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
@@ -491,7 +708,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             })
     });
     let stale_detail = "Owner service is no longer running; the recorded assignment is unchanged.";
-    Ok(json!({
+    let mut status = json!({
         "submission":record.outcome(&reference.key),
         "owner":{
             // connected remains a compatibility alias for outer AHP transport
@@ -519,7 +736,28 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
             "inputNeeded":if terminal.is_some() { Some(false) } else { observed.and_then(|h|h.input_needed) },
         }
-    }))
+    });
+    // A recovered service, the last recovery attempt and the shared binding
+    // generation are reported beside the owner, never merged into the
+    // submission's original dispatch identity. Each key appears only when
+    // there is something to report, so earlier status shapes are unchanged.
+    if let Some(health) = &health {
+        if let Some(service) = &health.service {
+            status["owner"]["service"] = json!({"generation":service.generation,"startedAt":service.started_at,"pluginBaseline":service.plugin_baseline});
+        }
+        if let Some(recovery) = &health.recovery {
+            status["owner"]["recovery"] = json!(recovery);
+        }
+        if let Some(generation) = health.binding_generation {
+            status["owner"]["bindingGeneration"] = json!(generation);
+        }
+    }
+    // Saved identity evidence is validated against this exact action before
+    // it is shown. It identifies a turn; it is not a terminal result.
+    if let Some(mapping) = a.and_then(|a| evidence::load(store, reference, a).ok().flatten()) {
+        status["observation"]["acceptedTurn"] = mapping.summary();
+    }
+    Ok(status)
 }
 
 #[cfg(test)]

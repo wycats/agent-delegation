@@ -1,6 +1,6 @@
 //! The service owns durable state. Backends can mutate only with a permit that
 //! the service issues after committing the corresponding pre-send checkpoint.
-use super::{SendPermit, types::*};
+use super::{SendPermit, binding::Transport, service::ServiceLease, types::*};
 use crate::{
     LocalStream,
     assignment::{plugin::Plugin, profile::Config},
@@ -138,9 +138,36 @@ impl SetupDiagnostic {
     }
 }
 
+/// What a connection is for. The role decides which client identity is
+/// presented and whether the captured plugin is served.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Role {
+    /// The process that claimed dispatch, as the original client.
+    Owner,
+    /// Read-only: a fresh client identity that never serves or adopts.
+    Observer,
+    /// Serves the original client's plugin for accepted work. It holds no
+    /// send permit, so `create` and `start` are unreachable for it.
+    Service,
+}
+
+/// What the exact session says about who serves this action's plugin.
+pub(super) enum ServiceClaim {
+    /// No other client is active, and any entry of ours is the captured one.
+    Free,
+    /// Another client is the session's active client or serves this plugin.
+    Unrelated,
+    /// Our client's entry names a different plugin, revision or format.
+    Changed,
+}
+
 pub(super) struct Ahp {
     socket: Option<WebSocketStream<LocalStream>>,
     connected: bool,
+    role: Role,
+    // Where the editor is. Chosen by the store's binding, never by `config`.
+    transport: Transport,
+    saved_accepted_turn: bool,
     config: Config,
     route: Value,
     sequence: u64,
@@ -219,8 +246,9 @@ impl Ahp {
         }
         Ok(())
     }
-    async fn socket(config: &Config) -> Result<WebSocketStream<LocalStream>> {
-        let t = &config.target;
+    /// Connect to exactly the named instance. A missing or ambiguous instance
+    /// is an error; no other editor is discovered in its place.
+    pub(super) async fn socket(t: &Transport) -> Result<WebSocketStream<LocalStream>> {
         let mut command = code_agent(
             t.cli.to_str().ok_or("invalid editor CLI path")?,
             &["endpoints"],
@@ -253,28 +281,30 @@ impl Ahp {
             .map_err(|_| "editor connection timed out")?
             .map_err(str::to_owned)
     }
-    pub async fn connect(action: &ActionRecord, observer: bool) -> Result<Self> {
+    /// `transport` comes from the store's binding resolver. The route supplies
+    /// only what the work is; its own editor fields are not consulted here.
+    pub async fn connect(action: &ActionRecord, role: Role, transport: Transport) -> Result<Self> {
         Self::validate_managed_route(&action.route).map_err(|rejection| rejection.reason)?;
         let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
-        let plugin = if observer {
-            None
-        } else {
-            config
+        let plugin = match role {
+            Role::Observer => None,
+            Role::Owner | Role::Service => config
                 .target
                 .plugin_root
                 .as_ref()
                 .map(|path| Plugin::open(path).map_err(str::to_owned))
-                .transpose()?
+                .transpose()?,
         };
-        let socket = Self::socket(&config).await?;
-        let client_id = if observer {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            action.client_id.clone()
+        let client_id = match role {
+            Role::Observer => uuid::Uuid::new_v4().to_string(),
+            Role::Owner | Role::Service => action.client_id.clone(),
         };
         let mut ahp = Self {
-            socket: Some(socket),
-            connected: true,
+            socket: None,
+            connected: false,
+            role,
+            transport,
+            saved_accepted_turn: false,
             config,
             route: action.route.clone(),
             sequence: 0,
@@ -292,14 +322,32 @@ impl Ahp {
             rpc_failure: None,
             setup_failure: None,
         };
-        ahp.initialize().await?;
-        if !observer {
-            let root = ahp.snapshot("ahp-root://").await?;
-            ahp.config
-                .verify_model(&root, ahp.config.target.provider.as_deref().unwrap())
-                .map_err(str::to_owned)?;
+        match role {
+            Role::Owner => {
+                ahp.open().await?;
+                ahp.initialize().await?;
+                let root = ahp.snapshot("ahp-root://").await?;
+                ahp.config
+                    .verify_model(&root, ahp.config.target.provider.as_deref().unwrap())
+                    .map_err(str::to_owned)?;
+            }
+            Role::Observer => {
+                ahp.open().await?;
+                ahp.initialize().await?;
+            }
+            // A service resumes the original client on its recorded session,
+            // exactly as that client's own reconnect would.
+            Role::Service => {
+                let transport = ahp.transport.clone();
+                ahp.reconnect(action, transport).await?;
+            }
         }
         Ok(ahp)
+    }
+    async fn open(&mut self) -> Result<()> {
+        self.socket = Some(Self::socket(&self.transport).await?);
+        self.connected = true;
+        Ok(())
     }
     async fn initialize(&mut self) -> Result<()> {
         let init=self.rpc("initialize",json!({"channel":"ahp-root://","clientId":self.client_id,"protocolVersions":["1.1.0"],"initialSubscriptions":[]})).await?;
@@ -307,14 +355,21 @@ impl Ahp {
             return Err("actions require AHP 1.1.0".into());
         }
         self.server_seq = init["serverSeq"].as_u64().unwrap_or(0);
+        // The accepted-turn lookup is advertised separately from saved-chat
+        // reads, as the literal number 1. Neither capability implies the other.
+        let meta = &init["_meta"];
+        self.saved_accepted_turn = meta["vscode.readSavedChat"] == true
+            && meta["vscode.readSavedChat.acceptedTurn"].as_u64() == Some(1);
         Ok(())
     }
-    pub async fn reconnect(&mut self, action: &ActionRecord) -> Result<()> {
+    /// Return to the runtime the store's binding names now. The caller resolves
+    /// `transport` again for every attempt, so a superseded instance is not kept.
+    pub async fn reconnect(&mut self, action: &ActionRecord, transport: Transport) -> Result<()> {
         self.skills_ready = false;
         self.connected = false;
         drop(self.socket.take());
-        self.socket = Some(Self::socket(&self.config).await?);
-        self.connected = true;
+        self.transport = transport;
+        self.open().await?;
         let reply = self.rpc_envelope("reconnect", json!({"channel":"ahp-root://","clientId":self.client_id,"lastSeenServerSeq":self.server_seq,"subscriptions":[action.session,action.progress.chat()]})).await?;
         if reply["error"]["code"] == -32008 {
             self.initialize().await?;
@@ -346,6 +401,10 @@ impl Ahp {
     }
     pub fn has_skills(&self) -> bool {
         self.plugin.is_some() && self.skills_ready
+    }
+    /// A plugin is captured for this action but the session has not loaded it.
+    pub fn needs_customizations(&self) -> bool {
+        self.plugin.is_some() && !self.skills_ready
     }
     fn nonce(&self) -> String {
         crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &self.client_id)
@@ -602,6 +661,116 @@ impl Ahp {
         }
         Ok(reply["snapshot"]["state"].clone())
     }
+    /// The recorded session as this connection sees it, only while it is still
+    /// the conversation the action captured: same workspace, provider and chat.
+    async fn recorded_session(&mut self, a: &ActionRecord, chat: &str) -> Result<Value> {
+        let session = self.snapshot(&a.session).await?;
+        self.skills_ready = self.skills_loaded(&session);
+        self.config
+            .verify_workspace(&session["workingDirectories"])
+            .map_err(str::to_owned)?;
+        if session["provider"] != self.config.target.provider.as_deref().unwrap()
+            || (session["defaultChat"] != chat
+                && !session["chats"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|v| v["resource"] == chat)))
+        {
+            return Err("recorded conversation binding differs".into());
+        }
+        Ok(session)
+    }
+    /// One chat's saved state as a fresh observer reads it, after checking it
+    /// is still the conversation `action` captured. Each read is verified
+    /// against its own action, so one observer can read a whole checkpoint.
+    pub async fn history(&mut self, action: &ActionRecord, chat: &str) -> Result<Value> {
+        let config = Config::from_route(action.route.clone()).map_err(str::to_owned)?;
+        let session = self.snapshot(&action.session).await?;
+        config
+            .verify_session(&session, chat, config.target.provider.as_deref())
+            .map_err(str::to_owned)?;
+        self.snapshot(chat).await
+    }
+    /// Whether the exact session can take this action's plugin service back.
+    /// Asked with a fresh identity, before the original client is presented.
+    pub async fn service_claim(&mut self, a: &ActionRecord, chat: &str) -> Result<ServiceClaim> {
+        let session = self.recorded_session(a, chat).await?;
+        if session["activeClient"]["clientId"]
+            .as_str()
+            .is_some_and(|id| id != a.client_id.as_str())
+        {
+            return Ok(ServiceClaim::Unrelated);
+        }
+        let Some(root) = &self.config.target.plugin_root else {
+            return Ok(ServiceClaim::Free);
+        };
+        let uri = Plugin::open(root).map_err(str::to_owned)?.uri;
+        let nonce =
+            crate::assignment::plugin::nonce(self.config.plugin_revision.as_deref(), &a.client_id);
+        for item in session["customizations"].as_array().into_iter().flatten() {
+            let ours = item["clientId"] == a.client_id;
+            if !ours && (item["id"] == uri || item["uri"] == uri) {
+                return Ok(ServiceClaim::Unrelated);
+            }
+            if ours
+                && item["type"] == "plugin"
+                && (item["id"] != uri || item["uri"] != uri || item["nonce"] != nonce)
+            {
+                return Ok(ServiceClaim::Changed);
+            }
+        }
+        Ok(ServiceClaim::Free)
+    }
+    /// Republish the original client's captured plugin on its exact session
+    /// through the host's active-client action, then wait for the required
+    /// skills. This needs the service lease. It creates no session and starts
+    /// no turn, and its sequence belongs to the service, not the journal.
+    pub async fn restore_customizations(
+        &mut self,
+        a: &ActionRecord,
+        lease: &mut ServiceLease,
+    ) -> Result<()> {
+        if self.role != Role::Service || self.plugin.is_none() {
+            return Err("only a plugin service can restore customizations".into());
+        }
+        let sequence = lease.next_sequence(a)?;
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "dispatchAction",
+            "params": {
+                "channel": a.session,
+                "clientSeq": sequence,
+                "action": {
+                    "type": "session/activeClientSet",
+                    "activeClient": {
+                        "clientId": self.client_id,
+                        "displayName": "agent-delegation action service",
+                        "tools": [],
+                        "customizations": self.customizations()
+                    }
+                }
+            }
+        }))
+        .await?;
+        self.wait_skills(&a.session).await
+    }
+    /// The host's separate, capability-gated answer about one accepted turn.
+    /// `None` means the host does not advertise version 1 of that lookup; the
+    /// answer is never inferred from an ordinary saved-chat read.
+    pub async fn saved_accepted_turn(
+        &mut self,
+        a: &ActionRecord,
+        chat: &str,
+    ) -> Result<Option<Value>> {
+        if !self.saved_accepted_turn {
+            return Ok(None);
+        }
+        self.rpc(
+            "vscode/readSavedChat",
+            json!({"session":a.session,"chat":chat,"acceptedTurnId":a.turn_id}),
+        )
+        .await
+        .map(Some)
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -620,6 +789,13 @@ mod tests {
         let ahp = Ahp {
             socket: Some(left),
             connected: true,
+            role: if with_plugin {
+                Role::Owner
+            } else {
+                Role::Observer
+            },
+            transport: Transport::captured(&route).unwrap(),
+            saved_accepted_turn: false,
             config: Config::from_route(route.clone()).unwrap(),
             route,
             sequence: 0,
@@ -1009,19 +1185,7 @@ impl AssignmentBackend for Ahp {
         result
     }
     async fn observe(&mut self, a: &ActionRecord, chat: &String) -> Result<Option<Value>> {
-        let session = self.snapshot(&a.session).await?;
-        self.skills_ready = self.skills_loaded(&session);
-        self.config
-            .verify_workspace(&session["workingDirectories"])
-            .map_err(str::to_owned)?;
-        if session["provider"] != self.config.target.provider.as_deref().unwrap()
-            || (session["defaultChat"] != *chat
-                && !session["chats"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().any(|v| v["resource"] == *chat)))
-        {
-            return Err("recorded conversation binding differs".into());
-        }
+        let session = self.recorded_session(a, chat).await?;
         let requests = session["inputNeeded"].as_array();
         self.pending_approvals = Some(
             requests

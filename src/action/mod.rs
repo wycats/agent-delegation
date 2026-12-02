@@ -1,16 +1,27 @@
 //! Durable, single-owner actions. The journal grants one dispatch claim; taking
 //! its storage lock later never grants another. Recovery only reads evidence.
+//!
+//! Three things with different lifetimes are kept apart here. Accepted work is
+//! durable: its journal, references and retained results are never rewritten.
+//! Service ownership is replaceable: the process serving an action's plugin can
+//! die and be explicitly recovered without any dispatch authority. A connection
+//! to the editor runtime is replaceable too: an enrolled store resolves it
+//! through one shared binding instead of each action's captured instance.
 pub(crate) mod admission;
 mod backend;
+mod binding;
+mod checkpoint;
+mod evidence;
 mod migration;
 mod runtime;
+mod service;
 mod settlement;
 pub(crate) use migration::{MigrationGuard, migration_guard};
 mod store;
 mod types;
 
-use crate::invocation::ActionCommand;
-use backend::{Ahp, AssignmentBackend};
+use crate::invocation::{ActionCommand, AdmissionCommand};
+use backend::{Ahp, AssignmentBackend, Role};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -220,6 +231,28 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .map_err(|_| "invalid action request".into())
 }
 
+/// The coordinator's surface over one control directory. Operations that
+/// contact a host or wait for a worker run here; the rest are local.
+pub(crate) async fn coordinate(command: AdmissionCommand, control: &Path) -> Result<Value> {
+    match command {
+        AdmissionCommand::Checkpoint(request) => checkpoint::capture(control, &request).await,
+        AdmissionCommand::Switch(request) => checkpoint::switch(control, &request).await,
+        AdmissionCommand::Recover(request) => service::recover(control, &request).await,
+        local => admission::run(local, control),
+    }
+}
+
+/// Every connection for an action asks its store which runtime serves it.
+async fn connect(
+    store: &Store,
+    action: &ActionRecord,
+    role: Role,
+) -> Result<(Ahp, binding::Resolved)> {
+    let resolved = binding::resolve(store.root(), &action.route)?;
+    let backend = Ahp::connect(action, role, resolved.transport.clone()).await?;
+    Ok((backend, resolved))
+}
+
 pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> Result<Value> {
     let store = Store::new(root);
     match command {
@@ -241,6 +274,14 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
             let req: Start =
                 serde_json::from_reader(std::io::stdin()).map_err(|_| "invalid owner handoff")?;
             runtime::own(&store, req).await
+        }
+        ActionCommand::Service => {
+            if request != Path::new("-") {
+                return Err("service request must arrive on private stdin".into());
+            }
+            let req: service::Handoff =
+                serde_json::from_reader(std::io::stdin()).map_err(|_| "invalid service handoff")?;
+            service::serve_recovered(&store, &req.action).await
         }
         ActionCommand::Status => {
             let req: Reconcile = read(request)?;
@@ -335,9 +376,17 @@ fn claim_with_runtime(
         }
         return Ok((locked.record.outcome(&req.key), None));
     }
+    // A damaged registration is unavailable storage, not a property of this
+    // request: it fails the call without occupying the action's address.
+    let shared = admission::shared_runtime(store.root())?;
     // Read the mutable config only for an unclaimed key. It is never a recovery
     // dependency, and route validation precedes even a session-creation effect.
-    let (route, route_digest) = match resolve_route(req.config.as_deref(), managed, store.root()) {
+    let (route, route_digest) = match resolve_route(
+        req.config.as_deref(),
+        managed,
+        store.root(),
+        shared.as_ref(),
+    ) {
         Ok(resolved) => resolved,
         Err(rejection) => {
             locked.record.rejections.insert(
@@ -379,6 +428,7 @@ fn resolve_route(
     path: Option<&Path>,
     managed: bool,
     store: &Path,
+    shared: Option<&admission::SharedRuntime>,
 ) -> std::result::Result<(Value, String), RouteRejection> {
     let path = path.ok_or_else(|| RouteRejection::invalid("target route is not configured"))?;
     if !path.is_absolute() {
@@ -386,8 +436,29 @@ fn resolve_route(
             "action config must be an absolute path",
         ));
     }
-    let route =
+    let mut route =
         crate::assignment::migration::fresh_route(path, store).map_err(RouteRejection::invalid)?;
+    // A route may say `"runtime":"shared"` instead of naming a CLI, profile
+    // and instance. Either way an enrolled store captures the committed
+    // binding, so a stale per-chat instance in a route file is never used.
+    let declared = match route.get("runtime") {
+        None => false,
+        Some(value) if *value == "shared" => true,
+        Some(_) => {
+            return Err(RouteRejection::invalid(
+                "action route runtime must be \"shared\" when present",
+            ));
+        }
+    };
+    match (shared, route.as_object_mut()) {
+        (Some(shared), Some(fields)) => shared.transport.name_in(fields),
+        (None, _) if declared => {
+            return Err(RouteRejection::invalid(
+                "action route requires a store enrolled in the shared runtime",
+            ));
+        }
+        _ => {}
+    }
     if managed {
         Ahp::validate_managed_route(&route)?;
     } else {
@@ -409,8 +480,8 @@ async fn start(store: &Store, req: Start) -> Result<Value> {
     if !owner.preflight_admission(store, |_| Ok(()))? {
         return self::outcome(store, &owner.reference);
     }
-    let mut backend = match Ahp::connect(&a, false).await {
-        Ok(backend) => backend,
+    let mut backend = match connect(store, &a, Role::Owner).await {
+        Ok((backend, _)) => backend,
         Err(_) => {
             // Only the original owner can close this claim before any mutation.
             // A later process finding Claimed must leave it uncertain.
@@ -540,17 +611,63 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
     let Some(chat) = a.progress.chat().map(str::to_owned) else {
         return outcome(store, reference);
     };
-    if let Ok(mut backend) = Ahp::connect(&a, true).await {
-        if let Ok(Some(turn)) = backend.observe(&a, &chat).await {
-            // Bad/absent/newly unreachable evidence cannot regress acceptance.
-            if commit_evidence(store, reference, &turn).is_err()
-                && !matches!(a.progress, Stage::Accepted { .. })
-            {
-                return Ok(uncertain(reference));
+    let mut observed = None;
+    if let Ok((mut backend, resolved)) = connect(store, &a, Role::Observer).await {
+        let accepted_turn = match backend.observe(&a, &chat).await {
+            Ok(Some(turn)) => {
+                // Bad/absent/newly unreachable evidence cannot regress acceptance.
+                if commit_evidence(store, reference, &turn).is_err()
+                    && !matches!(a.progress, Stage::Accepted { .. })
+                {
+                    return Ok(uncertain(reference));
+                }
+                Some("direct")
             }
+            // The exact ID is absent from this view of the chat. Only the
+            // host's own accepted-turn mapping may say which saved turn it is.
+            Ok(None) => {
+                evidence::lookup(store, reference, &a, &chat, &mut backend, &resolved).await
+            }
+            Err(_) => None,
+        };
+        // Report provenance only where it adds something: an enrolled store's
+        // generation, or an answer from the saved accepted-turn lookup.
+        // A legacy store on a host without the lookup reports exactly as before.
+        if resolved.generation.is_some()
+            || accepted_turn.is_some_and(|kind| !matches!(kind, "direct" | "unsupported"))
+        {
+            observed = Some(json!({
+                "binding": match resolved.generation {
+                    Some(generation) => json!({"shared":true,"generation":generation}),
+                    None => json!({"shared":false}),
+                },
+                "acceptedTurn": accepted_turn,
+            }));
         }
     }
-    outcome(store, reference)
+    let mut outcome = outcome(store, reference)?;
+    if let Some(observed) = observed {
+        outcome["observed"] = observed;
+    }
+    Ok(outcome)
+}
+/// A validated saved mapping is exact evidence that the host accepted this
+/// turn. It moves a send intent to acceptance and nothing else: it retains no
+/// result and leaves the recorded turn identity as captured.
+fn commit_mapped_acceptance(store: &Store, reference: &ActionRef) -> Result<()> {
+    let mut locked = store.lock_ref(reference)?;
+    let a = locked
+        .record
+        .actions
+        .get_mut(&reference.key)
+        .ok_or("rejected action cannot receive turn evidence")?;
+    let chat = match &a.progress {
+        Stage::Accepted { .. } => return Ok(()),
+        Stage::Sending { chat } => chat.clone(),
+        _ => return Err("turn evidence precedes committed send intent".into()),
+    };
+    a.progress = Stage::Accepted { chat };
+    locked.save()
 }
 fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
     let locked = store.lock_manifest_ref(reference)?;
@@ -562,8 +679,17 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
         };
         return Ok(json!({"status":"unknown","reason":reason}));
     };
+    // The original direct terminal result is authoritative whenever it exists.
     let Some(turn) = &a.terminal else {
-        return Ok(json!({"status":"unknown","reason":"No retained terminal result."}));
+        // A retained mapping identifies the accepted turn in saved history. It
+        // is validated before use and, by itself, is never a terminal result.
+        let reason = match evidence::load(store, reference, a) {
+            Ok(Some(_)) => {
+                "The accepted turn is identified in saved history, but no qualified terminal evidence is retained."
+            }
+            _ => "No retained terminal result.",
+        };
+        return Ok(json!({"status":"unknown","reason":reason}));
     };
     verify_evidence(a, turn)?;
     Ok(
@@ -571,5 +697,8 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
     )
 }
 
+#[cfg(test)]
+#[path = "shared_tests.rs"]
+mod shared_tests;
 #[cfg(test)]
 mod tests;

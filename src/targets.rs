@@ -106,9 +106,13 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
                 "configure" => AdmissionCommand::Configure(request.into()),
                 "pause" => AdmissionCommand::Pause(request.into()),
                 "resume" => AdmissionCommand::Resume(request.into()),
+                "enroll" => AdmissionCommand::Enroll(request.into()),
+                "checkpoint" => AdmissionCommand::Checkpoint(request.into()),
+                "switch" => AdmissionCommand::Switch(request.into()),
+                "recover" => AdmissionCommand::Recover(request.into()),
                 _ => return Err("unknown admission command".into()),
             }, control),
-            _ => return Err("use ahp admission status <control>; configure|pause|resume <control> <request.json>".into()),
+            _ => return Err("use ahp admission status <control>; configure|pause|resume|enroll|checkpoint|switch|recover <control> <request.json>".into()),
         };
         return Ok(Invocation::Admission {
             command,
@@ -316,6 +320,7 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
                 "start" => ActionCommand::Start,
                 "launch" => ActionCommand::Launch,
                 "owner" => ActionCommand::Owner,
+                "service" => ActionCommand::Service,
                 "status" => ActionCommand::Status,
                 "recover" => ActionCommand::Recover,
                 "reconcile" => ActionCommand::Reconcile,
@@ -429,6 +434,13 @@ mod tests {
             ),
             ("pause", AdmissionCommand::Pause("request.json".into())),
             ("resume", AdmissionCommand::Resume("request.json".into())),
+            ("enroll", AdmissionCommand::Enroll("request.json".into())),
+            (
+                "checkpoint",
+                AdmissionCommand::Checkpoint("request.json".into()),
+            ),
+            ("switch", AdmissionCommand::Switch("request.json".into())),
+            ("recover", AdmissionCommand::Recover("request.json".into())),
         ] {
             assert_eq!(
                 direct(&argv(&[

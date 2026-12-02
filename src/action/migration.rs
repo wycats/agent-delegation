@@ -5,12 +5,66 @@ pub(crate) struct MigrationGuard {
     _locks: Vec<crate::lease::FileLease>,
     pub inventory: Value,
     pub blockers: Vec<Value>,
+    /// The same population as `inventory`, with each recorded action available
+    /// to coordinator operations that need its route, chat or stage.
+    pub(super) members: Vec<Member>,
+}
+/// One declared action address in a guarded store.
+pub(super) struct Member {
+    pub store: PathBuf,
+    pub reference: ActionRef,
+    /// Absent while the address is unclaimed or holds a route rejection.
+    pub action: Option<ActionRecord>,
+    pub owner_running: bool,
+    /// A retained result, or a refusal that permanently closed the address.
+    pub terminal: bool,
+    /// Unresolved, but excluded by its exact reviewed record.
+    pub retained: bool,
+}
+
+/// Retained actions name their store by its registered, canonical path.
+pub(super) fn canonical_retained(retained: &mut [Value]) -> Result<()> {
+    for entry in retained {
+        let root = std::fs::canonicalize(
+            entry["store"]
+                .as_str()
+                .ok_or("retained action needs a store")?,
+        )
+        .map_err(|_| "retained action store unavailable")?;
+        entry["store"] = json!(root);
+    }
+    Ok(())
+}
+
+/// Digest of every journal file in these stores. Callers hold the guard, so a
+/// difference between two reads means a journal was rewritten underneath it.
+pub(super) fn record_digests(
+    roots: &[PathBuf],
+) -> Result<std::collections::BTreeMap<PathBuf, String>> {
+    let mut digests = std::collections::BTreeMap::new();
+    for root in roots {
+        for entry in std::fs::read_dir(root).map_err(|_| "cannot inspect action store")? {
+            let path = entry.map_err(|_| "cannot inspect action store")?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let record = path.join("record.json");
+            let bytes = std::fs::read(&record).map_err(|_| "action journal unavailable")?;
+            digests.insert(record, hash(&bytes));
+        }
+    }
+    Ok(digests)
 }
 
 pub(crate) fn migration_guard(roots: &[PathBuf], retained: &[Value]) -> Result<MigrationGuard> {
     let mut locks = Vec::new();
     let mut inventory = Vec::new();
     let mut blockers = Vec::new();
+    let mut members = Vec::new();
     let mut acknowledged = BTreeSet::new();
     for root in roots {
         for name in [".migration.lock", ".prepare.lock"] {
@@ -74,6 +128,14 @@ pub(crate) fn migration_guard(roots: &[PathBuf], retained: &[Value]) -> Result<M
                         blockers.push(json!({"store":root,"recordSha256":record_hash,"reason":"pending-owner-running","action":reference}));
                     }
                     actions.push(json!({"action":reference,"submission":record.outcome(key)["status"],"terminal":record.rejections.contains_key(key),"ownerRunning":owner_running,"retainedHistorical":false}));
+                    members.push(Member {
+                        store: root.clone(),
+                        reference,
+                        action: None,
+                        owner_running,
+                        terminal: record.rejections.contains_key(key),
+                        retained: false,
+                    });
                     continue;
                 };
                 let terminal = action.terminal.is_some()
@@ -103,6 +165,14 @@ pub(crate) fn migration_guard(roots: &[PathBuf], retained: &[Value]) -> Result<M
                     blockers.push(json!({"store":root,"recordSha256":record_hash,"reason":if owner_running {"owner-running"}else{"unresolved-action-needs-review"},"action":reference}));
                 }
                 actions.push(summary);
+                members.push(Member {
+                    store: root.clone(),
+                    reference,
+                    action: Some(action.clone()),
+                    owner_running,
+                    terminal,
+                    retained: retained_historical,
+                });
             }
             inventory.push(json!({"store":root,"operation":operation,"recordSha256":record_hash,"actions":actions}));
         }
@@ -114,6 +184,7 @@ pub(crate) fn migration_guard(roots: &[PathBuf], retained: &[Value]) -> Result<M
         _locks: locks,
         inventory: json!(inventory),
         blockers,
+        members,
     })
 }
 

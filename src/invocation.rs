@@ -45,6 +45,14 @@ pub enum AdmissionCommand {
     Status,
     Pause(PathBuf),
     Resume(PathBuf),
+    /// Add populated or new stores to a shared runtime without rewriting them.
+    Enroll(PathBuf),
+    /// Capture the current drained population and its saved histories.
+    Checkpoint(PathBuf),
+    /// Compare-and-swap every enrolled store to a verified endpoint.
+    Switch(PathBuf),
+    /// Restore service ownership for accepted work whose owner is gone.
+    Recover(PathBuf),
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,6 +72,8 @@ pub enum ActionCommand {
     Start,
     Launch,
     Owner,
+    /// The detached worker behind coordinator service recovery.
+    Service,
     Status,
     Recover,
     Reconcile,

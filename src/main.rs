@@ -22,7 +22,7 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-const USAGE: &str = "agent-delegation ahp admission configure|pause|resume <control> <request.json>\nagent-delegation ahp admission status <control>\nagent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|reconnect|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>\nagent-delegation ahp new-receipt <config> <prior-receipt> <new-receipt>\nagent-delegation ahp result <receipt>\nagent-delegation ahp migration capture <request.json> <snapshot.json>\nagent-delegation ahp migration plan <request.json> <plan-directory>\nagent-delegation ahp migration verify|apply|status|rollback <plan-directory>\nagent-delegation ahp migration reconnect <plan-directory> <expected-instance>";
+const USAGE: &str = "agent-delegation ahp admission configure|pause|resume <control> <request.json>\nagent-delegation ahp admission enroll|checkpoint|switch|recover <control> <request.json>\nagent-delegation ahp admission status <control>\nagent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|reconnect|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>\nagent-delegation ahp new-receipt <config> <prior-receipt> <new-receipt>\nagent-delegation ahp result <receipt>\nagent-delegation ahp migration capture <request.json> <snapshot.json>\nagent-delegation ahp migration plan <request.json> <plan-directory>\nagent-delegation ahp migration verify|apply|status|rollback <plan-directory>\nagent-delegation ahp migration reconnect <plan-directory> <expected-instance>";
 
 fn matches_ack(value: &Value, chat: &str, id: &str, client_seq: i64) -> bool {
     value["action"]["id"] == id
@@ -476,7 +476,7 @@ async fn main() {
     };
     match call {
         Invocation::Admission { command, control } => {
-            match action::admission::run(command, &control) {
+            match action::coordinate(command, &control).await {
                 Ok(value) => println!("{value}"),
                 Err(error) => assignment_error(&error),
             }

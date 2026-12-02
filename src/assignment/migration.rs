@@ -814,23 +814,55 @@ async fn check_pair(pair: &Pair, candidate: &Candidate, instance: &str) -> Resul
             return Err("candidate chat reports different model or reasoning");
         }
     }
+    let SavedHistory {
+        active,
+        queued,
+        sha256: history_hash,
+        fields: history_fields,
+        turns,
+    } = saved_history(&chat)?;
+    let unresolved = receipt["attempt"].is_object() && !super::settled(&receipt["attempt"]);
+    let ready = !active
+        && queued.is_none_or(|n| n == 0)
+        && (queued.is_some() || pair.input.acknowledge_unknown_queue)
+        && (!unresolved || pair.input.retain_unresolved);
+    Ok(
+        json!({"config":pair.input.config,"receipt":pair.input.receipt,"provider":provider,"session":receipt["session"],"chat":receipt["chat"],"model":config.target.model.selection(),"sessionPolicy":session_policy,"active":active,"queuedMessages":queued,"queueUnknownAcknowledged":pair.input.acknowledge_unknown_queue,"receiptOutcome":receipt["attempt"]["outcome"],"retainedUnresolved":unresolved && pair.input.retain_unresolved,"skills":"configured-content-available","skillLoadsVerified":false,"historySha256":history_hash,"historyFieldsSha256":history_fields,"historyTurnCount":turns,"ready":ready}),
+    )
+}
+
+/// Exact saved-history evidence for one chat state.
+pub(crate) struct SavedHistory {
+    pub active: bool,
+    /// `None` when the host reports no queue at all, which is not "empty".
+    pub queued: Option<usize>,
+    pub sha256: String,
+    pub fields: BTreeMap<String, String>,
+    pub turns: usize,
+}
+
+/// The `sha256-full-turns-json-v1` history evidence shared by cohort migration
+/// and shared-runtime checkpoints: one digest of the full ordered turn JSON,
+/// and one per field so a difference can be located without printing chat
+/// contents. Nothing is normalized; a differing ID or state is a difference.
+pub(crate) fn saved_history(chat: &Value) -> Result<SavedHistory> {
     let active = !chat["activeTurn"].is_null();
     let turns = chat["turns"]
         .as_array()
         .ok_or("candidate chat history is unavailable")?;
-    let history_hash = hash(&serde_json::to_vec(turns).map_err(|_| "invalid chat history")?);
-    let fields = turns
+    let sha256 = hash(&serde_json::to_vec(turns).map_err(|_| "invalid chat history")?);
+    let names = turns
         .iter()
         .filter_map(Value::as_object)
         .flat_map(|t| t.keys().cloned())
         .collect::<BTreeSet<_>>();
-    let mut history_fields = BTreeMap::new();
-    for field in fields {
+    let mut fields = BTreeMap::new();
+    for field in names {
         let values = turns
             .iter()
             .map(|turn| json!({"present":turn.get(&field).is_some(),"value":turn.get(&field)}))
             .collect::<Vec<_>>();
-        history_fields.insert(
+        fields.insert(
             field,
             hash(&serde_json::to_vec(&values).map_err(|_| "invalid history field")?),
         );
@@ -842,14 +874,22 @@ async fn check_pair(pair: &Pair, candidate: &Candidate, instance: &str) -> Resul
             return Err("invalid reported queue; only an array or missing/null queue is supported");
         }
     };
-    let unresolved = receipt["attempt"].is_object() && !super::settled(&receipt["attempt"]);
-    let ready = !active
-        && queued.is_none_or(|n| n == 0)
-        && (queued.is_some() || pair.input.acknowledge_unknown_queue)
-        && (!unresolved || pair.input.retain_unresolved);
-    Ok(
-        json!({"config":pair.input.config,"receipt":pair.input.receipt,"provider":provider,"session":receipt["session"],"chat":receipt["chat"],"model":config.target.model.selection(),"sessionPolicy":session_policy,"active":active,"queuedMessages":queued,"queueUnknownAcknowledged":pair.input.acknowledge_unknown_queue,"receiptOutcome":receipt["attempt"]["outcome"],"retainedUnresolved":unresolved && pair.input.retain_unresolved,"skills":"configured-content-available","skillLoadsVerified":false,"historySha256":history_hash,"historyFieldsSha256":history_fields,"historyTurnCount":turns.len(),"ready":ready}),
-    )
+    Ok(SavedHistory {
+        active,
+        queued,
+        sha256,
+        fields,
+        turns: turns.len(),
+    })
+}
+
+/// A digest of the declared plugin manifest and required skill files of a
+/// captured route: the content a migration qualification pins. `None` when
+/// the route declares no plugin or its declared content is unavailable.
+pub(crate) fn plugin_fingerprint(route: &Value) -> Option<String> {
+    let config = Config::from_route(route.clone()).ok()?;
+    let content = plugin_content(&config).ok()??;
+    Some(hash(&serde_json::to_vec(&content).ok()?))
 }
 
 fn source_binding(pair: &Pair) -> Result<Candidate> {

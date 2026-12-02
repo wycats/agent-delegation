@@ -109,6 +109,41 @@ impl Store {
             suffix
         ))
     }
+    /// Where separately versioned evidence about one action is kept. It sits
+    /// beside the journal and is never part of it.
+    pub fn evidence_path(&self, reference: &ActionRef) -> PathBuf {
+        self.root
+            .join(&reference.operation)
+            .join(format!("evidence-{}.json", hash(reference.key.as_bytes())))
+    }
+    /// Every declared action address in this store. Each journal is read under
+    /// its ordinary lock; nothing is claimed or changed.
+    pub fn references(&self) -> Result<Vec<ActionRef>> {
+        let mut operations = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(|_| "cannot inspect action store")? {
+            let name = entry
+                .map_err(|_| "cannot inspect action store")?
+                .file_name();
+            match name.to_str() {
+                Some(name) if name.starts_with('.') => {}
+                Some(name) => operations.push(name.to_owned()),
+                None => return Err("unexpected action-store entry".into()),
+            }
+        }
+        operations.sort();
+        let mut references = Vec::new();
+        for operation in operations {
+            let locked = self.lock_id(&operation)?;
+            references.extend(
+                locked
+                    .record
+                    .keys
+                    .iter()
+                    .map(|key| ActionRef::new(operation.clone(), key.clone())),
+            );
+        }
+        Ok(references)
+    }
     fn lock_id(&self, operation: &str) -> Result<Locked> {
         if operation.len() != 64
             || !operation
