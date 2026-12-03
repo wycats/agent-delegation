@@ -36,6 +36,12 @@ const SKILL: &str = "Prefer the narrowest change that keeps the promise.\n";
 /// One saved session as a host durably holds it.
 #[derive(Clone, Default)]
 struct Session {
+    provider: Option<String>,
+    chat_config: Option<Value>,
+    chat_provider: Option<Value>,
+    omit_replay_reasoning: bool,
+    input_state: Option<Value>,
+    clear_input_on_chat_subscribe: bool,
     /// Durable history may exist while the runtime has no cached session.
     uncached: bool,
     /// The client that created the session. It stays an active client
@@ -112,6 +118,8 @@ struct State {
     hold_continuations: bool,
     drop_consumption: bool,
     race_external_on_queue: bool,
+    without_accepted_turn_mapping: bool,
+    saved_queries: usize,
 }
 
 impl State {
@@ -136,6 +144,12 @@ impl State {
             let mut turn = turn.clone();
             if let Some(replay) = &session.replay_id {
                 turn["id"] = json!(replay);
+                if session.omit_replay_reasoning {
+                    turn["message"]["model"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("config");
+                }
             }
             turns.push(turn);
         }
@@ -171,18 +185,27 @@ impl State {
             let customizations = session.plugin.iter().map(|plugin| {
                 json!({"type":"plugin","id":plugin["uri"],"uri":plugin["uri"],"clientId":plugin["clientId"],"nonce":plugin["nonce"],"load":{"kind":if plugin["loaded"] == true {"loaded"} else {"loading"}},"children":[{"type":"skill","name":"rule"}]})
             }).collect::<Vec<_>>();
-            return Some(
-                json!({"resource":channel,"provider":PROVIDER,"status":status,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat,"status":status}],"activeClients":active,"customizations":customizations,"inputNeeded":[]}),
-            );
+            let mut snapshot = json!({"resource":channel,"provider":session.provider.as_deref().unwrap_or(PROVIDER),"status":status,"config":{"values":session.config},"workingDirectories":session.workspace,"defaultChat":session.chat,"chats":[{"resource":session.chat,"status":status}],"activeClients":active,"customizations":customizations,"inputNeeded":[]});
+            if let Some(input) = &session.input_state {
+                let mut inputs = serde_json::Map::new();
+                inputs.insert(session.chat.clone(), input.clone());
+                snapshot["_meta"] = json!({"vscode.chatInputState":inputs});
+            }
+            return Some(snapshot);
         }
         let session = self.saved.sessions.values().find(|s| s.chat == channel)?;
         let turns = Self::presented(session);
         let (active, ended): (Vec<_>, Vec<_>) = turns
             .into_iter()
             .partition(|turn| turn.get("state").is_none());
-        Some(
-            json!({"resource":channel,"status":if active.is_empty(){1}else{8},"interactivity":"full","activeTurn":active.first(),"queuedMessages":self.queued.values().filter(|q| q["channel"] == channel).map(|q| q["action"].clone()).collect::<Vec<_>>(),"workingDirectories":session.workspace,"turns":ended}),
-        )
+        let mut snapshot = json!({"resource":channel,"status":if active.is_empty(){1}else{8},"interactivity":"full","activeTurn":active.first(),"queuedMessages":self.queued.values().filter(|q| q["channel"] == channel).map(|q| q["action"].clone()).collect::<Vec<_>>(),"workingDirectories":session.workspace,"turns":ended});
+        if let Some(values) = &session.chat_config {
+            snapshot["config"] = json!({"values":values});
+        }
+        if let Some(provider) = &session.chat_provider {
+            snapshot["provider"] = provider.clone();
+        }
+        Some(snapshot)
     }
 
     /// The passive saved read, with the accepted-turn answer when asked.
@@ -271,7 +294,7 @@ impl State {
                 result(
                     json!({"protocolVersion":"1.1.0","serverSeq":1,"snapshots":snapshots,"_meta":{
                         "vscode.readSavedChat":true,
-                        "vscode.readSavedChat.acceptedTurn":1,
+                        "vscode.readSavedChat.acceptedTurn":if self.without_accepted_turn_mapping {Value::Null}else{json!(1)},
                         "vscode.readSavedChat.recoveryIdentity":self.recovery_version.unwrap_or(1),
                     }}),
                 )
@@ -290,6 +313,14 @@ impl State {
             "subscribe" => {
                 let channel = params["channel"].as_str().unwrap();
                 self.subscriptions.push(channel.to_owned());
+                if let Some(session) = self
+                    .saved
+                    .sessions
+                    .values_mut()
+                    .find(|s| s.chat == channel && s.clear_input_on_chat_subscribe)
+                {
+                    session.input_state = None;
+                }
                 if let Some(session) = self.saved.sessions.get(channel) {
                     self.session_observations.push((
                         client.clone(),
@@ -422,6 +453,7 @@ impl State {
                 None
             }
             "vscode/readSavedChat" => {
+                self.saved_queries += 1;
                 let reply = match self.saved_chat(params) {
                     Some(saved) => result(saved),
                     None => Some(
@@ -459,9 +491,12 @@ impl State {
                 .is_none_or(|turn| turn["state"].is_string()),
             "queue cannot overwrite active work"
         );
-        if let Some(prior) = session.turn.take() {
-            session.earlier.push(prior);
-        }
+        // Restoration changes the presented old history, not the identity of
+        // a newly consumed contribution. Keep completed outside turns in order.
+        session.earlier = Self::presented(session);
+        session.later.clear();
+        session.replay_id = None;
+        session.omit_replay_reasoning = false;
         let turn_id = format!("host-{}", uuid::Uuid::new_v4());
         session.turn =
             Some(json!({"id":turn_id,"message":queued["action"]["message"],"responseParts":[]}));

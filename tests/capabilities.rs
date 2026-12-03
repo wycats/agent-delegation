@@ -30,6 +30,14 @@ fn capabilities_do_not_require_configuration_or_an_editor() {
         capability["action"]["continuation"]["predecessorCompareAndSwap"],
         false
     );
+    assert_eq!(
+        capability["action"]["continuation"]["predecessorAuthority"],
+        "retained-local-chain"
+    );
+    assert_eq!(
+        capability["action"]["continuation"]["remoteHistory"],
+        "may-include-outside-contributions"
+    );
     assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
     for malformed in [
         vec!["capabilities"],

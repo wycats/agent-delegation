@@ -79,7 +79,7 @@ impl Store {
         }
     }
     pub fn lock(&self, original: &Original) -> Result<Locked> {
-        let locked = self.lock_id(&original.id()?)?;
+        let locked = self.lock_operation(&original.id()?)?;
         locked.record.validate(original)?;
         Ok(locked)
     }
@@ -94,7 +94,7 @@ impl Store {
     }
     pub fn lock_manifest_ref(&self, reference: &ActionRef) -> Result<Locked> {
         reference.validate()?;
-        let locked = self.lock_id(&reference.operation)?;
+        let locked = self.lock_operation(&reference.operation)?;
         if !locked.record.keys.contains(&reference.key) {
             return Err("action reference is not recorded".into());
         }
@@ -123,6 +123,23 @@ impl Store {
     /// Every declared action address in this store. Each journal is read under
     /// its ordinary lock; nothing is claimed or changed.
     pub fn references(&self) -> Result<Vec<ActionRef>> {
+        let mut references = Vec::new();
+        for operation in self.operation_ids()? {
+            let locked = self.lock_operation(&operation)?;
+            references.extend(
+                locked
+                    .record
+                    .keys
+                    .iter()
+                    .map(|key| locked.record.reference(key)),
+            );
+        }
+        Ok(references)
+    }
+    /// Immutable operation addresses, without guessing the kind of unclaimed
+    /// action keys. A caller scanning changing records must inspect each
+    /// action's current kind and contents together under its journal lock.
+    pub fn operation_ids(&self) -> Result<Vec<String>> {
         let mut operations = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(|_| "cannot inspect action store")? {
             let name = entry
@@ -135,20 +152,9 @@ impl Store {
             }
         }
         operations.sort();
-        let mut references = Vec::new();
-        for operation in operations {
-            let locked = self.lock_id(&operation)?;
-            references.extend(
-                locked
-                    .record
-                    .keys
-                    .iter()
-                    .map(|key| locked.record.reference(key)),
-            );
-        }
-        Ok(references)
+        Ok(operations)
     }
-    fn lock_id(&self, operation: &str) -> Result<Locked> {
+    pub fn lock_operation(&self, operation: &str) -> Result<Locked> {
         if operation.len() != 64
             || !operation
                 .bytes()

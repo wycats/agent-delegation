@@ -18,6 +18,8 @@ pub(crate) fn describe() -> Value {
                 "delivery": "queued",
                 "acceptance": "retained-consumption-event",
                 "predecessorCompareAndSwap": false,
+                "predecessorAuthority": "retained-local-chain",
+                "remoteHistory": "may-include-outside-contributions",
                 "lostCorrelation": "uncertain-no-resend",
                 "route": "inherited"
             },

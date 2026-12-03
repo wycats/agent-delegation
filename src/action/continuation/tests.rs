@@ -2,13 +2,18 @@ use super::*;
 
 fn settled() -> (tempfile::TempDir, Store, Start, ActionRef) {
     let (root, store, req) = crate::action::tests::setup();
-    let (_, claimed) = claim_with_runtime(&store, &req, true).unwrap();
+    let reference = settle(&store, &req);
+    (root, store, req, reference)
+}
+
+fn settle(store: &Store, req: &Start) -> ActionRef {
+    let (_, claimed) = claim_with_runtime(store, req, true).unwrap();
     let (owner, _) = claimed.unwrap();
-    let (_, permit) = owner.begin(&store, Stage::Creating).unwrap();
+    let (_, permit) = owner.begin(store, Stage::Creating).unwrap();
     drop(permit);
     owner
         .advance(
-            &store,
+            store,
             Stage::Located {
                 chat: "ahp-chat:/original".into(),
             },
@@ -16,7 +21,7 @@ fn settled() -> (tempfile::TempDir, Store, Start, ActionRef) {
         .unwrap();
     let (action, permit) = owner
         .begin(
-            &store,
+            store,
             Stage::Sending {
                 chat: "ahp-chat:/original".into(),
             },
@@ -24,14 +29,24 @@ fn settled() -> (tempfile::TempDir, Store, Start, ActionRef) {
         .unwrap();
     drop(permit);
     commit_evidence(
-        &store,
+        store,
         &owner.reference,
         &crate::action::tests::terminal(&action),
     )
     .unwrap();
-    let reference = owner.reference.clone();
-    drop(owner);
-    (root, store, req, reference)
+    owner.reference.clone()
+}
+
+fn other_start(prior: &Start) -> Start {
+    Start {
+        original: prior.original.clone(),
+        key: "neon".into(),
+        kind: "start".into(),
+        target: "work-neon".into(),
+        config: prior.config.clone(),
+        prompt: "Review Neon".into(),
+        predecessor: None,
+    }
 }
 
 fn next(store: &Store, prior: &Start, predecessor: &ActionRef, key: &str) -> Start {
@@ -48,6 +63,89 @@ fn next(store: &Store, prior: &Start, predecessor: &ActionRef, key: &str) -> Sta
         prompt: "Revise the review".into(),
         predecessor: Some(predecessor.clone()),
     }
+}
+
+#[test]
+fn a_prepared_key_claimed_during_another_session_scan_has_no_stale_kind() {
+    let (_root, store, fable, fable_ref) = settled();
+    let neon = other_start(&fable);
+    let neon_ref = settle(&store, &neon);
+    let fable_next = next(&store, &fable, &fable_ref, "fable-follow-up");
+    let neon_next = next(&store, &neon, &neon_ref, "neon-follow-up");
+    let operations = store.operation_ids().unwrap();
+    let stale = store
+        .references()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.operation == fable_next.original.id().unwrap())
+        .unwrap();
+    assert_eq!(stale.kind, "start");
+    // Deterministically reproduce the interleaving: the inventory saw an
+    // unclaimed key, then Fable captured its kind before Neon inspects it.
+    let (_fable_owner, _) = claim_with_runtime(&store, &fable_next, true)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(
+        store.lock_manifest_ref(&stale).err().unwrap(),
+        "action reference kind differs from journal"
+    );
+    let neon_prior = store.lock_ref(&neon_ref).unwrap().record.actions[&neon.key].clone();
+    let mut leases = Vec::new();
+    for operation in operations {
+        reserve_operation_actions(&store, &operation, &neon_prior, &neon_ref, &mut leases).unwrap();
+    }
+    drop(leases);
+    let (_, neon_claim) = claim_with_runtime(&store, &neon_next, true).unwrap();
+    assert!(neon_claim.is_some());
+    // Public caller references retain their strict supplied-kind validation.
+    assert!(
+        store
+            .lock_ref(&fable_ref.clone().with_kind("continue"))
+            .is_err()
+    );
+}
+
+#[test]
+fn different_conversations_can_claim_continuations_concurrently_in_one_store() {
+    use std::sync::Barrier;
+    let (_root, store, fable, fable_ref) = settled();
+    let neon = other_start(&fable);
+    let neon_ref = settle(&store, &neon);
+    let original =
+        std::fs::read(store.root().join(&fable_ref.operation).join("record.json")).unwrap();
+    let requests = [
+        next(&store, &fable, &fable_ref, "fable-concurrent"),
+        next(&store, &neon, &neon_ref, "neon-concurrent"),
+    ];
+    let barrier = Barrier::new(2);
+    let claims = std::thread::scope(|scope| {
+        let jobs: Vec<_> = requests
+            .iter()
+            .map(|req| {
+                let root = store.root();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let store = Store::new(root);
+                    barrier.wait();
+                    claim_with_runtime(&store, req, true).unwrap()
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut sessions = std::collections::BTreeSet::new();
+    for (outcome, claim) in &claims {
+        let (_, action) = claim.as_ref().unwrap_or_else(|| panic!("{outcome}"));
+        assert_eq!(action.request.kind, "continue");
+        assert!(sessions.insert(action.session.clone()));
+    }
+    assert_eq!(
+        std::fs::read(store.root().join(&fable_ref.operation).join("record.json")).unwrap(),
+        original
+    );
 }
 
 #[test]

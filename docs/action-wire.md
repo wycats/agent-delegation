@@ -288,13 +288,27 @@ old reference. A definitive closed/no-send or explicit refusal permits a new
 request key against the predecessor; the old rejected request still replays its
 original outcome.
 
-Setup verifies the exact live latest predecessor (or the host's explicit saved
-accepted-turn mapping if history was reidentified), writable idle chat state,
-empty queue, no pending input, requested approval policy, and no foreign client
-or colliding plugin service. It waits briefly for **only** the retired predecessor
+The predecessor anchors the **local contribution chain**, not the latest remote
+message. The host may unload an idle conversation and restore it with different
+public turn IDs or missing historical model settings. User or peer contributions
+may also have occurred between rounds. Neither is used to identify, replace, or
+reconstruct the original retained result. This deliberately permits pre-existing
+outside history, separately from the lack of compare-and-swap at dispatch. It
+does not prove that the host preserved every prior context item.
+
+Setup verifies the exact captured session/chat/provider/workspace, writable idle
+chat state, empty queue, no pending input, effective requested approval policy,
+and no foreign client or colliding plugin service. It refreshes session readiness
+after chat subscription, which may restore the chat and prepare input. It waits
+briefly for **only** the retired predecessor
 client's normal disconnect cleanup; it never removes another client. Its own
 new active client is registered additively. It rechecks before queueing and
 continues serving required skills while the contribution waits and runs.
+
+Current approval verification supports the still-default chat without its own
+configuration schema. Nondefault chats and schema-bearing chats refuse with
+`approval-policy-unreported`. Mismatched or insufficient approval evidence also
+refuses; setup does not guess which policy the host will apply.
 
 These checks do not constitute a host compare-and-swap. The AHP host's direct
 `chat/turnStarted` path can replace active-turn state, so continuation deliberately
@@ -303,6 +317,11 @@ race after the last check, that turn may run before the new contribution. Native
 does not overwrite it, steer it, cancel it, or claim the conversation stayed
 unchanged. Shared admission still fences the queue write and prevents dispatch
 while paused; it cannot retract a message already accepted by the host queue.
+
+Offline capabilities declare `predecessorAuthority:"retained-local-chain"` and
+`remoteHistory:"may-include-outside-contributions"`. Continuation setup failures
+retain a safe typed diagnostic instead of remote error text. These distinctions
+do not weaken the exact consumption/model check for the **new** contribution.
 
 A new durable pending-message ID exists before enqueueing. A queue acknowledgement
 is **not** acceptance of a turn:

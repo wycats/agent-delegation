@@ -71,7 +71,9 @@ async fn continuation_has_a_distinct_result_and_replay_preserves_original_route_
                             && owner == &prior_client
                     })
                     .count();
-                (observations >= 2)
+                // One check may read session before and after chat readiness.
+                // Three stale snapshots therefore require a retry as well.
+                (observations >= 3)
                     .then_some(())
                     .ok_or_else(|| format!("only {observations} stale-owner snapshots"))
             },
@@ -295,4 +297,144 @@ async fn outside_turn_winning_after_preflight_is_not_replaced_by_our_submission(
             .await,
         first_result
     );
+}
+
+#[tokio::test]
+async fn local_chain_continues_restored_history_and_completed_outside_contributions() {
+    for outside in [false, true] {
+        let f = Fixture::new();
+        let host = f.host("live", Saved::default());
+        f.publish(&[&host]);
+        host.with(|s| s.without_accepted_turn_mapping = true);
+        let store = f.dir.join("actions");
+        let (prior, _, original_result) = predecessor(&f, &host, &store).await;
+        let original_bytes = fs::read(&prior.record).unwrap();
+        host.expire(prior.session());
+        host.with(|s| {
+            let session = s.saved.sessions.get_mut(prior.session()).unwrap();
+            session.replay_id = Some("restored-public-id".into());
+            session.omit_replay_reasoning = true;
+            session.input_state = Some(json!({"kind":"checking"}));
+            session.clear_input_on_chat_subscribe = true;
+            if outside {
+                // An intentional outside contribution, with entirely different
+                // content/model, is not identified as our retained predecessor.
+                session.later.push(json!({"id":"outside-completed","state":"complete",
+                    "message":{"text":"User added another constraint","model":{"id":"outside-model"}},
+                    "responseParts":[{"kind":"markdown","content":"Outside response"}]}));
+            }
+            let presented = State::presented(session);
+            assert_eq!(presented[0]["id"], "restored-public-id");
+            assert!(presented[0]["message"]["model"]["config"].is_null());
+        });
+        let req = request(&prior, "restored-follow-up");
+        let reference = prepare(&f, &store, &req).await;
+        let accepted = f.action("launch", &store, req.clone()).await;
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        assert_eq!(accepted["delivery"]["state"], "consumed");
+        let next = work(&store, &reference);
+        assert_eq!(next.action["route"], prior.action["route"]);
+        assert_eq!(next.action["session"], prior.action["session"]);
+        assert_eq!(
+            next.action["progress"]["chat"],
+            prior.action["progress"]["chat"]
+        );
+        host.with(|s| {
+            assert_eq!(s.queue_submissions.len(), 1);
+            let message = &s.queue_submissions[0]["action"]["message"];
+            assert_eq!(
+                message["model"],
+                original_result["turn"]["message"]["model"]
+            );
+            assert_eq!(message["model"]["config"]["thinkingLevel"], "high");
+            assert_eq!(
+                s.saved_queries, 0,
+                "no invented accepted-predecessor lookup"
+            );
+            assert!(s.saved.sessions[prior.session()].input_state.is_none());
+            let presented = State::presented(&s.saved.sessions[prior.session()]);
+            assert_eq!(presented[0]["id"], "restored-public-id");
+            assert!(presented[0]["message"]["model"]["config"].is_null());
+            assert_eq!(
+                presented.last().unwrap()["id"],
+                accepted["delivery"]["turnId"]
+            );
+            if outside {
+                assert_eq!(presented.len(), 3);
+                assert_eq!(presented[1]["id"], "outside-completed");
+            } else {
+                assert_eq!(presented.len(), 2);
+            }
+        });
+        host.finish(next.session(), true);
+        collected(&f, &next).await;
+        owner_state(&f, &next, "stopped").await;
+        assert_eq!(fs::read(&prior.record).unwrap(), original_bytes);
+        assert_eq!(
+            f.action("result", &store, json!({"assignment":prior.reference}))
+                .await,
+            original_result
+        );
+        assert_eq!(f.action("launch", &store, req).await, accepted);
+        assert_eq!(host.with(|s| s.queue_submissions.len()), 1);
+    }
+}
+
+#[tokio::test]
+async fn local_chain_still_refuses_wrong_binding_competing_work_and_chat_policy() {
+    for (case, expected_code) in [
+        ("provider", "invalid-binding"),
+        ("workspace", "invalid-binding"),
+        ("chat", "invalid-binding"),
+        ("chat-provider", "invalid-binding"),
+        ("chat-provider-null", "invalid-binding"),
+        ("active", "pending-work"),
+        ("client", "conversation-occupied"),
+        ("chat-policy", "approval-policy-changed"),
+        ("input-state", "conversation-unwritable"),
+    ] {
+        let f = Fixture::new();
+        let host = f.host("live", Saved::default());
+        f.publish(&[&host]);
+        let store = f.dir.join("actions");
+        let (prior, _, original_result) = predecessor(&f, &host, &store).await;
+        host.expire(prior.session());
+        let original_bytes = fs::read(&prior.record).unwrap();
+        host.with(|s| {
+            let session = s.saved.sessions.get_mut(prior.session()).unwrap();
+            match case {
+                "provider" => session.provider = Some("different-provider".into()),
+                "workspace" => session.workspace = json!([]),
+                "chat" => session.chat = "ahp-chat:/different-chat".into(),
+                "chat-provider" => session.chat_provider = Some(json!("different-provider")),
+                "chat-provider-null" => session.chat_provider = Some(Value::Null),
+                "active" => session.later.push(json!({"id":"outside-active","message":{"text":"Outside work"},"responseParts":[]})),
+                "client" => session.others.push("outside-service".into()),
+                "chat-policy" => session.chat_config = Some(json!({"autoApprove":"default","effectiveApprovalMode":"default"})),
+                "input-state" => session.input_state = Some(json!({"kind":"blocked"})),
+                _ => unreachable!(),
+            }
+        });
+        let req = request(&prior, &format!("refused-{case}"));
+        let reference = prepare(&f, &store, &req).await;
+        let refused = f.action("launch", &store, req).await;
+        assert_eq!(refused["status"], "not-dispatched", "{case}: {refused}");
+        let next = work(&store, &reference);
+        let stopped = owner_state(&f, &next, "stopped").await;
+        assert_eq!(
+            stopped["owner"]["setupFailure"]["phase"], "verify-continuation",
+            "{case}: {stopped}"
+        );
+        assert_eq!(
+            stopped["owner"]["setupFailure"]["code"], expected_code,
+            "{case}: {stopped}"
+        );
+        assert_eq!(host.with(|s| (s.sends, s.queue_submissions.len())), (1, 0));
+        assert_eq!(fs::read(&prior.record).unwrap(), original_bytes);
+        assert_eq!(
+            f.action("result", &store, json!({"assignment":prior.reference}))
+                .await,
+            original_result
+        );
+    }
 }

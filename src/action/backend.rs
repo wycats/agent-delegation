@@ -45,6 +45,7 @@ enum SetupPhase {
     Admission,
     CreateSession,
     VerifySession,
+    VerifyContinuation,
     LoadSkills,
 }
 
@@ -61,6 +62,21 @@ enum SetupCode {
     InvalidBinding,
     RequiredSkillsUnavailable,
     ApprovalPolicyUnavailable,
+    OwnershipUnreported,
+    ConversationOccupied,
+    PluginCollision,
+    ApprovalPolicyChanged,
+    ApprovalPolicyUnreported,
+    InputRequired,
+    ConversationUnwritable,
+    PendingWork,
+    PredecessorCleanupTimeout,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PredecessorAuthority {
+    RetainedLocalChain,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +119,8 @@ pub(super) struct SetupDiagnostic {
     phase: SetupPhase,
     code: SetupCode,
     rpc_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor_authority: Option<PredecessorAuthority>,
 }
 impl SetupDiagnostic {
     pub fn admission(failure: super::admission::Refusal) -> Self {
@@ -113,6 +131,7 @@ impl SetupDiagnostic {
                 super::admission::Refusal::Unavailable => SetupCode::AdmissionUnavailable,
             },
             rpc_code: None,
+            predecessor_authority: None,
         }
     }
     pub fn reason(&self) -> String {
@@ -120,6 +139,7 @@ impl SetupDiagnostic {
             SetupPhase::Admission => "Admission",
             SetupPhase::CreateSession => "Session creation",
             SetupPhase::VerifySession => "Session verification",
+            SetupPhase::VerifyContinuation => "Continuation verification",
             SetupPhase::LoadSkills => "Required skill loading",
         };
         let cause = match self.code {
@@ -132,14 +152,36 @@ impl SetupDiagnostic {
             SetupCode::ClientTimeout => "the local client timed out waiting for the editor",
             SetupCode::Disconnected => "the editor connection was lost",
             SetupCode::InvalidResponse => "the editor response could not be verified",
-            SetupCode::InvalidBinding => "the created session did not match the captured route",
+            SetupCode::InvalidBinding => "the conversation did not match the captured route",
             SetupCode::RequiredSkillsUnavailable => "the required skills could not be verified",
             SetupCode::ApprovalPolicyUnavailable => {
                 "the editor did not grant the requested full approval policy"
             }
+            SetupCode::OwnershipUnreported => "the editor did not report conversation ownership",
+            SetupCode::ConversationOccupied => "another client owns the conversation",
+            SetupCode::PluginCollision => "another client serves the captured plugin",
+            SetupCode::ApprovalPolicyChanged => {
+                "the conversation's approval policy differs from the captured policy"
+            }
+            SetupCode::ApprovalPolicyUnreported => {
+                "the conversation's effective approval policy could not be verified"
+            }
+            SetupCode::InputRequired => "the conversation is awaiting input",
+            SetupCode::ConversationUnwritable => {
+                "the conversation is archived, blocked, or not writable"
+            }
+            SetupCode::PendingWork => "the conversation has active or queued work",
+            SetupCode::PredecessorCleanupTimeout => {
+                "the predecessor client's disconnect cleanup did not finish in time"
+            }
         };
         format!("{phase} failed: {cause}. No prompt was sent.")
     }
+}
+
+enum ContinuationReadiness {
+    Ready,
+    WaitingForPredecessor,
 }
 
 /// What a connection is for. The role decides which client identity is
@@ -307,6 +349,54 @@ fn approval_granted(route: &Value, session: &Value) -> bool {
         || (session.pointer("/config/values/autoApprove") == Some(&json!("autoApprove"))
             && session.pointer("/config/values/effectiveApprovalMode")
                 == Some(&json!("autoApprove")))
+}
+
+/// The installed host treats its default chat's schema-less config as an
+/// overlay. Missing keys inherit, but an own approval selection discards the
+/// session's effective-approval report. Other chat/config forms need their
+/// own schema/default semantics; this adapter does not guess those defaults.
+fn continuation_approval(
+    route: &Value,
+    session: &Value,
+    chat: &str,
+    state: &Value,
+) -> std::result::Result<(), SetupCode> {
+    let configured = route
+        .pointer("/sessionPolicy/autoApprove")
+        .cloned()
+        .unwrap_or(json!("default"));
+    if session.pointer("/config/values/autoApprove") != Some(&configured)
+        || !approval_granted(route, session)
+    {
+        return Err(SetupCode::ApprovalPolicyChanged);
+    }
+    if session["defaultChat"] != chat {
+        return Err(SetupCode::ApprovalPolicyUnreported);
+    }
+    let own = match state.get("config") {
+        None => return Ok(()),
+        Some(config) if config.is_object() && config.get("schema").is_none() => config
+            .get("values")
+            .and_then(Value::as_object)
+            .ok_or(SetupCode::ApprovalPolicyUnreported)?,
+        Some(_) => return Err(SetupCode::ApprovalPolicyUnreported),
+    };
+    // A provider with a different approval property needs a matching adapter,
+    // not accidental inheritance of our autoApprove proof.
+    if own.contains_key("approvalMode") {
+        return Err(SetupCode::ApprovalPolicyUnreported);
+    }
+    if own.get("autoApprove").is_some_and(|v| v != &configured)
+        || own
+            .get("effectiveApprovalMode")
+            .is_some_and(|v| v != &configured)
+        || (configured == "autoApprove"
+            && own.contains_key("autoApprove")
+            && own.get("effectiveApprovalMode") != Some(&configured))
+    {
+        return Err(SetupCode::ApprovalPolicyChanged);
+    }
+    Ok(())
 }
 
 /// Cancelling SinkExt::send does not remove a buffered frame from the sink.
@@ -918,6 +1008,8 @@ impl Ahp {
             phase,
             code: cause.code,
             rpc_code: cause.rpc_code,
+            predecessor_authority: matches!(phase, SetupPhase::VerifyContinuation)
+                .then_some(PredecessorAuthority::RetainedLocalChain),
         };
         let reason = diagnostic.reason();
         self.setup_failure = Some(diagnostic);
@@ -1089,55 +1181,80 @@ impl Ahp {
         prior: &ActionRecord,
         permit: SendPermit,
     ) -> Result<()> {
-        let admission = permit.check(a, "continuation-setup")?;
+        let admission = permit
+            .check(a, "continuation-setup")
+            .map_err(|_| self.continuation_error(SetupCode::AdmissionUnavailable))?;
         // Do not retain the short mutation lease across snapshot RPCs.
         drop(admission);
         let cleanup_deadline = Instant::now() + Duration::from_secs(35);
         loop {
-            match timeout_at(cleanup_deadline, self.check_continuation(a, prior))
+            let readiness = timeout_at(cleanup_deadline, self.check_continuation(a, prior))
                 .await
-                .map_err(|_| "predecessor cleanup verification timed out")?
-            {
-                Err(reason)
-                    if reason == "predecessor client is disconnecting"
-                        && Instant::now() < cleanup_deadline =>
-                {
+                .map_err(|_| self.continuation_error(SetupCode::PredecessorCleanupTimeout))??;
+            match readiness {
+                ContinuationReadiness::WaitingForPredecessor => {
                     // The local guard holds the retired predecessor's lifetime
                     // lock shared. Wait for normal host cleanup; never remove a
                     // client or publish over an unrelated active service.
                     self.serve_until(
                         (Instant::now() + Duration::from_millis(250)).min(cleanup_deadline),
                     )
-                    .await?;
+                    .await
+                    .map_err(|_| self.continuation_error(SetupCode::Disconnected))?;
                 }
-                result => {
-                    result?;
-                    break;
-                }
+                ContinuationReadiness::Ready => break,
             }
         }
-        let admission = super::admission::enter(store).map_err(|r| r.reason().to_owned())?;
+        let admission = super::admission::enter(store).map_err(|r| {
+            self.continuation_error(match r {
+                super::admission::Refusal::Paused => SetupCode::AdmissionPaused,
+                super::admission::Refusal::Unavailable => SetupCode::AdmissionUnavailable,
+            })
+        })?;
         let sent = self.send(json!({"jsonrpc":"2.0","method":"dispatchAction","params":{
             "channel":a.session,"clientSeq":1,"action":{"type":"session/activeClientSet","activeClient":{
                 "clientId":a.client_id,"displayName":"agent-delegation continuation owner","tools":[],"customizations":self.customizations()
             }}}})).await;
         drop(admission);
-        sent?;
-        self.wait_skills(&a.session).await?;
-        self.check_continuation(a, prior).await
+        sent.map_err(|error| {
+            self.rpc_failure = Some(RpcFailure::transport(&error));
+            self.continuation_error(SetupCode::Disconnected)
+        })?;
+        self.wait_skills(&a.session)
+            .await
+            .map_err(|_| self.continuation_error(SetupCode::RequiredSkillsUnavailable))?;
+        match self.check_continuation(a, prior).await? {
+            ContinuationReadiness::Ready => Ok(()),
+            ContinuationReadiness::WaitingForPredecessor => {
+                Err(self.continuation_error(SetupCode::ConversationOccupied))
+            }
+        }
     }
 
-    async fn check_continuation(&mut self, a: &ActionRecord, prior: &ActionRecord) -> Result<()> {
-        let chat = a.progress.chat().ok_or("continuation chat missing")?;
-        let session = self.recorded_session(a, chat).await?;
+    fn continuation_error(&mut self, code: SetupCode) -> String {
+        self.setup_error(SetupPhase::VerifyContinuation, code)
+    }
+
+    fn continuation_ownership(
+        &mut self,
+        a: &ActionRecord,
+        prior: &ActionRecord,
+        session: &Value,
+    ) -> Result<ContinuationReadiness> {
         let clients = session["activeClients"]
             .as_array()
-            .ok_or("session ownership is unreported")?;
+            .ok_or_else(|| self.continuation_error(SetupCode::OwnershipUnreported))?;
+        if clients
+            .iter()
+            .any(|c| c["clientId"].as_str().is_none_or(str::is_empty))
+        {
+            return Err(self.continuation_error(SetupCode::OwnershipUnreported));
+        }
         if clients
             .iter()
             .any(|c| c["clientId"] != a.client_id && c["clientId"] != prior.client_id)
         {
-            return Err("conversation has another active client".into());
+            return Err(self.continuation_error(SetupCode::ConversationOccupied));
         }
         let predecessor_present = clients.iter().any(|c| c["clientId"] == prior.client_id);
         if let Some(plugin) = &self.plugin
@@ -1151,21 +1268,63 @@ impl Ahp {
                         && (c["id"] == plugin.uri || c["uri"] == plugin.uri)
                 })
         {
-            return Err("another client serves the captured plugin".into());
+            return Err(self.continuation_error(SetupCode::PluginCollision));
         }
-        if predecessor_present {
-            return Err("predecessor client is disconnecting".into());
+        Ok(if predecessor_present {
+            ContinuationReadiness::WaitingForPredecessor
+        } else {
+            ContinuationReadiness::Ready
+        })
+    }
+
+    async fn check_continuation(
+        &mut self,
+        a: &ActionRecord,
+        prior: &ActionRecord,
+    ) -> Result<ContinuationReadiness> {
+        let chat = a
+            .progress
+            .chat()
+            .ok_or_else(|| self.continuation_error(SetupCode::InvalidBinding))?;
+        let before = self
+            .recorded_session(a, chat)
+            .await
+            .map_err(|_| self.continuation_error(SetupCode::InvalidBinding))?;
+        if matches!(
+            self.continuation_ownership(a, prior, &before)?,
+            ContinuationReadiness::WaitingForPredecessor
+        ) {
+            return Ok(ContinuationReadiness::WaitingForPredecessor);
         }
-        let configured = a
-            .route
-            .pointer("/sessionPolicy/autoApprove")
-            .cloned()
-            .unwrap_or(json!("default"));
-        if session.pointer("/config/values/autoApprove") != Some(&configured)
-            || !approval_granted(&a.route, &session)
+        let state = self
+            .snapshot(chat)
+            .await
+            .map_err(|_| self.continuation_error(SetupCode::InvalidResponse))?;
+        // Subscribing can restore provider/chat state and clear a cached input
+        // restriction. Verify fresh session state after that subscription.
+        let session = self
+            .recorded_session(a, chat)
+            .await
+            .map_err(|_| self.continuation_error(SetupCode::InvalidBinding))?;
+        if matches!(
+            self.continuation_ownership(a, prior, &session)?,
+            ContinuationReadiness::WaitingForPredecessor
+        ) {
+            return Ok(ContinuationReadiness::WaitingForPredecessor);
+        }
+        if state
+            .get("provider")
+            .is_some_and(|provider| Some(provider) != a.route.get("provider"))
         {
-            return Err("conversation approval policy differs from captured policy".into());
+            return Err(self.continuation_error(SetupCode::InvalidBinding));
         }
+        if let Some(workspace) = state.get("workingDirectories") {
+            self.config
+                .verify_workspace(workspace)
+                .map_err(|_| self.continuation_error(SetupCode::InvalidBinding))?;
+        }
+        continuation_approval(&a.route, &session, chat, &state)
+            .map_err(|code| self.continuation_error(code))?;
         if session.get("inputNeeded").is_some_and(|v| {
             v.as_array().is_none_or(|requests| {
                 requests
@@ -1173,19 +1332,7 @@ impl Ahp {
                     .any(|r| r["chat"].as_str().is_none() || r["chat"] == chat)
             })
         }) {
-            return Err("conversation is awaiting input".into());
-        }
-        let state = self.snapshot(chat).await?;
-        if session["status"].as_u64().is_none_or(|s| s & 64 != 0)
-            || state["status"]
-                .as_u64()
-                .is_none_or(|s| s & (8 | 16 | 64) != 0)
-            || state.get("interactivity").is_some_and(|v| v != "full")
-            || session["_meta"]["vscode.chatInputState"]
-                .get(chat)
-                .is_some()
-        {
-            return Err("conversation is archived, blocked, or not writable".into());
+            return Err(self.continuation_error(SetupCode::InputRequired));
         }
         if !state["activeTurn"].is_null()
             || !state["steeringMessage"].is_null()
@@ -1193,40 +1340,25 @@ impl Ahp {
                 .get("queuedMessages")
                 .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
         {
-            return Err("conversation has active or queued work".into());
+            return Err(self.continuation_error(SetupCode::PendingWork));
         }
-        let last = state["turns"]
-            .as_array()
-            .and_then(|t| t.last())
-            .ok_or("conversation history is unreported")?;
-        if last["id"] == prior.turn_id && super::verify_evidence(prior, last)? {
-            return Ok(());
-        }
-        let saved = self
-            .saved_accepted_turn(prior, chat)
-            .await?
-            .ok_or("host cannot identify the reidentified predecessor in saved history")?;
-        if !matches!(
-            super::evidence::resolve(prior, chat, &saved)?,
-            super::evidence::Resolution::Match(_)
-        ) {
-            return Err("predecessor has no exact saved history mapping".into());
-        }
-        let replay = saved["acceptedTurn"]["replayTurnId"]
-            .as_str()
-            .ok_or("predecessor replay identity missing")?;
-        if saved["turns"]
-            .as_array()
-            .and_then(|t| t.last())
-            .and_then(|t| t["id"].as_str())
-            != Some(replay)
+        if session["status"].as_u64().is_none_or(|s| s & 64 != 0)
+            || state["status"]
+                .as_u64()
+                .is_none_or(|s| s & (8 | 16 | 64) != 0 || s & 3 == 0)
+            || state.get("interactivity").is_some_and(|v| v != "full")
+            || session["_meta"]["vscode.chatInputState"]
+                .get(chat)
+                .is_some()
         {
-            return Err("conversation advanced beyond the nominated predecessor".into());
+            return Err(self.continuation_error(SetupCode::ConversationUnwritable));
         }
-        if !super::terminal_state(last) || (last["id"] != prior.turn_id && last["id"] != replay) {
-            return Err("live conversation advanced beyond the nominated predecessor".into());
-        }
-        Ok(())
+        // The retained predecessor is a local contribution-chain anchor. A
+        // restored transcript may reidentify old turns, omit their reasoning,
+        // or contain later outside contributions. None identifies or replaces
+        // our retained result, and none is used as a remote-head assertion.
+        // Exact correlation is still required for THIS queued contribution.
+        Ok(ContinuationReadiness::Ready)
     }
 }
 
@@ -1706,6 +1838,92 @@ mod tests {
         assert!(ahp.verify_requested_approval(&json!({"config":{"values":{"autoApprove":"autoApprove","effectiveApprovalMode":"autoApprove"}}})).is_ok());
         ahp.route["sessionPolicy"] = json!({"autoApprove":"default"});
         assert!(ahp.verify_requested_approval(&json!({})).is_ok());
+    }
+
+    #[test]
+    fn continuation_approval_honors_own_selection_without_inheriting_a_full_report() {
+        let route = json!({"sessionPolicy":{"autoApprove":"autoApprove"}});
+        let session = json!({"defaultChat":"chat", "config":{"values":{
+            "autoApprove":"autoApprove", "effectiveApprovalMode":"autoApprove"}}});
+        for state in [
+            json!({}),
+            json!({"config":{"values":{}}}),
+            json!({"config":{"values":{"mode":"interactive"}}}),
+            json!({"config":{"values":{"autoApprove":"autoApprove","effectiveApprovalMode":"autoApprove"}}}),
+            json!({"config":{"values":{"effectiveApprovalMode":"autoApprove"}}}),
+        ] {
+            assert!(
+                continuation_approval(&route, &session, "chat", &state).is_ok(),
+                "{state}"
+            );
+        }
+        for state in [
+            json!({"config":null}),
+            json!({"config":{}}),
+            json!({"config":{"values":null}}),
+            json!({"config":{"schema":{},"values":{}}}),
+            json!({"config":{"values":{"approvalMode":"allow-all"}}}),
+            json!({"config":{"values":{"autoApprove":"autoApprove"}}}),
+            json!({"config":{"values":{"autoApprove":"default","effectiveApprovalMode":"default"}}}),
+            json!({"config":{"values":{"effectiveApprovalMode":"default"}}}),
+            json!({"config":{"values":{"autoApprove":null}}}),
+        ] {
+            assert!(
+                continuation_approval(&route, &session, "chat", &state).is_err(),
+                "{state}"
+            );
+        }
+        assert!(continuation_approval(&route, &session, "nondefault", &json!({})).is_err());
+        let mut downgraded = session;
+        downgraded["config"]["values"]["autoApprove"] = json!("default");
+        assert!(
+            continuation_approval(
+                &route,
+                &downgraded,
+                "chat",
+                &json!({"config":{"values":{
+            "autoApprove":"autoApprove", "effectiveApprovalMode":"autoApprove"}}})
+            )
+            .is_err()
+        );
+        // A default route retains its existing non-full policy semantics.
+        let route = json!({"sessionPolicy":{"autoApprove":"default"}});
+        let session = json!({"defaultChat":"chat","config":{"values":{"autoApprove":"default"}}});
+        assert!(
+            continuation_approval(
+                &route,
+                &session,
+                "chat",
+                &json!({"config":{"values":{"autoApprove":"default"}}})
+            )
+            .is_ok()
+        );
+        assert!(
+            continuation_approval(
+                &route,
+                &session,
+                "chat",
+                &json!({"config":{"values":{"effectiveApprovalMode":"autoApprove"}}})
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn continuation_diagnostics_identify_local_authority_without_remote_error_text() {
+        let (_root, mut ahp, _peer) = pair(false).await;
+        ahp.rpc_failure = Some(RpcFailure::refusal(&json!({"code":-32603,
+            "message":"fixture-secret endpoint", "data":{"transcript":"private-content"}})));
+        let reason = ahp.continuation_error(SetupCode::InvalidBinding);
+        let diagnostic = serde_json::to_value(&ahp.setup_failure).unwrap();
+        assert_eq!(diagnostic["phase"], "verify-continuation");
+        assert_eq!(diagnostic["code"], "host-refused");
+        assert_eq!(diagnostic["predecessorAuthority"], "retained-local-chain");
+        assert_eq!(diagnostic["rpcCode"], -32603);
+        assert!(!diagnostic.to_string().contains("fixture-secret"));
+        assert!(!diagnostic.to_string().contains("private-content"));
+        assert!(!reason.contains("fixture-secret"));
+        assert!(reason.ends_with("No prompt was sent."));
     }
 
     #[tokio::test]

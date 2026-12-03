@@ -31,6 +31,57 @@ fn closed_without_work(action: &ActionRecord) -> bool {
     )
 }
 
+/// Scan one current journal atomically. A prepared key has no captured kind or
+/// session; it may become a continuation while another session is preparing.
+/// Never turn its earlier fallback reference into a supplied-kind assertion.
+fn reserve_operation_actions(
+    store: &Store,
+    operation: &str,
+    prior: &ActionRecord,
+    predecessor: &ActionRef,
+    leases: &mut Vec<FileLease>,
+) -> Result<()> {
+    let locked = store.lock_operation(operation)?;
+    for (key, action) in &locked.record.actions {
+        let member = locked.record.reference(key);
+        if action.session != prior.session {
+            continue;
+        }
+        let lifetime = store::open_lock(&store.owner_path(&member, "lock"))?;
+        lifetime
+            .try_lock_shared()
+            .map_err(|_| "conversation's prior owner or service is still running")?;
+        leases.push(FileLease::acquired(lifetime));
+        if action.terminal.is_none() && !closed_without_work(action) {
+            return Err("conversation has an active or uncertain native action".into());
+        }
+        if action.terminal.as_ref().is_some_and(|turn| {
+            settlement::local_settlement(turn).is_some()
+                || turn["responseParts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|part| {
+                        part["kind"] == "error"
+                            && part["error"]["_meta"]
+                                .get("vscode.copilot.localSettlement")
+                                .is_some()
+                    })
+        }) {
+            return Err("conversation has quarantined provider work".into());
+        }
+        if action.progress.chat() == prior.progress.chat()
+            && action.request.predecessor.as_ref() == Some(predecessor)
+            && !closed_without_work(action)
+        {
+            return Err(
+                "predecessor already has a contribution; continue that contribution instead".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn prepare(store: &Store, req: &Start) -> Result<Guard> {
     let reference = req
         .predecessor
@@ -44,7 +95,7 @@ fn prepare(store: &Store, req: &Start) -> Result<Guard> {
         .get(&reference.key)
         .cloned()
         .ok_or("predecessor has no accepted assignment")?;
-    let chat = prior
+    prior
         .progress
         .chat()
         .ok_or("predecessor has no conversation")?;
@@ -60,46 +111,8 @@ fn prepare(store: &Store, req: &Start) -> Result<Guard> {
     let mut leases = vec![lease(&scope, &prior.session)?];
     for root in &roots {
         let member_store = Store::new(root);
-        for member in member_store.references()? {
-            let locked = member_store.lock_manifest_ref(&member)?;
-            let Some(action) = locked.record.actions.get(&member.key) else {
-                continue;
-            };
-            if action.session != prior.session {
-                continue;
-            }
-            let lifetime = store::open_lock(&member_store.owner_path(&member, "lock"))?;
-            lifetime
-                .try_lock_shared()
-                .map_err(|_| "conversation's prior owner or service is still running")?;
-            leases.push(FileLease::acquired(lifetime));
-            if action.terminal.is_none() && !closed_without_work(action) {
-                return Err("conversation has an active or uncertain native action".into());
-            }
-            if action.terminal.as_ref().is_some_and(|turn| {
-                settlement::local_settlement(turn).is_some()
-                    || turn["responseParts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|part| {
-                            part["kind"] == "error"
-                                && part["error"]["_meta"]
-                                    .get("vscode.copilot.localSettlement")
-                                    .is_some()
-                        })
-            }) {
-                return Err("conversation has quarantined provider work".into());
-            }
-            if action.progress.chat() == Some(chat)
-                && action.request.predecessor.as_ref() == Some(reference)
-                && !closed_without_work(action)
-            {
-                return Err(
-                    "predecessor already has a contribution; continue that contribution instead"
-                        .into(),
-                );
-            }
+        for operation in member_store.operation_ids()? {
+            reserve_operation_actions(&member_store, &operation, &prior, reference, &mut leases)?;
         }
     }
     for pair in pairs.iter().filter(|pair| pair.session() == prior.session) {
