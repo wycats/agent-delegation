@@ -23,6 +23,10 @@ fn capabilities_do_not_require_configuration_or_an_editor() {
     assert_eq!(capability["scope"], "compiled-protocol-only");
     assert_eq!(capability["action"]["wait"]["hostQueries"], false);
     assert_eq!(
+        capability["action"]["completion"],
+        serde_json::json!({"version":1,"scope":"retained-terminal","legacyDiagnostic":"exact-final-markdown-suffix","taskAcceptance":false,"retryAuthorization":false})
+    );
+    assert_eq!(
         capability["action"]["kinds"],
         serde_json::json!(["start", "continue"])
     );

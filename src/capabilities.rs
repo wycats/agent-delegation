@@ -12,6 +12,13 @@ pub(crate) fn describe() -> Value {
             "kinds": ["start", "continue"],
             "detachedOwner": true,
             "recoveryDoesNotDispatch": true,
+            "completion": {
+                "version": 1,
+                "scope": "retained-terminal",
+                "legacyDiagnostic": "exact-final-markdown-suffix",
+                "taskAcceptance": false,
+                "retryAuthorization": false
+            },
             "continuation": {
                 "version": 1,
                 "command": "launch",

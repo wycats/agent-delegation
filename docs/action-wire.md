@@ -356,6 +356,48 @@ accepted-turn-only service recovery; the unresolved record stays visible and
 blocks further native continuation. This limitation is explicit rather than a
 claim of durable queue-to-turn lookup that the host does not provide.
 
+## Terminal response completion
+
+`status:"terminal"` means the exact turn ended and is retained. It does not
+establish that the requested work finished. Results additionally expose
+`completion`; inspection exposes the same value at `observation.completion`,
+and terminal wait notifications include it in `data.completion`:
+
+```json
+{"status":"interrupted","evidence":{"source":"legacy-bridge-diagnostic","code":"byok-stream-interrupted","partIndex":46}}
+```
+
+The raw `turn.state` and inspection's `terminalState` remain unchanged. In this
+case they may still be `complete`: older BYOK bridges close an interrupted
+stream that way to suppress automatic replay of partial work. The projection
+recognizes only a retained `complete` turn whose final response part is markdown
+ending exactly in the bridge's diagnostic:
+
+```text
+\n\n_Response interrupted: the model stopped before finishing. Try again._
+```
+
+This is explicitly text-derived evidence. It does not authenticate the author
+of that suffix, identify the underlying provider failure, or authorize another
+submission. Prompts, tool output, earlier parts, fuzzy matches, and quoted or
+closed code examples are not searched. A deliberately identical terminal suffix
+is inherently ambiguous without structured producer metadata. All original
+text, numeric values, identities and journals remain unchanged.
+
+Otherwise retained terminal states produce `status:"complete"`, `"error"`, or
+`"cancelled"`, with `evidence:{"source":"host-state","state":<raw state>}`.
+Error and cancellation take precedence over legacy text. Without a retained
+terminal, result and inspection completion report `status:"unknown"` and
+`evidence:{"source":"unavailable"}`. `complete` is a host response status,
+never approval of the result or its claims. Check the requested artifact and
+validation independently. Recovery and continuation eligibility are unchanged;
+the diagnostic's “Try again” text is not an automatic retry instruction.
+
+This projection does not migrate journals or wait cursors. A previously saved
+wait delivery can predate this additive field; collect its retained result for
+current completion evidence. A newly enriched terminal notification can be
+delivered after an older notification was acknowledged.
+
 ## Local host settlement
 
 Terminal results include nullable `localSettlement`; status includes the same

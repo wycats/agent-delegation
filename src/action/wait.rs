@@ -150,6 +150,7 @@ fn actionable(status: &Result<Value>) -> BTreeMap<String, Notification> {
             json!({
                 "turnId":observation["turnId"], "state":observation["terminalState"],
                 "localSettlement":observation["localSettlement"],
+                "completion":observation["completion"],
             }),
         );
         return events;
@@ -263,6 +264,7 @@ fn sample(store: &Store, action: &ActionRef) -> (BTreeMap<String, Notification>,
             json!({
                 "turnId":result["turnId"], "state":result["turn"]["state"],
                 "localSettlement":result["localSettlement"],
+                "completion":result["completion"],
             }),
         );
         return (events, None);

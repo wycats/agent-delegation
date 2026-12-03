@@ -763,6 +763,10 @@ fn a_saved_match_is_identity_and_only_recorded_evidence_is_a_result() {
     // Unconfirmed: the replay is an observation with its partial output.
     let unknown = result(&store, reference).unwrap();
     assert_eq!(unknown["status"], "unknown");
+    assert_eq!(
+        unknown["completion"],
+        json!({"status":"unknown","evidence":{"source":"unavailable"}})
+    );
     assert_eq!(unknown["savedReplay"]["turn"], replay);
     assert_eq!(unknown["savedReplay"]["terminalEvidence"], "unconfirmed");
     assert_eq!(unknown["savedReplay"]["replayState"], "cancelled");
@@ -795,7 +799,7 @@ fn a_saved_match_is_identity_and_only_recorded_evidence_is_a_result() {
     assert!(evidence::load(&store, reference, &accepted).is_err());
     assert_eq!(
         result(&store, reference).unwrap(),
-        json!({"status":"unknown","reason":"No retained terminal result."})
+        json!({"status":"unknown","reason":"No retained terminal result.","completion":{"status":"unknown","evidence":{"source":"unavailable"}}})
     );
     fs::write(&path, original).unwrap();
 

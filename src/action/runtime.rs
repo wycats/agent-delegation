@@ -844,6 +844,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "lastChangedAt":sampled.and_then(|h|h.last_changed_at.as_ref()),
             "turnId":a.filter(|a|!a.turn_id.is_empty()).map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
             "localSettlement":terminal.and_then(settlement::local_settlement),
+            "completion":super::completion::describe(terminal),
             "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
             "attentionDigest":observed.and_then(|h|h.attention_digest.as_deref()),
             "inputNeeded":if terminal.is_some() { Some(false) } else { observed.and_then(|h|h.input_needed) },

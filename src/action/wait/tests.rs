@@ -263,6 +263,32 @@ async fn missing_evidence_is_an_exception_and_foreign_cursors_cannot_acknowledge
 }
 
 #[tokio::test(start_paused = true)]
+async fn interrupted_completion_survives_wait_replay_and_broken_owner_health() {
+    for broken_health in [false, true] {
+        let f = Fixture::new();
+        let mut turn = super::super::tests::terminal(&f.action);
+        turn["responseParts"][0]["content"] = json!(
+            "Partial review\n\n_Response interrupted: the model stopped before finishing. Try again._"
+        );
+        commit_evidence(&f.store, &f.reference, &turn).unwrap();
+        if broken_health {
+            fs::write(f.store.owner_path(&f.reference, "json"), "invalid").unwrap();
+        }
+        let journal = f.journal();
+        let first = run(&f.store, f.request(None)).await.unwrap();
+        assert_eq!(
+            first["notifications"][0]["data"]["completion"]["status"],
+            "interrupted"
+        );
+        assert_eq!(first["notifications"][0]["data"]["state"], "complete");
+        let reopened = run(&f.store, f.request(None)).await.unwrap();
+        assert_eq!(reopened["notifications"], first["notifications"]);
+        assert_eq!(reopened["cursor"], first["cursor"]);
+        assert_eq!(f.journal(), journal);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn uncertain_dispatch_still_reports_owner_loss() {
     let mut f = Fixture::new();
     {

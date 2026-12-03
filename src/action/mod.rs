@@ -11,6 +11,7 @@ pub(crate) mod admission;
 mod backend;
 mod binding;
 mod checkpoint;
+mod completion;
 mod continuation;
 mod evidence;
 mod migration;
@@ -821,7 +822,9 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
         } else {
             "No assignment has been recorded at this action address."
         };
-        return Ok(json!({"status":"unknown","reason":reason}));
+        return Ok(
+            json!({"status":"unknown","reason":reason,"completion":completion::describe(None)}),
+        );
     };
     // Saved identity evidence is validated against this exact action on
     // every use. Evidence that fails validation is simply not shown.
@@ -831,19 +834,22 @@ fn result(store: &Store, reference: &ActionRef) -> Result<Value> {
     // ended. A replayed turn is never stored here.
     let Some(turn) = &a.terminal else {
         let Some(mapping) = mapping else {
-            return Ok(json!({"status":"unknown","reason":"No retained terminal result."}));
+            return Ok(
+                json!({"status":"unknown","reason":"No retained terminal result.","completion":completion::describe(None)}),
+            );
         };
         // The turn is identified in saved history, but the host recorded no
         // terminal evidence for it. Its replay is shown as an observation,
         // with whatever partial output it holds; it is not a result.
         return Ok(json!({
             "status":"unknown",
+            "completion":completion::describe(None),
             "reason":"The accepted turn is identified in saved history, but the host recorded no terminal evidence for it.",
             "savedReplay":mapping.replay(),
         }));
     };
     verify_evidence(a, turn)?;
-    let mut value = json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn,"localSettlement":settlement::local_settlement(turn)});
+    let mut value = json!({"status":"terminal","assignment":reference,"session":a.session,"chat":a.progress.chat(),"turnId":a.turn_id,"turn":turn,"localSettlement":settlement::local_settlement(turn),"completion":completion::describe(Some(turn))});
     // Say so when this result is the host's recorded terminal turn, and how
     // the saved replay of that turn currently reads.
     if let Some(evidence) = mapping.and_then(|mapping| mapping.recorded(turn)) {

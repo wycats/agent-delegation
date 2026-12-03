@@ -964,3 +964,73 @@ fn local_settlement_preserves_the_exact_accepted_result_and_partial_output() {
         assert_eq!(result(&store, &owner.reference).unwrap(), retained);
     }
 }
+
+#[test]
+fn interrupted_completion_is_visible_without_rewriting_the_retained_turn() {
+    let (_temp, store, req) = setup();
+    let (owner, _) = claim(&store, &req).unwrap().1.unwrap();
+    owner.begin(&store, Stage::Creating).unwrap();
+    owner
+        .advance(
+            &store,
+            Stage::Located {
+                chat: "ahp-chat:/original".into(),
+            },
+        )
+        .unwrap();
+    let (action, permit) = owner
+        .begin(
+            &store,
+            Stage::Sending {
+                chat: "ahp-chat:/original".into(),
+            },
+        )
+        .unwrap();
+    drop(permit.check(&action, "turn").unwrap());
+    let mut exact = terminal(&action);
+    exact["responseParts"] = json!([
+        {"kind":"toolCall","toolCall":{"toolName":"view","status":"completed","success":true}},
+        {"kind":"markdown","content":"\n\n_Response interrupted: the model stopped before finishing. Try again._"}
+    ]);
+    exact["originalExtra"] = json!({"preserve":true});
+    commit_evidence(&store, &owner.reference, &exact).unwrap();
+    let journal = store
+        .root()
+        .join(&owner.reference.operation)
+        .join("record.json");
+    let before = std::fs::read(&journal).unwrap();
+    let collected = result(&store, &owner.reference).unwrap();
+    let inspected = runtime::status(&store, &owner.reference).unwrap();
+    assert_eq!(collected["completion"]["status"], "interrupted");
+    assert_eq!(
+        collected["completion"]["evidence"],
+        json!({"source":"legacy-bridge-diagnostic","code":"byok-stream-interrupted","partIndex":1})
+    );
+    assert_eq!(
+        inspected["observation"]["completion"],
+        collected["completion"]
+    );
+    assert_eq!(collected["turn"], exact);
+    assert_eq!(collected["turn"]["state"], "complete");
+    assert_eq!(inspected["observation"]["terminalState"], "complete");
+    assert_eq!(inspected["submission"]["status"], "accepted");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+}
+
+#[test]
+fn unretained_completion_is_unknown_before_and_after_dispatch_claim() {
+    let (_temp, store, req) = setup();
+    let reference = req.reference().unwrap();
+    let expected = json!({"status":"unknown","evidence":{"source":"unavailable"}});
+    let unrecorded = result(&store, &reference).unwrap();
+    assert_eq!(unrecorded["status"], "unknown");
+    assert_eq!(unrecorded["completion"], expected);
+    let (owner, _) = claim(&store, &req).unwrap().1.unwrap();
+    let unretained = result(&store, &owner.reference).unwrap();
+    assert_eq!(unretained["status"], "unknown");
+    assert_eq!(unretained["completion"], expected);
+    assert_eq!(
+        runtime::status(&store, &owner.reference).unwrap()["observation"]["completion"],
+        expected
+    );
+}
