@@ -14,6 +14,20 @@ export interface ActionRef {
   key: string;
   kind: "start";
 }
+export interface WaitRequest {
+  action: ActionRef;
+  subscription?: string;
+  afterCursor?: string;
+  signals?: readonly { name: string; path: string }[];
+  checkpointAt?: string;
+}
+export interface WaitResponse {
+  version: 1;
+  action: ActionRef;
+  cursor: string;
+  notifications: { kind: "terminal" | "attention" | "submission" | "owner-unavailable" | "observation-unavailable" | "signal" | "checkpoint"; key: string; data: unknown }[];
+  snapshot: AssignmentStatus | null;
+}
 /**
  * What one reconciliation read through, reported only where it adds
  * something: the shared runtime generation an enrolled store resolved, or the
@@ -155,6 +169,8 @@ export interface AssignmentStatus {
     terminalState: "complete" | "error" | "cancelled" | null;
     pendingApprovals: number | null;
     inputNeeded: boolean | null;
+    /** Opaque identity of the current approval or input request, when available. */
+    attentionDigest?: string | null;
     /** Absent on older clients; null when no supported evidence was reported. */
     localSettlement?: LocalSettlement | null;
     /** Present when the host identified the accepted turn in saved history. */
@@ -380,6 +396,28 @@ function validateResponse(verb: string, value: unknown): void {
   };
   const response = object(value, "response");
   switch (verb) {
+    case "wait": {
+      exactly(response, "response", ["version", "action", "cursor", "notifications", "snapshot"]);
+      if (response.version !== 1) invalid("response.version is unsupported");
+      const action = reference(response.action, "response.action");
+      text(response.cursor, "response.cursor");
+      if (!Array.isArray(response.notifications) || response.notifications.length === 0)
+        invalid("response.notifications must be a nonempty array");
+      for (const entry of response.notifications as unknown[]) {
+        const notification = object(entry, "response.notifications entry");
+        exactly(notification, "response.notifications entry", ["kind", "key", "data"]);
+        if (!["terminal", "attention", "submission", "owner-unavailable", "observation-unavailable", "signal", "checkpoint"].includes(notification.kind as string))
+          invalid("response.notifications entry kind is unsupported");
+        text(notification.key, "response.notifications entry key");
+      }
+      if (response.snapshot !== null) {
+        validateResponse("status", response.snapshot);
+        const snapshot = response.snapshot as AssignmentStatus;
+        if (!sameReference(action, snapshot.submission.action))
+          invalid("response.snapshot names a different action");
+      }
+      return;
+    }
     case "prepare": {
       text(response.operation, "response.operation");
       if (!Array.isArray(response.keys) || response.keys.length === 0)
@@ -560,6 +598,8 @@ function validateResponse(verb: string, value: unknown): void {
         typeof observation.inputNeeded !== "boolean"
       )
         invalid("response.observation.inputNeeded is invalid");
+      if (observation.attentionDigest !== undefined && observation.attentionDigest !== null)
+        text(observation.attentionDigest, "response.observation.attentionDigest");
       if (
         !["active", "terminal", "unknown"].includes(observation.state as string)
       )
@@ -710,6 +750,7 @@ const AUTHOR_VERBS: ReadonlySet<string> = new Set([
   "start",
   "launch",
   "status",
+  "wait",
   "recover",
   "reconcile",
   "result",
@@ -739,9 +780,12 @@ export class NativeDelegation {
     this.sharedControl = sharedControl;
   }
 
-  async invoke<T>(verb: string, request: unknown): Promise<T> {
+  async invoke<T>(verb: string, request: unknown, cancellation?: AbortSignal): Promise<T> {
     if (!AUTHOR_VERBS.has(verb))
       throw new Error(`Delegation ${verb} is not an author operation`);
+    if (cancellation && verb !== "wait")
+      throw new Error("Cancellation is supported only for wait");
+    cancellation?.throwIfAborted();
     const encoded = encodeRequest(request);
     const directory = await fs.mkdtemp(
       path.join(os.tmpdir(), "delegation-call-"),
@@ -749,11 +793,18 @@ export class NativeDelegation {
     try {
       const file = path.join(directory, "request.json");
       await fs.writeFile(file, encoded, { mode: 0o600 });
+      cancellation?.throwIfAborted();
       // No cancellation signal is attached to the dispatch owner. Closing a
       // Glade observer must not become an implicit remote cancellation.
-      const child = spawn(this.binary, ["action", verb, this.store, file], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      // Only a wait receives a liveness pipe. Its native observer exits on
+      // EOF if this parent dies, releasing the subscription for recovery.
+      const args = ["action", verb, this.store, file];
+      const child = verb === "wait"
+        ? spawn(this.binary, args, {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: { ...process.env, AGENT_DELEGATION_WAIT_PARENT: "1" },
+          })
+        : spawn(this.binary, args, { stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "";
       let stderr = "";
       child.stdout.setEncoding("utf8");
@@ -765,6 +816,9 @@ export class NativeDelegation {
         stderr += text;
       });
       let spawnError: Error | undefined;
+      const abort = () => child.kill();
+      cancellation?.addEventListener("abort", abort, { once: true });
+      if (cancellation?.aborted) abort();
       const { code, signal } = await new Promise<{
         code: number | null;
         signal: NodeJS.Signals | null;
@@ -776,6 +830,8 @@ export class NativeDelegation {
         });
         child.once("close", (code, signal) => resolve({ code, signal }));
       });
+      cancellation?.removeEventListener("abort", abort);
+      cancellation?.throwIfAborted();
       if (spawnError) {
         if (child.pid === undefined)
           throw new NativeProcessInterrupted(verb, { spawnError });
@@ -786,6 +842,12 @@ export class NativeDelegation {
         throw new Error(`Delegation ${verb} failed: ${stderr.trim()}`);
       const response: unknown = JSON.parse(stdout);
       validateResponse(verb, response);
+      if (verb === "wait") {
+        const actual = (response as WaitResponse).action;
+        const expected = (request as WaitRequest).action;
+        if (!expected || actual.version !== expected.version || actual.kind !== expected.kind || actual.operation !== expected.operation || actual.key !== expected.key)
+          throw new Error("Delegation wait returned an invalid response: response.action differs from request");
+      }
       return response as T;
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
@@ -845,6 +907,10 @@ export class NativeDelegation {
 
   status(action: ActionRef): Promise<AssignmentStatus> {
     return this.invoke("status", { action });
+  }
+
+  wait(request: WaitRequest, signal?: AbortSignal): Promise<WaitResponse> {
+    return this.invoke("wait", request, signal);
   }
 
   recover(

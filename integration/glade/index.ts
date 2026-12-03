@@ -3,6 +3,8 @@ export { managedReviewTools } from "./managed-author.ts";
 export {
   NativeDelegation,
   type ActionRef,
+  type WaitRequest,
+  type WaitResponse,
   type AssignmentStatus,
   type Submission,
   type SetupFailure,

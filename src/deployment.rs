@@ -1,7 +1,7 @@
 //! An explicit, reversible ingress for already-loaded hosts and pinned binaries.
 //! Nothing discovers a deployment from a home directory or an arbitrary store.
-//! A shared lease spans each invocation; publishing a hold waits for those
-//! invocations, then excludes every ingress that could join or write a journal.
+//! A shared lease spans mutations; local waits release it after validation.
+//! Publishing a hold drains invocations that could join or write a journal.
 //! Detached owners and coordinator operations still need their own drain proof.
 
 use crate::{
@@ -402,6 +402,7 @@ fn author_command(verb: &str) -> Option<ActionCommand> {
         "start" => ActionCommand::Start,
         "launch" => ActionCommand::Launch,
         "status" => ActionCommand::Status,
+        "wait" => ActionCommand::Wait,
         "recover" => ActionCommand::Recover,
         "reconcile" => ActionCommand::Reconcile,
         "result" => ActionCommand::Result,
@@ -411,7 +412,10 @@ fn author_command(verb: &str) -> Option<ActionCommand> {
 fn local_command(command: &ActionCommand) -> bool {
     matches!(
         command,
-        ActionCommand::Status | ActionCommand::Recover | ActionCommand::Result
+        ActionCommand::Status
+            | ActionCommand::Recover
+            | ActionCommand::Result
+            | ActionCommand::Wait
     )
 }
 
@@ -433,7 +437,7 @@ fn compatible(value: &mut Value, compatibility: &Compatibility) {
 }
 
 async fn invoke(path: &Path, entry: &str, args: &[String]) -> Result<i32> {
-    let _lease = gate(path, false)?;
+    let mut lease = Some(gate(path, false)?);
     let manifest = load(path)?;
     let actual =
         fs::read(std::env::current_exe().map_err(|_| "cannot identify deployment executable")?)
@@ -473,6 +477,12 @@ async fn invoke(path: &Path, entry: &str, args: &[String]) -> Result<i32> {
     let future = manifest.scope(root)?;
     if let Some(future) = future {
         future.request(&command, Path::new(&args[3]))?;
+    }
+    // The wait has already passed executable, entry and store-scope checks.
+    // Its local observation cannot dispatch and must not hold deployment drain
+    // open for an indefinite period. An existing wait retains this read scope.
+    if command == ActionCommand::Wait {
+        drop(lease.take());
     }
     let mut value = if local_command(&command) {
         action::run(command, root, Path::new(&args[3])).await?
@@ -703,6 +713,41 @@ mod tests {
         f.change(1, Mode::Active).unwrap();
         f.change(2, Mode::Hold).unwrap();
         assert!(f.change(3, Mode::Passthrough).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authorized_local_wait_does_not_block_a_deployment_hold() {
+        let f = Fixture::new(Mode::Active);
+        let root = f.manifest.stores[0].clone();
+        let prepared = action::run(ActionCommand::Prepare, &root, &f.prepare("waiting"))
+            .await
+            .unwrap();
+        let request = f.base.join("wait.json");
+        let action =
+            json!({"version":1,"operation":prepared["operation"],"key":"review","kind":"start"});
+        write(&request, &json!({"action":action}));
+        // A prepared, not-yet-dispatched action first reports that fact. Once
+        // acknowledged, the observer stays quiet until something changes.
+        let initial = action::run(ActionCommand::Wait, &root, &request)
+            .await
+            .unwrap();
+        write(
+            &request,
+            &json!({"action":action,"afterCursor":initial["cursor"]}),
+        );
+        let manifest = f.file.clone();
+        let args = vec![
+            "action".into(),
+            "wait".into(),
+            root.to_str().unwrap().into(),
+            request.to_str().unwrap().into(),
+        ];
+        let waiting = tokio::spawn(async move { invoke(&manifest, "f1", &args).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        assert!(f.change(0, Mode::Hold).is_ok());
+        waiting.abort();
+        let _ = waiting.await;
     }
     #[test]
     fn irreversible_binding_latch_can_be_set_without_reopening_ingress() {

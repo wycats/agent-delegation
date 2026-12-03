@@ -26,16 +26,19 @@ The manifest has three modes:
 | Mode | Behavior |
 | --- | --- |
 | `passthrough` | Invoke the digest-verified preserved original with the original arguments. |
-| `hold` | Allow local status, result and original-action recovery reads; refuse preparation, joins, launches, reconciliation and all saved-receipt transport. |
+| `hold` | Allow local status, wait, result and original-action recovery reads; refuse preparation, joins, launches, reconciliation and all saved-receipt transport. |
 | `active` | Use declared shared stores for managed actions; allow only explicitly declared saved receipt pairs. |
 
-Every invocation holds a shared deployment lease. A revisioned update needs
+Invocations hold a shared deployment lease through validation. A read-only
+`action wait` releases it before waiting, retaining its authorized observation
+scope; it cannot dispatch or block a later hold. Other invocations retain the
+lease through completion. A revisioned update needs
 the exclusive lease and refuses while an invocation still holds it. Publishing
 `hold` therefore closes both sides of a prepare/launch gap: a later launch
 cannot send or even add a paused-refusal journal after the final capture.
 Reconciliation is held because it can retain new evidence. `action recover`
 here means local original-action recovery, not coordinator service recovery.
-`action status`, `action result`, and `action recover` stay local. They do not
+`action status`, `action wait`, `action result`, and `action recover` stay local. They do not
 join a store, connect to an editor, or create another dispatch claim.
 
 Detached owners already launched before the hold still exist independently.

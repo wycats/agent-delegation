@@ -45,6 +45,112 @@ async function writeNodeFixture(
   nodeFixtures.add(file);
 }
 
+test("wait validates the response and cancels only its observer child", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-wait-"));
+  try {
+    const executable = path.join(root, "fixture.cjs");
+    await writeNodeFixture(executable, `
+const fs = require('node:fs');
+const [verb, store, file] = process.argv.slice(3);
+const request = JSON.parse(fs.readFileSync(file, 'utf8'));
+fs.writeFileSync(store + '/called', JSON.stringify({verb, request, parent: process.env.AGENT_DELEGATION_WAIT_PARENT, stdinIsDevice: fs.fstatSync(0).isCharacterDevice()}));
+if (request.afterCursor === 'block') setInterval(() => {}, 1000);
+else process.stdout.write(fs.readFileSync(store + '/response', 'utf8'));
+`);
+    const native = new NativeDelegation(executable, root, {});
+    const action = { version: 1 as const, operation: "op", key: "review", kind: "start" as const };
+    const request = { action, afterCursor: "prior" };
+    const response = { version: 1, action, cursor: "next", notifications: [{ kind: "signal", key: "ready", data: null }], snapshot: null };
+    await fs.writeFile(path.join(root, "response"), JSON.stringify(response));
+    assert.deepEqual(await native.wait(request), response);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, "called"), "utf8")), { verb: "wait", request, parent: "1", stdinIsDevice: false });
+    for (const invalid of [
+      { ...response, action: { ...action, key: "other" } },
+      { ...response, cursor: "" },
+      { ...response, notifications: [] },
+      { ...response, notifications: [{ kind: "tick", key: "x", data: null }] },
+      { ...response, notifications: [{ kind: "signal", key: "x" }] },
+      { ...response, snapshot: {} },
+    ]) {
+      await fs.writeFile(path.join(root, "response"), JSON.stringify(invalid));
+      await assert.rejects(native.wait(request), /invalid response/);
+    }
+    const owner = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+    try {
+      const controller = new AbortController();
+      const pending = native.wait({ action, afterCursor: "block" }, controller.signal);
+      while (JSON.parse(await fs.readFile(path.join(root, "called"), "utf8")).request.afterCursor !== "block")
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort();
+      await assert.rejects(pending, (error: any) => error.name === "AbortError");
+      assert.equal(owner.exitCode, null);
+      assert.equal(owner.signalCode, null);
+      await assert.rejects(native.invoke("launch", {}, new AbortController().signal), /only for wait/);
+    } finally { owner.kill(); }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("real wait observer releases its subscription when only its parent dies", {
+  skip: !process.env.AGENT_DELEGATION_BINARY,
+  timeout: 15000,
+}, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "delegation-parent-death-"));
+  let parent: childProcess.ChildProcess | undefined;
+  let observerPid: number | undefined;
+  try {
+    const binary = process.env.AGENT_DELEGATION_BINARY!;
+    const native = new NativeDelegation(binary, path.join(root, "store"), {});
+    const call = {
+      reference: { runId: "run", stepId: "wait" }, submissionId: "submission",
+      callId: "call", recordedInput: { prompt: "review" },
+    } as ProductToolInvocation;
+    const actions = native.forCall(call);
+    await actions.prepare(["review"]);
+    const submission = await actions.start("review", { target: "unknown", prompt: "review" });
+    assert.equal(submission.status, "rejected");
+    const signalPath = path.join(root, "handoff");
+    const initial = await native.wait({ action: submission.action, signals: [{ name: "handoff", path: signalPath }] });
+    const request = { action: submission.action, afterCursor: initial.cursor, signals: [{ name: "handoff", path: signalPath }] };
+    const pidFile = path.join(root, "observer-pid");
+    const source = `
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import fs from 'node:fs';
+const originalSpawn = childProcess.spawn;
+childProcess.spawn = (...args) => { const child = originalSpawn(...args); fs.writeFileSync(process.argv[4], String(child.pid)); return child; };
+syncBuiltinESMExports();
+const { NativeDelegation } = await import(process.argv[5]);
+await new NativeDelegation(process.argv[1], process.argv[2], {}).wait(JSON.parse(process.argv[3]));
+`;
+    parent = spawnProcess(process.execPath, ["--input-type=module", "-e", source, binary, native.store, JSON.stringify(request), pidFile, new URL("./native.ts", import.meta.url).href], { stdio: "ignore" });
+    const directory = path.join(native.store, submission.action.operation);
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      if (parent.exitCode !== null || parent.signalCode !== null) throw new Error("wait parent exited before it acquired the subscription");
+      const names = await fs.readdir(directory);
+      const saved = names.find((name) => name.startsWith("wait-") && name.endsWith(".json"));
+      if (saved) {
+        const outbox = JSON.parse(await fs.readFile(path.join(directory, saved), "utf8"));
+        if (outbox.acknowledged === outbox.sequence && outbox.pending.length === 0) break;
+      }
+      if (Date.now() >= deadline) throw new Error("wait parent did not acknowledge its cursor");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    observerPid = Number(await fs.readFile(pidFile, "utf8"));
+    const closed = new Promise<void>((resolve) => parent!.once("close", () => resolve()));
+    parent.kill("SIGKILL");
+    await closed;
+    await fs.writeFile(signalPath, "handoff");
+    // Recovery is one production call; the observer absorbs its own EOF race.
+    const result = await native.wait(request, AbortSignal.timeout(7000));
+    assert.ok(result.notifications.some((notification) => notification.kind === "signal"));
+  } finally {
+    parent?.kill("SIGKILL");
+    if (observerPid) { try { process.kill(observerPid, "SIGKILL"); } catch {} }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("bridge rejects lossy values before invoking the executable", async () => {
   const native = new NativeDelegation("/must/not/be/executed", "/unused", {});
   const cycle: Record<string, unknown> = {};
@@ -523,6 +629,8 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
         { ...status, owner: { ...status.owner, skills: "available" } },
         { ...status, owner: { ...status.owner, resourceReads: -1 } },
         { ...status, observation: { ...status.observation, inputNeeded: 0 } },
+        { ...status, observation: { ...status.observation, attentionDigest: 42 } },
+        { ...status, observation: { ...status.observation, attentionDigest: "" } },
         {
           ...status,
           observation: { ...status.observation, pendingApprovals: -1 },
@@ -881,6 +989,8 @@ process.stdout.write(fs.readFileSync(process.argv[4] + '/reply.json'))
     // Each variant arrives unchanged: no field is stripped or reinterpreted.
     for (const [verb, value] of [
       ["status", status],
+      ["status", { ...status, observation: { ...status.observation, attentionDigest: null } }],
+      ["status", { ...status, observation: { ...status.observation, attentionDigest: "digest" } }],
       ["result", unknown],
       ["result", terminal],
       ["reconcile", reconciled],

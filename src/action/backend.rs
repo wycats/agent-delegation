@@ -288,6 +288,7 @@ pub(super) struct Ahp {
     pub rejected: bool,
     pub pending_approvals: Option<u64>,
     pub input_needed: Option<bool>,
+    pub attention_digest: Option<String>,
     rpc_failure: Option<RpcFailure>,
     pub setup_failure: Option<SetupDiagnostic>,
 }
@@ -487,6 +488,7 @@ impl Ahp {
             rejected: false,
             pending_approvals: None,
             input_needed: None,
+            attention_digest: None,
             rpc_failure: None,
             setup_failure: None,
         }
@@ -1037,6 +1039,7 @@ mod tests {
             rejected: false,
             pending_approvals: None,
             input_needed: None,
+            attention_digest: None,
             rpc_failure: None,
             setup_failure: None,
         };
@@ -1435,6 +1438,19 @@ impl AssignmentBackend for Ahp {
                 && (request["turnId"] == a.turn_id || request["kind"] == "chatInput")
                 && request["kind"] != "toolClientExecution"
         }));
+        let mut attention: Vec<String> = requests
+            .into_iter()
+            .flatten()
+            .filter(|request| {
+                request["chat"] == *chat
+                    && (request["turnId"] == a.turn_id || request["kind"] == "chatInput")
+                    && request["kind"] != "toolClientExecution"
+            })
+            .map(|request| serde_json::to_string(request).unwrap())
+            .collect();
+        attention.sort();
+        self.attention_digest = (!attention.is_empty())
+            .then(|| hash(serde_json::to_string(&attention).unwrap().as_bytes()));
         let state = self.snapshot(chat).await?;
         if self.rejected {
             return Err("host rejected the exact turn".into());

@@ -560,7 +560,7 @@ async fn main() {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "agent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google> <command> [arguments]\nagent-delegation action <prepare|start|launch|status|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help"
+            "agent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google> <command> [arguments]\nagent-delegation action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {

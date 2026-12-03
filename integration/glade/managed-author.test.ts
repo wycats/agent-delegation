@@ -68,12 +68,12 @@ test("model declarations give closed, complete reference schemas", () => {
   const tools = managedReviewTools(
     new NativeDelegation("/must/not/be/executed", "/unused", {}),
   );
-  function closedObject(schema: any) {
+  function closedObject(schema: any, optional: string[] = []) {
     assert.equal(schema.type, "object");
     assert.ok(schema.properties, "Provider must see named object fields");
     assert.deepEqual(
       [...schema.required].sort(),
-      Object.keys(schema.properties).sort(),
+      Object.keys(schema.properties).filter((key) => !optional.includes(key)).sort(),
     );
     assert.equal(schema.additionalProperties, false);
     for (const child of Object.values(schema.properties) as any[])
@@ -81,7 +81,7 @@ test("model declarations give closed, complete reference schemas", () => {
   }
   for (const tool of tools) {
     const schema = tool.declaration.inputSchema as any;
-    closedObject(schema);
+    closedObject(schema, tool.declaration.name === "wait_review" ? ["afterCursor", "checkpointAt"] : []);
     if (tool.declaration.name === "start_review") continue;
     const field =
       tool.declaration.name === "collect_review" ? "assignment" : "action";
@@ -262,6 +262,8 @@ test("reference tools preserve exact references and reject malformed input befor
       ? "result"
       : tool.declaration.name === "inspect_review"
         ? "status"
+        : tool.declaration.name === "wait_review"
+        ? "wait"
         : "reconcile";
     for (const invalid of [
       {},
@@ -345,4 +347,31 @@ test("reopening a recorded start reads its original result without restarting wo
     assert.deepEqual(result.output, { type: "json", value: submission });
     assert.deepEqual(calls, ["recover"]);
   }
+});
+
+test("wait recovery uses the exact recorded input and host-owned signal configuration", async () => {
+  const action = { version: 1 as const, operation: "saved", key: "review", kind: "start" as const };
+  const recordedInput = { action, afterCursor: "opaque", checkpointAt: "2026-12-03T12:00:00Z" };
+  const calls: { request: unknown; signal: AbortSignal | undefined }[] = [];
+  class WaitDelegation extends NativeDelegation {
+    override async invoke<T>(verb: string, request: unknown, signal?: AbortSignal): Promise<T> {
+      assert.equal(verb, "wait");
+      calls.push({ request, signal });
+      return { version: 1, action, cursor: "next", notifications: [{ kind: "checkpoint", key: "k", data: null }], snapshot: null } as T;
+    }
+  }
+  const tool = managedReviewTools(new WaitDelegation("/unused", "/unused", {}), {
+    subscription: "reviewer", signals: [{ name: "ready", path: "/host/ready" }],
+  }).find((entry) => entry.declaration.name === "wait_review")!;
+  assert.match(tool.declaration.description!, /one standalone wait/);
+  assert.match(tool.declaration.description!, /only after every call finishes/);
+  const first = new AbortController().signal;
+  const recovery = new AbortController().signal;
+  const call = { input: recordedInput, recordedInput, signal: first } as ProductToolInvocation;
+  const initial = await tool.execute(call, undefined as never);
+  const resumed = await tool.recover!({ original: call, reference: { runId: "later", stepId: "wait" }, startedAt: 0, signal: recovery });
+  assert.deepEqual(resumed, initial);
+  const request = { ...recordedInput, subscription: "reviewer", signals: [{ name: "ready", path: "/host/ready" }] };
+  assert.deepEqual(calls, [{ request, signal: first }, { request, signal: recovery }]);
+  await assert.rejects(tool.execute({ ...call, recordedInput: { ...recordedInput, signals: [{ name: "bad", path: "/arbitrary" }] } }, undefined as never), ZodError);
 });

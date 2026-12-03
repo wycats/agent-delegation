@@ -10,6 +10,11 @@ const reference = z.strictObject({
 });
 const startInput = z.strictObject({ target: z.string(), prompt: z.string() });
 const actionInput = z.strictObject({ action: reference });
+const waitInput = z.strictObject({
+  action: reference,
+  afterCursor: z.string().optional(),
+  checkpointAt: z.string().optional(),
+});
 const collectionInput = z.strictObject({ assignment: reference });
 // The model and runtime receive the same closed shape. This target uses enum
 // for literals and no schema dialect marker, including for nested references.
@@ -27,7 +32,16 @@ const outcome = (value: unknown): ProductToolOutcome => ({
 /** Host-managed reviews. Product authors hold references, never owner processes. */
 export function managedReviewTools(
   delegation: NativeDelegation,
+  options: { subscription?: string; signals?: readonly { name: string; path: string }[] } = {},
 ): ProductTool[] {
+  async function wait(input: unknown, signal: AbortSignal) {
+    const request = waitInput.parse(input);
+    return outcome(await delegation.wait({
+      ...request,
+      ...(options.subscription === undefined ? {} : { subscription: options.subscription }),
+      ...(options.signals === undefined ? {} : { signals: options.signals }),
+    }, signal));
+  }
   async function inspect(input: unknown) {
     const status = await delegation.status(actionInput.parse(input).action);
     const { pid: _pid, connected: _connected, ...owner } = status.owner;
@@ -75,12 +89,23 @@ export function managedReviewTools(
         type: "function",
         name: "inspect_review",
         description:
-          "Read saved transport, skill-service, and exact-turn evidence without taking over or making a fresh remote query. owner.state concerns the local service process; owner.updatedAt is only local publication. observation.observedAt is the last matching turn snapshot and lastChangedAt is its last content change. An active snapshot or connected transport does not prove inference is running. Provider health stays unknown without a direct signal. owner.state needs-recovery is repaired only by the host's coordinator; owner.service and owner.recovery report what it did. observation.acceptedTurn is how saved history replays the accepted turn, not a result.",
+          "Read saved transport, skill-service, and exact-turn evidence without taking over or making a fresh remote query. Prefer wait_review while waiting for a meaningful change. owner.state concerns the local service process; owner.updatedAt is only local publication. observation.observedAt is the last matching turn snapshot and lastChangedAt is its last content change. An active snapshot or connected transport does not prove inference is running. Provider health stays unknown without a direct signal. owner.state needs-recovery is repaired only by the host's coordinator; owner.service and owner.recovery report what it did. observation.acceptedTurn is how saved history replays the accepted turn, not a result.",
         inputSchema: inputSchema(actionInput),
       },
       executionMode: "parallel",
       execute: ({ input }) => inspect(input),
       recover: ({ original }) => inspect(original.recordedInput),
+    },
+    {
+      declaration: {
+        type: "function",
+        name: "wait_review",
+        description: "Wait quietly for actionable review changes. Issue one standalone wait only after consuming other tool results; do not batch indefinite waits together or with immediate work, because the model receives a tool batch only after every call finishes. Pass the returned cursor as afterCursor on the next wait to acknowledge notifications. A checkpointAt timestamp requests a one-time checkpoint. Collect the review when it is terminal.",
+        inputSchema: inputSchema(waitInput),
+      },
+      executionMode: "parallel",
+      execute: (call) => wait(call.recordedInput, call.signal),
+      recover: ({ original, signal }) => wait(original.recordedInput, signal),
     },
     {
       declaration: {

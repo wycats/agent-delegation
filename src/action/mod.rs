@@ -20,6 +20,7 @@ pub(crate) use migration::{MigrationGuard, migration_guard};
 mod store;
 mod types;
 mod validate;
+mod wait;
 
 use crate::invocation::{ActionCommand, AdmissionCommand};
 use backend::{Ahp, AssignmentBackend, Role};
@@ -314,6 +315,7 @@ pub(crate) async fn run(command: ActionCommand, root: &Path, request: &Path) -> 
             let req: Reconcile = read(request)?;
             runtime::status(&store, &req.action)
         }
+        ActionCommand::Wait => wait::run(&store, read(request)?).await,
         ActionCommand::Recover => {
             let req: Recover = read(request)?;
             recover_expected(&store, &req.original, req.expected_start.as_ref())

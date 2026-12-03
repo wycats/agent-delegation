@@ -1,5 +1,9 @@
 # Native action recovery wire interface
 
+`action wait` observes local evidence and returns actionable notifications with
+durable acknowledgement cursors. See [waiting and coordination](waiting-and-coordination.md)
+for the request/response contract and recovery behavior.
+
 This slice starts independent assignments through AHP 1.1 against a selected
 local editor route. `start` is synchronous and rejects client-served plugin
 routes. `launch` opts into a detached native owner that serves required skills

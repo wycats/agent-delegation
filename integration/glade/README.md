@@ -1,5 +1,9 @@
 # Delegate independent reviews through Glade
 
+Use `wait_review` for pending dependencies: actionable notifications and resumable
+cursors replace periodic model wake-ups. See [waiting and coordination](../../docs/waiting-and-coordination.md)
+for host-supplied signals, recovery, cancellation, and messaging rules.
+
 Use `managedReviewTools` to let a Glade caller start a review, move on, inspect it
 from another conversation, and collect its exact result later. The native host
 owns the delegate connection and skill service until the result is retained.

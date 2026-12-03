@@ -86,6 +86,8 @@ pub(super) struct Health {
     last_resource_read_at: Option<String>,
     pending_approvals: Option<u64>,
     input_needed: Option<bool>,
+    #[serde(default)]
+    attention_digest: Option<String>,
     updated_at: String,
     detail: Option<String>,
     #[serde(default)]
@@ -209,6 +211,7 @@ impl Health {
         }
         self.pending_approvals = backend.pending_approvals;
         self.input_needed = backend.input_needed;
+        self.attention_digest = backend.attention_digest.clone();
     }
     pub(super) fn save(&mut self, store: &Store, reference: &ActionRef) -> Result<()> {
         self.updated_at = chrono::Utc::now().to_rfc3339();
@@ -229,6 +232,7 @@ impl Health {
         self.observed = false;
         self.pending_approvals = None;
         self.input_needed = None;
+        self.attention_digest = None;
         self.detail = Some(detail.into());
     }
 }
@@ -813,6 +817,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "turnId":a.map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
             "localSettlement":terminal.and_then(settlement::local_settlement),
             "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
+            "attentionDigest":observed.and_then(|h|h.attention_digest.as_deref()),
             "inputNeeded":if terminal.is_some() { Some(false) } else { observed.and_then(|h|h.input_needed) },
         }
     });

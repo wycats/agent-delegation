@@ -311,7 +311,7 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         "action" => {
             let [command, store, request] = rest else {
                 return Err(
-                    "use action <prepare|start|launch|status|recover|reconcile|result> <store> <request.json>"
+                    "use action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>"
                         .into(),
                 );
             };
@@ -322,6 +322,7 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
                 "owner" => ActionCommand::Owner,
                 "service" => ActionCommand::Service,
                 "status" => ActionCommand::Status,
+                "wait" => ActionCommand::Wait,
                 "recover" => ActionCommand::Recover,
                 "reconcile" => ActionCommand::Reconcile,
                 "result" => ActionCommand::Result,

@@ -78,6 +78,8 @@ pub enum ActionCommand {
     Recover,
     Reconcile,
     Result,
+    /// Wait locally for an actionable change; never acquire dispatch authority.
+    Wait,
     /// Offline validation of a pinned literal host reply against its journal.
     ValidateSaved,
 }
