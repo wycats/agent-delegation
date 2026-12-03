@@ -399,6 +399,63 @@ fn continuation_approval(
     Ok(())
 }
 
+/// Ownership metadata only: no filesystem access, host reads or publication.
+fn continuation_ownership_state(
+    a: &ActionRecord,
+    prior: &ActionRecord,
+    session: &Value,
+    plugin_uri: Option<&str>,
+) -> std::result::Result<ContinuationReadiness, SetupCode> {
+    let clients = session["activeClients"]
+        .as_array()
+        .ok_or(SetupCode::OwnershipUnreported)?;
+    if clients
+        .iter()
+        .any(|c| c["clientId"].as_str().is_none_or(str::is_empty))
+    {
+        return Err(SetupCode::OwnershipUnreported);
+    }
+    if clients
+        .iter()
+        .any(|c| c["clientId"] != a.client_id && c["clientId"] != prior.client_id)
+    {
+        return Err(SetupCode::ConversationOccupied);
+    }
+    let predecessor_present = clients.iter().any(|c| c["clientId"] == prior.client_id);
+    let predecessor_nonce = crate::assignment::plugin::nonce(
+        prior.route.get("pluginRevision").and_then(Value::as_str),
+        &prior.client_id,
+    );
+    if let Some(plugin_uri) = plugin_uri
+        && session["customizations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| {
+                c["clientId"] != a.client_id
+                    // Active-client removal and merged-customization cleanup
+                    // are separate host updates. The exact retired declaration
+                    // can remain cached. Native preparation already holds its
+                    // lifetime lease and verified its captured plugin bytes.
+                    // This exception is not skill readiness: the new owner's
+                    // own client/nonce must load before anything is queued.
+                    && !(c["type"] == "plugin"
+                        && c["id"] == plugin_uri
+                        && c["uri"] == plugin_uri
+                        && c["clientId"] == prior.client_id
+                        && c["nonce"] == predecessor_nonce)
+                    && (c["id"] == plugin_uri || c["uri"] == plugin_uri)
+            })
+    {
+        return Err(SetupCode::PluginCollision);
+    }
+    Ok(if predecessor_present {
+        ContinuationReadiness::WaitingForPredecessor
+    } else {
+        ContinuationReadiness::Ready
+    })
+}
+
 /// Cancelling SinkExt::send does not remove a buffered frame from the sink.
 /// Destroy a failed transport before its admission lease can be released; a
 /// later observation must never flush the old prompt after pause acknowledges.
@@ -1241,40 +1298,13 @@ impl Ahp {
         prior: &ActionRecord,
         session: &Value,
     ) -> Result<ContinuationReadiness> {
-        let clients = session["activeClients"]
-            .as_array()
-            .ok_or_else(|| self.continuation_error(SetupCode::OwnershipUnreported))?;
-        if clients
-            .iter()
-            .any(|c| c["clientId"].as_str().is_none_or(str::is_empty))
-        {
-            return Err(self.continuation_error(SetupCode::OwnershipUnreported));
-        }
-        if clients
-            .iter()
-            .any(|c| c["clientId"] != a.client_id && c["clientId"] != prior.client_id)
-        {
-            return Err(self.continuation_error(SetupCode::ConversationOccupied));
-        }
-        let predecessor_present = clients.iter().any(|c| c["clientId"] == prior.client_id);
-        if let Some(plugin) = &self.plugin
-            && session["customizations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|c| {
-                    c["clientId"] != a.client_id
-                        && !(predecessor_present && c["clientId"] == prior.client_id)
-                        && (c["id"] == plugin.uri || c["uri"] == plugin.uri)
-                })
-        {
-            return Err(self.continuation_error(SetupCode::PluginCollision));
-        }
-        Ok(if predecessor_present {
-            ContinuationReadiness::WaitingForPredecessor
-        } else {
-            ContinuationReadiness::Ready
-        })
+        continuation_ownership_state(
+            a,
+            prior,
+            session,
+            self.plugin.as_ref().map(|p| p.uri.as_str()),
+        )
+        .map_err(|code| self.continuation_error(code))
     }
 
     async fn check_continuation(
@@ -1924,6 +1954,162 @@ mod tests {
         assert!(!diagnostic.to_string().contains("private-content"));
         assert!(!reason.contains("fixture-secret"));
         assert!(reason.ends_with("No prompt was sent."));
+    }
+
+    fn ownership_fixture() -> (ActionRecord, ActionRecord, Value, &'static str) {
+        let prior = ActionRecord {
+            request: Request {
+                kind: "start".into(),
+                target: "fixture".into(),
+                prompt: "prior".into(),
+                predecessor: None,
+            },
+            request_digest: "fixture".into(),
+            route: json!({"pluginRevision":"fixture-revision"}),
+            route_digest: "fixture".into(),
+            owner: "prior".into(),
+            session: "ahp-session:/fixture".into(),
+            turn_id: "prior-turn".into(),
+            client_id: "prior-client".into(),
+            client_seq: 1,
+            progress: Stage::Accepted {
+                chat: "ahp-chat:/fixture".into(),
+            },
+            terminal: Some(json!({"id":"prior-turn","state":"complete"})),
+            delivery: None,
+        };
+        let mut action = prior.clone();
+        action.client_id = "next-client".into();
+        let uri = "file:///fixture/skills";
+        // The actual fd90 cache shape: inactive original client, retained
+        // merged plugin with its original client-specific nonce and load.
+        let session = json!({"activeClients":[],"customizations":[{
+            "type":"plugin","id":uri,"uri":uri,"name":"fixture skills","enabled":true,
+            "clientId":"prior-client","nonce":"fixture-revision:prior-client:resource-base64-v1",
+            "load":{"kind":"loaded"},"children":[{"type":"skill","name":"rule"}]
+        }]});
+        (action, prior, session, uri)
+    }
+
+    #[test]
+    fn exact_retired_predecessor_plugin_metadata_allows_new_owner_preflight() {
+        let (a, prior, session, uri) = ownership_fixture();
+        let observed = continuation_ownership_state(&a, &prior, &session, Some(uri));
+        let diagnostic = observed
+            .as_ref()
+            .err()
+            .map(|code| serde_json::to_value(code).unwrap());
+        assert!(
+            matches!(observed, Ok(ContinuationReadiness::Ready)),
+            "{diagnostic:?}"
+        );
+        let mut waiting = session.clone();
+        waiting["activeClients"] = json!([{"clientId":prior.client_id}]);
+        assert!(matches!(
+            continuation_ownership_state(&a, &prior, &waiting, Some(uri)),
+            Ok(ContinuationReadiness::WaitingForPredecessor)
+        ));
+    }
+
+    #[test]
+    fn retired_plugin_exemption_never_accepts_foreign_ownerless_or_changed_provenance() {
+        let (a, prior, original, uri) = ownership_fixture();
+        for (field, value) in [
+            ("type", json!("directory")),
+            ("id", json!("different")),
+            ("uri", json!("file:///different")),
+            ("clientId", json!("foreign-client")),
+            ("clientId", Value::Null),
+            ("nonce", json!("different")),
+            ("nonce", Value::Null),
+        ] {
+            let mut session = original.clone();
+            session["customizations"][0][field] = value;
+            assert!(
+                matches!(
+                    continuation_ownership_state(&a, &prior, &session, Some(uri)),
+                    Err(SetupCode::PluginCollision)
+                ),
+                "{field}"
+            );
+        }
+        let mut session = original;
+        session["customizations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("clientId");
+        assert!(matches!(
+            continuation_ownership_state(&a, &prior, &session, Some(uri)),
+            Err(SetupCode::PluginCollision)
+        ));
+        let (_, _, mut session, _) = ownership_fixture();
+        let mut foreign = session["customizations"][0].clone();
+        foreign["clientId"] = json!("foreign-client");
+        session["customizations"]
+            .as_array_mut()
+            .unwrap()
+            .push(foreign);
+        assert!(matches!(
+            continuation_ownership_state(&a, &prior, &session, Some(uri)),
+            Err(SetupCode::PluginCollision)
+        ));
+    }
+
+    #[test]
+    #[ignore = "explicit private metadata replay; never connects or serves resources"]
+    fn replay_private_continuation_ownership_snapshot() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Snapshot {
+            action: ActionRecord,
+            predecessor: ActionRecord,
+            session: Value,
+            plugin_uri: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            version: u32,
+            snapshots: Vec<Snapshot>,
+        }
+        let path = std::env::var_os("AGENT_DELEGATION_OWNERSHIP_FIXTURE")
+            .expect("explicit private fixture path required");
+        let input: Input = serde_json::from_reader(
+            std::fs::File::open(path).expect("private fixture unavailable"),
+        )
+        .expect("invalid private fixture");
+        assert_eq!(input.version, 1);
+        assert!(!input.snapshots.is_empty());
+        for snapshot in input.snapshots {
+            assert_eq!(snapshot.action.session, snapshot.predecessor.session);
+            assert_eq!(
+                snapshot.action.route_digest,
+                snapshot.predecessor.route_digest
+            );
+            let root = snapshot.action.route["pluginRoot"]
+                .as_str()
+                .expect("captured plugin root required");
+            assert_eq!(
+                url::Url::from_file_path(root)
+                    .expect("absolute captured root")
+                    .as_str(),
+                snapshot.plugin_uri
+            );
+            let observed = continuation_ownership_state(
+                &snapshot.action,
+                &snapshot.predecessor,
+                &snapshot.session,
+                Some(&snapshot.plugin_uri),
+            );
+            let diagnostic = observed
+                .as_ref()
+                .err()
+                .map(|code| serde_json::to_value(code).unwrap());
+            assert!(
+                matches!(observed, Ok(ContinuationReadiness::Ready)),
+                "{diagnostic:?}"
+            );
+        }
     }
 
     #[tokio::test]

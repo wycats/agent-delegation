@@ -305,6 +305,14 @@ client's normal disconnect cleanup; it never removes another client. Its own
 new active client is registered additively. It rechecks before queueing and
 continues serving required skills while the contribution waits and runs.
 
+The host may retain the predecessor's merged plugin declaration after removing
+that client from active ownership. Native tolerates only that exact declaration:
+plugin type, both ID and URI, original client ID, and original client-specific
+nonce must match. The held lifetime lease and plugin fingerprint checks still
+apply. Cached old load status never establishes successor readiness: its own
+new client and nonce must load the required skills before enqueueing. Foreign,
+ownerless or changed declarations still refuse.
+
 Current approval verification supports the still-default chat without its own
 configuration schema. Nondefault chats and schema-bearing chats refuse with
 `approval-policy-unreported`. Mismatched or insufficient approval evidence also

@@ -43,6 +43,64 @@ async fn predecessor(f: &Fixture, host: &Host, store: &Path) -> (Work, PathBuf, 
 }
 
 #[tokio::test]
+async fn retired_predecessor_plugin_cache_is_replaced_and_served_before_enqueue() {
+    let f = Fixture::new();
+    let host = f.host("live", Saved::default());
+    f.publish(&[&host]);
+    let store = f.dir.join("actions");
+    let (prior, _, original_result) = predecessor(&f, &host, &store).await;
+    let original_bytes = fs::read(&prior.record).unwrap();
+    let retired_plugin = host.with(|state| {
+        state.require_own_plugin_for_queue = true;
+        let session = state.saved.sessions.get_mut(prior.session()).unwrap();
+        // fd90 can remove activeClients while its last merged customization
+        // remains in cached session state. Preserve that exact old declaration.
+        session.owner.clear();
+        session.plugin.clone().unwrap()
+    });
+    assert_eq!(retired_plugin["clientId"], prior.action["clientId"]);
+    let req = request(&prior, "retired-plugin-follow-up");
+    let reference = prepare(&f, &store, &req).await;
+    let accepted = f.action("launch", &store, req.clone()).await;
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    let next = work(&store, &reference);
+    host.with(|state| {
+        let plugin = state.saved.sessions[prior.session()]
+            .plugin
+            .as_ref()
+            .unwrap();
+        assert_eq!(plugin["clientId"], next.action["clientId"]);
+        assert_ne!(plugin["nonce"], retired_plugin["nonce"]);
+        assert_eq!(state.publications.len(), 1);
+        assert_eq!(state.queue_submissions.len(), 1);
+        state.read(next.session(), "new-owner-skill", "skills/rule/SKILL.md");
+    });
+    eventually("new owner's skill read", || async {
+        host.with(|state| {
+            state.reads.iter().any(|read| {
+                read["purpose"] == "new-owner-skill"
+                    && read["clientId"] == next.action["clientId"]
+                    && read["body"] == SKILL
+            })
+        })
+        .then_some(())
+        .ok_or_else(|| "skill not served by successor".into())
+    })
+    .await;
+    host.finish(next.session(), true);
+    collected(&f, &next).await;
+    owner_state(&f, &next, "stopped").await;
+    assert_eq!(fs::read(&prior.record).unwrap(), original_bytes);
+    assert_eq!(
+        f.action("result", &store, json!({"assignment":prior.reference}))
+            .await,
+        original_result
+    );
+    assert_eq!(f.action("launch", &store, req).await, accepted);
+    assert_eq!(host.with(|state| state.queue_submissions.len()), 1);
+}
+
+#[tokio::test]
 async fn continuation_has_a_distinct_result_and_replay_preserves_original_route_and_terminal() {
     let f = Fixture::new();
     let host = f.host("live", Saved::default());

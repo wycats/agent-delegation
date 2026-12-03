@@ -120,6 +120,7 @@ struct State {
     race_external_on_queue: bool,
     without_accepted_turn_mapping: bool,
     saved_queries: usize,
+    require_own_plugin_for_queue: bool,
 }
 
 impl State {
@@ -371,6 +372,28 @@ impl State {
                 match action["type"].as_str().unwrap() {
                     "chat/pendingMessageSet" => {
                         assert_eq!(action["kind"], "queued");
+                        if self.require_own_plugin_for_queue {
+                            let session = self
+                                .saved
+                                .sessions
+                                .values()
+                                .find(|s| s.chat == channel)
+                                .unwrap();
+                            let plugin = session.plugin.as_ref().unwrap();
+                            assert_eq!(
+                                plugin["clientId"],
+                                client.as_str(),
+                                "retired metadata cannot serve a new turn"
+                            );
+                            assert_eq!(plugin["loaded"], true);
+                            assert!(
+                                self.reads
+                                    .iter()
+                                    .any(|read| read["clientId"] == client.as_str()
+                                        && read["purpose"] == "manifest"),
+                                "new owner must serve its plugin before enqueue"
+                            );
+                        }
                         if self.race_external_on_queue {
                             let session = self
                                 .saved
