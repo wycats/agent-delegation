@@ -630,7 +630,7 @@ async fn run_inner(
             return Err("saved pair differs from the deployment conversation or effective route");
         }
     }
-    let shared = crate::action::admission::saved_operation(config_path, &path)
+    let mut shared = crate::action::admission::saved_operation(config_path, &path)
         .map_err(|_| "shared saved-pair binding is unavailable, incomplete, or paused")?;
     if let Some(control) = shared_control {
         if shared
@@ -668,6 +668,17 @@ async fn run_inner(
     if matches!(mode, AssignmentCommand::Watch) && receipt["attempt"]["outcome"] == "rejected" {
         report_rejected(&receipt);
         return Ok(());
+    }
+    if matches!(
+        mode,
+        AssignmentCommand::Submit(_) | AssignmentCommand::Watch | AssignmentCommand::Inspect
+    ) && let Some(shared) = &mut shared
+    {
+        // Inspect reattaches the saved client and serves its skills, just as
+        // Watch does. Only Check uses a fresh passive observer.
+        shared
+            .reserve_conversation()
+            .map_err(|_| "conversation has another native owner or saved operator")?;
     }
     let instance = if migrated_provider.is_some() || shared.is_some() {
         &config.target.instance_id
@@ -766,7 +777,7 @@ pub(crate) async fn run_saved_chat(
     let mut config = Config::read(config_path, &receipt)?;
     let binding = Binding::read(&path, &receipt)?;
     let migrated = migration::saved_override(config_path, &path, &mut config, &receipt)?.is_some();
-    let shared = crate::action::admission::saved_operation(config_path, &path)
+    let mut shared = crate::action::admission::saved_operation(config_path, &path)
         .map_err(|_| "shared saved-pair binding is unavailable, incomplete, or paused")?;
     if let Some(shared) = &shared {
         shared.apply(&mut config);
@@ -789,6 +800,18 @@ pub(crate) async fn run_saved_chat(
     else {
         return Err("invalid saved chat invocation");
     };
+    if matches!(
+        &command,
+        crate::invocation::ChatCommand::OnChat {
+            action: crate::invocation::ChatAction::Message { .. },
+            ..
+        }
+    ) && let Some(shared) = &mut shared
+    {
+        shared
+            .reserve_conversation()
+            .map_err(|_| "conversation has another native owner or saved operator")?;
+    }
     timeout(
         Duration::from_secs(45),
         crate::run_chat(editor, &session, command, Some(&instance)),

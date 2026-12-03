@@ -93,12 +93,16 @@ impl Store {
         Ok(locked)
     }
     pub fn lock_manifest_ref(&self, reference: &ActionRef) -> Result<Locked> {
-        if reference.version != 1 || reference.kind != "start" || reference.key.is_empty() {
-            return Err("invalid action reference".into());
-        }
+        reference.validate()?;
         let locked = self.lock_id(&reference.operation)?;
         if !locked.record.keys.contains(&reference.key) {
             return Err("action reference is not recorded".into());
+        }
+        if (locked.record.actions.contains_key(&reference.key)
+            || locked.record.rejections.contains_key(&reference.key))
+            && locked.record.reference(&reference.key) != *reference
+        {
+            return Err("action reference kind differs from journal".into());
         }
         Ok(locked)
     }
@@ -139,7 +143,7 @@ impl Store {
                     .record
                     .keys
                     .iter()
-                    .map(|key| ActionRef::new(operation.clone(), key.clone())),
+                    .map(|key| locked.record.reference(key)),
             );
         }
         Ok(references)

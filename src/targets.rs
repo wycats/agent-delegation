@@ -304,6 +304,12 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         return Ok(Invocation::Help(HelpTopic::General));
     };
     match first.as_str() {
+        "capabilities" => {
+            if rest != ["--json"] {
+                return Err("use capabilities --json".into());
+            }
+            Ok(Invocation::Capabilities)
+        }
         "help" | "--help" | "-h" => Ok(Invocation::Help(HelpTopic::General)),
         "claude" => Ok(Invocation::Claude(provider_args(rest, None)?)),
         "google" => Ok(Invocation::Google(provider_args(rest, None)?)),

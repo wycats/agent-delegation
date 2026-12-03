@@ -368,6 +368,43 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn saved_conversation_reservation_excludes_services_but_allows_nested_observers() {
+        let f = Fixture::new();
+        let state = f
+            .command("enroll", f.request(&f.pairs, Value::Null))
+            .await
+            .unwrap();
+        f.command(
+            "resume",
+            json!({"expectedRevision":state["revision"],"pauseId":state["pause"]["id"]}),
+        )
+        .await
+        .unwrap();
+        let pair = &f.pairs[0];
+        let mut service = action::admission::saved_operation(&pair.config, &pair.receipt)
+            .unwrap()
+            .unwrap();
+        service.reserve_conversation().unwrap();
+        // run_saved_chat retains a transport lease before resolving the same
+        // pair through saved_chat. Resolution must not recursively reserve it.
+        let target = super::super::saved_chat(&pair.config, &pair.receipt).unwrap();
+        assert_eq!(target.session, "ahp-session:/one");
+        let mut observer = action::admission::saved_operation(&pair.config, &pair.receipt)
+            .unwrap()
+            .unwrap();
+        assert!(observer.reserve_conversation().is_err());
+        // Different sessions do not exclude one another, even in one scope.
+        let other = &f.pairs[1];
+        let mut independent = action::admission::saved_operation(&other.config, &other.receipt)
+            .unwrap()
+            .unwrap();
+        independent.reserve_conversation().unwrap();
+        drop(service);
+        observer.reserve_conversation().unwrap();
+        observer.reserve_conversation().unwrap();
+    }
+
+    #[tokio::test]
     async fn shared_saved_enrollment_holds_originals_and_every_invocation_keeps_one_generation() {
         let f = Fixture::new();
         let bytes = f

@@ -23,6 +23,7 @@ pub(super) fn setup() -> (TempDir, Store, Start) {
         original: original(),
         key: "fable".into(),
         kind: "start".into(),
+        predecessor: None,
         target: "work-fable".into(),
         config: Some(config),
         prompt: "Review Fable".into(),
@@ -114,6 +115,7 @@ async fn interrupted_start_recovery_validates_the_exact_request_without_changing
             key: req.key.clone(),
             request: Request {
                 kind: req.kind.clone(),
+                predecessor: req.predecessor.clone(),
                 target: req.target.clone(),
                 prompt: req.prompt.clone(),
             },
@@ -380,6 +382,7 @@ fn only_original_owner_can_close_before_turn_dispatch_and_permits_are_one_way() 
     let forged = Owner {
         reference: owner.reference.clone(),
         token: "wrong".into(),
+        _conversation: None,
     };
     assert!(
         forged
@@ -796,6 +799,7 @@ async fn normal_route_rejection_preserves_accepted_sibling_and_all_original_iden
             original: req.original.clone(),
             key: req.key.clone(),
             kind: req.kind.clone(),
+            predecessor: req.predecessor.clone(),
             target: req.target.clone(),
             config: req.config.clone(),
             prompt: req.prompt.clone(),

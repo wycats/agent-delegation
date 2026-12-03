@@ -98,6 +98,13 @@ The AHP client passes the same user-data directory to session and endpoint disco
 
 Managed actions started through the Glade integration keep their references when an editor is replaced or a skill service dies. A coordinator enrolls their stores in one shared runtime, checkpoints current history before switching endpoints, and explicitly restores a dead service. [Shared runtime and recovery](docs/shared-recovery.md)
 
+Adapters can run `agent-delegation capabilities --json` before exposing optional
+operations. The response describes this executable's compiled wire protocols;
+it does not read target configuration or contact an editor, account, or model.
+Use the reported capabilities rather than the package version to select tools.
+An older executable may reject this command; that does not prevent using its
+previously supported commands.
+
 A custom AHP model provider can advertise its own IDs. The client forwards the chosen ID unchanged. A VS Code distribution with the same discovery commands can be selected with `AGENT_DELEGATION_CODE`, for example `code-insiders`. Run the session inventory with the same CLI. On Windows use a command name on PATH or an absolute path to an executable. If discovery fails, check that the `code` on your PATH belongs to the VS Code installation that owns the session and that its `agent --help` lists both discovery commands. If the endpoint is missing or ambiguous, refresh the session inventory and select the intended chat again. To report a problem, share the error string and `code --version` with identifying details removed.
 
 On Windows x64, extract `agent-delegation-windows-x64.zip` and use `.\agent-delegation.exe` with PowerShell variables. On Linux x64, extract `agent-delegation-linux-x64.tar.gz` and run `./agent-delegation`. Windows uses a named pipe. macOS and Linux use a filesystem Unix socket advertised by the local VS Code CLI.

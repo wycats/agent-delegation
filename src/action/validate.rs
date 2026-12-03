@@ -29,7 +29,7 @@ pub(super) fn saved(root: &Path, request: &Path) -> Result<Value> {
     let reference = &req.action;
     if req.version != 1
         || reference.version != 1
-        || reference.kind != "start"
+        || !matches!(reference.kind.as_str(), "start" | "continue")
         || reference.key.is_empty()
         || reference.operation.len() != 64
         || !reference.operation.bytes().all(|b| b.is_ascii_hexdigit())
@@ -52,6 +52,9 @@ pub(super) fn saved(root: &Path, request: &Path) -> Result<Value> {
         .actions
         .get(&reference.key)
         .ok_or("saved validation requires a recorded dispatch action")?;
+    if record.reference(&reference.key) != *reference {
+        return Err("saved validation action kind differs from journal".into());
+    }
     let reply = fs::read(&req.reply.path).map_err(|_| "saved validation reply unavailable")?;
     if hash(&reply) != req.reply.sha256 {
         return Err("saved validation reply digest differs".into());
@@ -94,6 +97,7 @@ mod tests {
             };
             let action_request = ActionRequest {
                 kind: "start".into(),
+                predecessor: None,
                 target: "review".into(),
                 prompt: "private fixture prompt".into(),
             };
@@ -113,6 +117,7 @@ mod tests {
                     chat: "ahp-chat:/chat".into(),
                 },
                 terminal: retained.then(|| terminal.clone()),
+                delivery: None,
             };
             let record = Record {
                 version: 1,

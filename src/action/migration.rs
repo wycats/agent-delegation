@@ -116,7 +116,7 @@ pub(crate) fn migration_guard(roots: &[PathBuf], retained: &[Value]) -> Result<M
             let record_hash = hash(&bytes);
             let mut actions = Vec::new();
             for key in &record.keys {
-                let reference = ActionRef::new(operation.to_owned(), key.clone());
+                let reference = record.reference(key);
                 let owner_path = Store::new(root).owner_path(&reference, "lock");
                 let owner_lock = store::open_lock(&owner_path)?;
                 let owner_running = owner_lock.try_lock_shared().is_err();

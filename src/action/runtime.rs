@@ -249,11 +249,7 @@ fn turn_digest(turn: &Value) -> Result<String> {
 fn expected(req: &Start) -> ExpectedStart {
     ExpectedStart {
         key: req.key.clone(),
-        request: Request {
-            kind: req.kind.clone(),
-            target: req.target.clone(),
-            prompt: req.prompt.clone(),
-        },
+        request: req.request(),
     }
 }
 
@@ -364,7 +360,7 @@ pub(super) async fn spawn_detached(
 }
 
 pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Value> {
-    let reference = ActionRef::new(req.original.id()?, req.key.clone());
+    let reference = req.reference()?;
     let recovered = recover_expected(store, &req.original, Some(&expected(&req)))?;
     if recovered[&req.key]["status"] != "not-recorded" {
         return Ok(recovered[&req.key].clone());
@@ -401,7 +397,7 @@ pub(super) async fn launch(store: &Store, root: &Path, req: Start) -> Result<Val
 }
 
 pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
-    let reference = ActionRef::new(req.original.id()?, req.key.clone());
+    let reference = req.reference()?;
     let mut attempt = 0;
     let lifetime = loop {
         let locked = store.lock(&req.original)?;
@@ -469,10 +465,32 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
         // The original owner can prove it never reached turn dispatch even if
         // session creation happened remotely before an acknowledgement failed.
         // Closing here must never make this address dispatchable again.
-        let Some((creating, permit)) = begin(store, &owner, &mut health, Stage::Creating)? else {
-            return super::outcome(store, &reference);
+        let setup = if let Some(guard) = &owner._conversation {
+            let lease = match owner.admission(store, |failure| {
+                admission_failure(store, &owner, &mut health, failure)
+            })? {
+                Admission::Granted(lease) => lease,
+                Admission::Refused(_) => return super::outcome(store, &reference),
+            };
+            let permit = SendPermit {
+                owner: owner.token.clone(),
+                session: a.session.clone(),
+                turn_id: a.turn_id.clone(),
+                step: "continuation-setup",
+                admission: lease,
+            };
+            backend
+                .prepare_continuation(store.root(), &a, &guard.predecessor, permit)
+                .await
+                .map(|()| a.progress.chat().unwrap().to_owned())
+        } else {
+            let Some((creating, permit)) = begin(store, &owner, &mut health, Stage::Creating)?
+            else {
+                return super::outcome(store, &reference);
+            };
+            backend.create(&creating, permit).await
         };
-        let chat = match backend.create(&creating, permit).await {
+        let chat = match setup {
             Ok(chat) => chat,
             Err(_) => {
                 let reason = backend
@@ -480,7 +498,7 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
                     .as_ref()
                     .map(backend::SetupDiagnostic::reason)
                     .unwrap_or_else(|| {
-                        "Session setup could not be verified; no prompt was sent.".into()
+                        "Conversation setup could not be verified; no prompt was sent.".into()
                     });
                 health.sample(&backend);
                 health.setup_failure = backend.setup_failure.clone();
@@ -495,7 +513,9 @@ pub(super) async fn own(store: &Store, req: Start) -> Result<Value> {
                 return super::outcome(store, &reference);
             }
         };
-        owner.advance(store, Stage::Located { chat: chat.clone() })?;
+        if a.delivery.is_none() {
+            owner.advance(store, Stage::Located { chat: chat.clone() })?;
+        }
         let Some((sending, permit)) = begin(
             store,
             &owner,
@@ -570,6 +590,14 @@ pub(super) async fn serve(
             }
             Err(_) => false,
         };
+        if let Some(delivery) = backend.delivery_evidence()
+            && action.delivery.as_ref() != Some(delivery)
+            && continuation::retain_delivery(store, reference, delivery).is_ok()
+        {
+            if let Ok(locked) = store.lock_ref(reference) {
+                action = locked.record.actions[&reference.key].clone();
+            }
+        }
         health.sample(backend);
         if action.terminal.is_some() {
             health.disconnected("Exact terminal result retained.");
@@ -792,7 +820,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
     });
     let stale_detail = "Owner service is no longer running; the recorded assignment is unchanged.";
     let mut status = json!({
-        "submission":record.outcome(&reference.key),
+        "submission":record.outcome_for(reference),
         "owner":{
             // connected remains a compatibility alias for outer AHP transport
             // connectivity. Neither name establishes provider availability.
@@ -814,7 +842,7 @@ pub(super) fn status(store: &Store, reference: &ActionRef) -> Result<Value> {
             "source":if terminal.is_some() { Some("retained-result") } else if sampled.is_some() { Some("host-snapshot") } else { None },
             "observedAt":sampled.and_then(|h|h.observed_at.as_ref()),
             "lastChangedAt":sampled.and_then(|h|h.last_changed_at.as_ref()),
-            "turnId":a.map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
+            "turnId":a.filter(|a|!a.turn_id.is_empty()).map(|a|&a.turn_id), "terminalState":terminal.and_then(|t|t["state"].as_str()),
             "localSettlement":terminal.and_then(settlement::local_settlement),
             "pendingApprovals":if terminal.is_some() { Some(0) } else { observed.and_then(|h|h.pending_approvals) },
             "attentionDigest":observed.and_then(|h|h.attention_digest.as_deref()),

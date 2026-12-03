@@ -84,6 +84,7 @@ fn sibling(req: &Start, key: &str, prompt: &str) -> Start {
         original: req.original.clone(),
         key: key.into(),
         kind: "start".into(),
+        predecessor: None,
         target: format!("work-{key}"),
         config: req.config.clone(),
         prompt: prompt.into(),

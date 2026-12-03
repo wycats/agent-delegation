@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
 pub enum Invocation {
+    /// Offline protocol discovery; does not load a target or contact an editor.
+    Capabilities,
     Admission {
         command: AdmissionCommand,
         control: PathBuf,

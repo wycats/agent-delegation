@@ -9,7 +9,7 @@ use crate::{
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::future::Future;
+use std::{future::Future, path::Path};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
@@ -291,6 +291,11 @@ pub(super) struct Ahp {
     pub attention_digest: Option<String>,
     rpc_failure: Option<RpcFailure>,
     pub setup_failure: Option<SetupDiagnostic>,
+    pub queue_delivery: Option<Delivery>,
+    queue_chat: Option<String>,
+    queue_prompt: Option<String>,
+    queue_conflict: bool,
+    queue_dispatched: bool,
 }
 
 /// A route that explicitly requests full approval is satisfied only by a
@@ -420,6 +425,12 @@ impl Ahp {
         }
         ahp.turn_id = action.turn_id.clone();
         ahp.client_seq = action.client_seq;
+        ahp.queue_delivery = action.delivery.clone();
+        ahp.queue_chat = action.progress.chat().map(str::to_owned);
+        ahp.queue_prompt = action
+            .delivery
+            .as_ref()
+            .map(|_| action.request.prompt.clone());
         match role {
             Role::Owner => {
                 ahp.open().await?;
@@ -491,6 +502,11 @@ impl Ahp {
             attention_digest: None,
             rpc_failure: None,
             setup_failure: None,
+            queue_delivery: None,
+            queue_chat: None,
+            queue_prompt: None,
+            queue_conflict: false,
+            queue_dispatched: false,
         }
     }
     async fn open(&mut self) -> Result<()> {
@@ -526,6 +542,7 @@ impl Ahp {
         // What was watched on one editor instance says nothing about another.
         if transport.instance_id != self.transport.instance_id {
             self.causal = false;
+            self.queue_dispatched = false;
         }
         self.transport = transport;
         self.open().await?;
@@ -582,6 +599,11 @@ impl Ahp {
     }
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+    pub fn delivery_evidence(&self) -> Option<&Delivery> {
+        (!self.queue_conflict)
+            .then_some(self.queue_delivery.as_ref())
+            .flatten()
     }
     pub fn skill_readiness_detail(&self) -> Option<&'static str> {
         (self.plugin.is_some() && !self.skills_ready).then_some("Required skills are not verified on the original session; exact-turn observation continues.")
@@ -705,6 +727,66 @@ impl Ahp {
         {
             self.rejected = true;
         }
+        let Some(delivery) = self.queue_delivery.as_mut() else {
+            return;
+        };
+        if self.queue_conflict || envelope["channel"].as_str() != self.queue_chat.as_deref() {
+            return;
+        }
+        let event = &envelope["action"];
+        let ours = event["type"] == "chat/pendingMessageSet"
+            && event["kind"] == "queued"
+            && event["id"] == delivery.pending_message_id
+            && envelope["origin"]["clientId"] == self.client_id
+            && envelope["origin"]["clientSeq"] == self.client_seq;
+        if ours && envelope["rejectionReason"].is_string() {
+            self.rejected = true;
+            return;
+        }
+        let consumed = event["type"] == "chat/turnStarted"
+            && event["queuedMessageId"] == delivery.pending_message_id;
+        if consumed && (!envelope["origin"].is_null() || !envelope["rejectionReason"].is_null()) {
+            self.queue_conflict = true;
+            return;
+        }
+        if !ours && !consumed {
+            return;
+        }
+        if event["message"]["text"].as_str() != self.queue_prompt.as_deref()
+            || !self.config.target.model.matches_observed(
+                &event["message"]["model"],
+                self.config.target.provider.as_deref(),
+            )
+        {
+            self.queue_conflict = true;
+            return;
+        }
+        if consumed {
+            let (Some(id), Some(server_seq)) = (
+                event["turnId"].as_str().filter(|id| !id.is_empty()),
+                envelope["serverSeq"].as_u64(),
+            ) else {
+                self.queue_conflict = true;
+                return;
+            };
+            let consumption = Consumed {
+                turn_id: id.into(),
+                server_seq,
+            };
+            if delivery
+                .consumed
+                .as_ref()
+                .is_some_and(|old| old != &consumption)
+            {
+                self.queue_conflict = true;
+                return;
+            }
+            delivery.consumed = Some(consumption);
+            // Durable correlation is identity, not proof of execution on this
+            // runtime. Only the owner that enqueued here gains causal trust.
+            self.causal |= self.queue_dispatched;
+        }
+        delivery.queued = true;
     }
     async fn receive_until(&mut self, deadline: Instant) -> Result<Option<Value>> {
         let socket = self.socket.as_mut().ok_or("host disconnected")?;
@@ -986,7 +1068,7 @@ impl Ahp {
         a: &ActionRecord,
         chat: &str,
     ) -> Result<Option<Value>> {
-        if !self.saved_accepted_turn {
+        if !self.saved_accepted_turn || a.turn_id.is_empty() {
             return Ok(None);
         }
         self.rpc(
@@ -995,6 +1077,156 @@ impl Ahp {
         )
         .await
         .map(Some)
+    }
+
+    /// Register this new client additively and verify the old conversation.
+    /// No turn is sent here. The queue operation is separately admitted and
+    /// remains safe if an outside client starts after our final observation.
+    pub async fn prepare_continuation(
+        &mut self,
+        store: &Path,
+        a: &ActionRecord,
+        prior: &ActionRecord,
+        permit: SendPermit,
+    ) -> Result<()> {
+        let admission = permit.check(a, "continuation-setup")?;
+        // Do not retain the short mutation lease across snapshot RPCs.
+        drop(admission);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(35);
+        loop {
+            match timeout_at(cleanup_deadline, self.check_continuation(a, prior))
+                .await
+                .map_err(|_| "predecessor cleanup verification timed out")?
+            {
+                Err(reason)
+                    if reason == "predecessor client is disconnecting"
+                        && Instant::now() < cleanup_deadline =>
+                {
+                    // The local guard holds the retired predecessor's lifetime
+                    // lock shared. Wait for normal host cleanup; never remove a
+                    // client or publish over an unrelated active service.
+                    self.serve_until(
+                        (Instant::now() + Duration::from_millis(250)).min(cleanup_deadline),
+                    )
+                    .await?;
+                }
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        let admission = super::admission::enter(store).map_err(|r| r.reason().to_owned())?;
+        let sent = self.send(json!({"jsonrpc":"2.0","method":"dispatchAction","params":{
+            "channel":a.session,"clientSeq":1,"action":{"type":"session/activeClientSet","activeClient":{
+                "clientId":a.client_id,"displayName":"agent-delegation continuation owner","tools":[],"customizations":self.customizations()
+            }}}})).await;
+        drop(admission);
+        sent?;
+        self.wait_skills(&a.session).await?;
+        self.check_continuation(a, prior).await
+    }
+
+    async fn check_continuation(&mut self, a: &ActionRecord, prior: &ActionRecord) -> Result<()> {
+        let chat = a.progress.chat().ok_or("continuation chat missing")?;
+        let session = self.recorded_session(a, chat).await?;
+        let clients = session["activeClients"]
+            .as_array()
+            .ok_or("session ownership is unreported")?;
+        if clients
+            .iter()
+            .any(|c| c["clientId"] != a.client_id && c["clientId"] != prior.client_id)
+        {
+            return Err("conversation has another active client".into());
+        }
+        let predecessor_present = clients.iter().any(|c| c["clientId"] == prior.client_id);
+        if let Some(plugin) = &self.plugin
+            && session["customizations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| {
+                    c["clientId"] != a.client_id
+                        && !(predecessor_present && c["clientId"] == prior.client_id)
+                        && (c["id"] == plugin.uri || c["uri"] == plugin.uri)
+                })
+        {
+            return Err("another client serves the captured plugin".into());
+        }
+        if predecessor_present {
+            return Err("predecessor client is disconnecting".into());
+        }
+        let configured = a
+            .route
+            .pointer("/sessionPolicy/autoApprove")
+            .cloned()
+            .unwrap_or(json!("default"));
+        if session.pointer("/config/values/autoApprove") != Some(&configured)
+            || !approval_granted(&a.route, &session)
+        {
+            return Err("conversation approval policy differs from captured policy".into());
+        }
+        if session.get("inputNeeded").is_some_and(|v| {
+            v.as_array().is_none_or(|requests| {
+                requests
+                    .iter()
+                    .any(|r| r["chat"].as_str().is_none() || r["chat"] == chat)
+            })
+        }) {
+            return Err("conversation is awaiting input".into());
+        }
+        let state = self.snapshot(chat).await?;
+        if session["status"].as_u64().is_none_or(|s| s & 64 != 0)
+            || state["status"]
+                .as_u64()
+                .is_none_or(|s| s & (8 | 16 | 64) != 0)
+            || state.get("interactivity").is_some_and(|v| v != "full")
+            || session["_meta"]["vscode.chatInputState"]
+                .get(chat)
+                .is_some()
+        {
+            return Err("conversation is archived, blocked, or not writable".into());
+        }
+        if !state["activeTurn"].is_null()
+            || !state["steeringMessage"].is_null()
+            || state
+                .get("queuedMessages")
+                .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err("conversation has active or queued work".into());
+        }
+        let last = state["turns"]
+            .as_array()
+            .and_then(|t| t.last())
+            .ok_or("conversation history is unreported")?;
+        if last["id"] == prior.turn_id && super::verify_evidence(prior, last)? {
+            return Ok(());
+        }
+        let saved = self
+            .saved_accepted_turn(prior, chat)
+            .await?
+            .ok_or("host cannot identify the reidentified predecessor in saved history")?;
+        if !matches!(
+            super::evidence::resolve(prior, chat, &saved)?,
+            super::evidence::Resolution::Match(_)
+        ) {
+            return Err("predecessor has no exact saved history mapping".into());
+        }
+        let replay = saved["acceptedTurn"]["replayTurnId"]
+            .as_str()
+            .ok_or("predecessor replay identity missing")?;
+        if saved["turns"]
+            .as_array()
+            .and_then(|t| t.last())
+            .and_then(|t| t["id"].as_str())
+            != Some(replay)
+        {
+            return Err("conversation advanced beyond the nominated predecessor".into());
+        }
+        if !super::terminal_state(last) || (last["id"] != prior.turn_id && last["id"] != replay) {
+            return Err("live conversation advanced beyond the nominated predecessor".into());
+        }
+        Ok(())
     }
 }
 
@@ -1042,8 +1274,177 @@ mod tests {
             attention_digest: None,
             rpc_failure: None,
             setup_failure: None,
+            queue_delivery: None,
+            queue_chat: None,
+            queue_prompt: None,
+            queue_conflict: false,
+            queue_dispatched: false,
         };
         (root, ahp, right)
+    }
+
+    fn queued(ahp: &mut Ahp) -> Value {
+        ahp.queue_delivery = Some(Delivery {
+            pending_message_id: "pending-one".into(),
+            queued: false,
+            consumed: None,
+        });
+        ahp.queue_chat = Some("ahp-chat:/original".into());
+        ahp.queue_prompt = Some("new contribution".into());
+        ahp.client_seq = 2;
+        json!({"channel":"ahp-chat:/original","serverSeq":50,"action":{
+            "type":"chat/turnStarted","queuedMessageId":"pending-one","turnId":"host-generated",
+            "message":{"text":"new contribution","model":ahp.config.target.model.selection()}}})
+    }
+
+    #[tokio::test]
+    async fn queue_ack_is_not_turn_acceptance_and_consumption_requires_exact_host_correlation() {
+        let (_root, mut ahp, _peer) = pair(false).await;
+        let consumed = queued(&mut ahp);
+        let ack = json!({"channel":"ahp-chat:/original","serverSeq":49,"origin":{"clientId":ahp.client_id,"clientSeq":2},
+            "action":{"type":"chat/pendingMessageSet","kind":"queued","id":"pending-one","message":consumed["action"]["message"]}});
+        ahp.action(&ack);
+        assert!(ahp.delivery_evidence().unwrap().queued);
+        assert!(ahp.delivery_evidence().unwrap().consumed.is_none());
+        let mut unrelated = consumed.clone();
+        unrelated["action"]["queuedMessageId"] = json!("another-prompt");
+        ahp.action(&unrelated);
+        assert!(ahp.delivery_evidence().unwrap().consumed.is_none());
+        ahp.queue_dispatched = true;
+        ahp.action(&consumed);
+        assert_eq!(
+            ahp.delivery_evidence()
+                .unwrap()
+                .consumed
+                .as_ref()
+                .unwrap()
+                .turn_id,
+            "host-generated"
+        );
+        assert!(ahp.causal);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_conflicting_correlated_consumption_cannot_be_repaired_by_a_later_echo() {
+        for field in [
+            "/action/turnId",
+            "/serverSeq",
+            "/action/message/text",
+            "/action/message/model",
+            "/origin",
+            "/rejectionReason",
+        ] {
+            let (_root, mut ahp, _peer) = pair(false).await;
+            let valid = queued(&mut ahp);
+            let mut bad = valid.clone();
+            if matches!(field, "/origin" | "/rejectionReason") {
+                bad[field.trim_start_matches('/')] = json!("malformed");
+            } else {
+                *bad.pointer_mut(field).unwrap() = json!(false);
+            }
+            ahp.action(&bad);
+            assert!(ahp.queue_conflict, "{field}");
+            ahp.action(&valid);
+            assert!(ahp.delivery_evidence().is_none(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn consumption_accepts_only_the_documented_reasoning_alias_and_never_confers_cold_causal_trust()
+     {
+        let (_root, mut ahp, _peer) = pair(false).await;
+        let mut route = ahp.route.clone();
+        route["provider"] = json!("copilotcli");
+        route["model"] = json!({"id":"fixture","thinkingLevel":"high"});
+        ahp.config = Config::from_route(route).unwrap();
+        ahp.saved_accepted_turn = true;
+        let mut event = queued(&mut ahp);
+        event["action"]["message"]["model"]["config"] = json!({"reasoningEffort":"high"});
+        ahp.action(&event);
+        assert!(ahp.delivery_evidence().unwrap().consumed.is_some());
+        assert!(!ahp.causal);
+        assert!(ahp.trust() == Trust::Identity);
+        queued(&mut ahp);
+        event["action"]["message"]["model"]["config"] =
+            json!({"reasoningEffort":"low","thinkingLevel":"high"});
+        ahp.action(&event);
+        assert!(ahp.delivery_evidence().is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_durable_consumption_mapping_does_not_trust_replayed_terminal_or_interleaved_conflict()
+     {
+        for conflict in [false, true] {
+            let (_root, mut ahp, mut peer) = pair(false).await;
+            let consumption = queued(&mut ahp);
+            let mut delivery = ahp.queue_delivery.clone().unwrap();
+            delivery.queued = true;
+            delivery.consumed = Some(Consumed {
+                turn_id: "host-generated".into(),
+                server_seq: 50,
+            });
+            // This mapping came from the journal, not an observed current
+            // execution. It is sufficient to identify, never to settle a turn.
+            ahp.queue_delivery = Some(delivery.clone());
+            ahp.saved_accepted_turn = true;
+            let a = ActionRecord {
+                request: Request {
+                    kind: "continue".into(),
+                    target: "fixture".into(),
+                    prompt: "new contribution".into(),
+                    predecessor: None,
+                },
+                request_digest: "unused".into(),
+                route: ahp.route.clone(),
+                route_digest: "unused".into(),
+                owner: "owner".into(),
+                session: "ahp-session:/original".into(),
+                turn_id: "host-generated".into(),
+                client_id: "owner".into(),
+                client_seq: 2,
+                progress: Stage::Accepted {
+                    chat: "ahp-chat:/original".into(),
+                },
+                terminal: None,
+                delivery: Some(delivery),
+            };
+            let workspace = url::Url::from_file_path(&ahp.config.target.workspace)
+                .unwrap()
+                .to_string();
+            let terminal = json!({"id":"host-generated","state":"complete","message":consumption["action"]["message"],"responseParts":[]});
+            let server = tokio::spawn(async move {
+                for (channel, state) in [
+                    (
+                        "ahp-session:/original",
+                        json!({"provider":"fixture","workingDirectories":[workspace],"defaultChat":"ahp-chat:/original","inputNeeded":[]}),
+                    ),
+                    ("ahp-chat:/original", json!({"turns":[terminal]})),
+                ] {
+                    let rpc: Value =
+                        serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data())
+                            .unwrap();
+                    if conflict && channel == "ahp-chat:/original" {
+                        let mut changed = consumption.clone();
+                        changed["action"]["turnId"] = json!("conflicting-turn");
+                        changed["serverSeq"] = json!(51);
+                        peer.send(Message::text(
+                            json!({"jsonrpc":"2.0","method":"action","params":changed}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    peer.send(Message::text(json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"snapshot":{"resource":channel,"state":state}}}).to_string())).await.unwrap();
+                }
+            });
+            let observed = ahp.observe(&a, &"ahp-chat:/original".into()).await;
+            if conflict {
+                assert!(observed.is_err());
+            } else {
+                assert!(observed.unwrap().is_some());
+                assert!(ahp.trust() == Trust::Identity);
+            }
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1391,8 +1792,18 @@ impl AssignmentBackend for Ahp {
     async fn start(&mut self, a: &ActionRecord, chat: &String, permit: SendPermit) -> Result<()> {
         let admission = permit.check(a, "turn")?;
         // Whatever becomes of this write, the turn runs on this instance.
-        self.causal = true;
+        self.causal = a.delivery.is_none();
+        self.queue_dispatched = a.delivery.is_some();
         let model = self.config.target.model.selection();
+        let message = json!({"origin":{"kind":"user"},"text":a.request.prompt,"model":model});
+        let action = match &a.delivery {
+            Some(delivery) => {
+                json!({"type":"chat/pendingMessageSet","kind":"queued","id":delivery.pending_message_id,"message":message})
+            }
+            None => {
+                json!({"type":"chat/turnStarted","turnId":a.turn_id,"startedAt":chrono::Utc::now().to_rfc3339(),"message":message})
+            }
+        };
         let result = self
             .send(json!({
                 "jsonrpc": "2.0",
@@ -1400,16 +1811,7 @@ impl AssignmentBackend for Ahp {
                 "params": {
                     "channel": chat,
                     "clientSeq": a.client_seq,
-                    "action": {
-                        "type": "chat/turnStarted",
-                        "turnId": a.turn_id,
-                        "startedAt": chrono::Utc::now().to_rfc3339(),
-                        "message": {
-                            "origin": {"kind":"user"},
-                            "text": a.request.prompt,
-                            "model": model
-                        }
-                    }
+                    "action": action
                 }
             }))
             .await;
@@ -1417,6 +1819,17 @@ impl AssignmentBackend for Ahp {
         result
     }
     async fn observe(&mut self, a: &ActionRecord, chat: &String) -> Result<Option<Value>> {
+        if a.delivery.is_some() {
+            if self.queue_conflict {
+                return Err("conflicting pending-message consumption evidence".into());
+            }
+            if a.turn_id.is_empty() {
+                return Ok(None);
+            }
+            // Only a mapping already retained by the journal changes the exact
+            // turn this owner observes; a same-prompt turn is never a fallback.
+            self.turn_id = a.turn_id.clone();
+        }
         if self.role == Role::Service {
             return Err("resource services collect through passive accepted-turn lookup".into());
         }
@@ -1454,6 +1867,9 @@ impl AssignmentBackend for Ahp {
         let state = self.snapshot(chat).await?;
         if self.rejected {
             return Err("host rejected the exact turn".into());
+        }
+        if self.queue_conflict {
+            return Err("conflicting pending-message consumption evidence".into());
         }
         let mut matches = state["turns"]
             .as_array()

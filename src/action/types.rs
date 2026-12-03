@@ -91,6 +91,24 @@ impl ActionRef {
             kind: "start".into(),
         }
     }
+    pub fn with_kind(mut self, kind: &str) -> Self {
+        self.kind = kind.into();
+        self
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1
+            || !matches!(self.kind.as_str(), "start" | "continue")
+            || self.key.is_empty()
+            || self.operation.len() != 64
+            || !self
+                .operation
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid action reference".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,11 +117,15 @@ pub(super) struct Request {
     pub kind: String,
     pub target: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<ActionRef>,
 }
 impl Request {
     pub fn validate(&self) -> Result<()> {
-        if self.kind != "start" {
-            return Err("only start actions are implemented".into());
+        match (self.kind.as_str(), &self.predecessor) {
+            ("start", None) => {}
+            ("continue", Some(predecessor)) => predecessor.validate()?,
+            _ => return Err("continue requires a predecessor; start must not name one".into()),
         }
         if self.target.is_empty() || self.prompt.trim().is_empty() {
             return Err("target and prompt must be nonempty".into());
@@ -151,6 +173,25 @@ impl Stage {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Delivery {
+    pub pending_message_id: String,
+    pub queued: bool,
+    pub consumed: Option<Consumed>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Consumed {
+    pub turn_id: String,
+    pub server_seq: u64,
+}
+impl Delivery {
+    pub fn summary(&self) -> Value {
+        serde_json::json!({"state":if self.consumed.is_some(){"consumed"}else if self.queued{"queued"}else{"pending"},
+            "pendingMessageId":self.pending_message_id,"turnId":self.consumed.as_ref().map(|c|&c.turn_id)})
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ActionRecord {
@@ -165,6 +206,8 @@ pub(super) struct ActionRecord {
     pub client_seq: u64,
     pub progress: Stage,
     pub terminal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +215,7 @@ pub(super) struct ActionRecord {
 pub(super) enum RejectionCode {
     UnsupportedCapability,
     InvalidRoute,
+    ContinuationUnavailable,
     // Stored before a route or dispatch owner can be established. Public
     // callers receive the existing not-dispatched outcome, not a route code.
     AdmissionUnavailable,
@@ -216,6 +260,15 @@ pub(super) struct Record {
     pub rejections: BTreeMap<String, RejectedAction>,
 }
 impl Record {
+    pub fn reference(&self, key: &str) -> ActionRef {
+        let kind = self
+            .actions
+            .get(key)
+            .map(|a| a.request.kind.as_str())
+            .or_else(|| self.rejections.get(key).map(|a| a.request.kind.as_str()))
+            .unwrap_or("start");
+        ActionRef::new(self.original.id().unwrap(), key.into()).with_kind(kind)
+    }
     pub fn validate(&self, original: &Original) -> Result<()> {
         if self.version != 1
             || self.original.id()? != original.id()?
@@ -242,11 +295,31 @@ impl Record {
                 || a.route_digest != digest(&a.route)?
                 || a.owner.is_empty()
                 || a.client_id.is_empty()
-                || a.turn_id.is_empty()
                 || !a.session.starts_with("ahp-session:/")
-                || a.client_seq != 1
             {
                 return Err("invalid recorded action identity".into());
+            }
+            match (&a.delivery, a.request.kind.as_str()) {
+                (None, "start") if !a.turn_id.is_empty() && a.client_seq == 1 => {}
+                (Some(delivery), "continue")
+                    if !delivery.pending_message_id.is_empty() && a.client_seq == 2 =>
+                {
+                    match &delivery.consumed {
+                        Some(c)
+                            if !c.turn_id.is_empty()
+                                && c.turn_id == a.turn_id
+                                && delivery.queued
+                                && matches!(a.progress, Stage::Accepted { .. }) => {}
+                        None if a.turn_id.is_empty()
+                            && !matches!(a.progress, Stage::Accepted { .. }) => {}
+                        _ => {
+                            return Err(
+                                "continuation turn differs from its exact consumption event".into(),
+                            );
+                        }
+                    }
+                }
+                _ => return Err("action delivery differs from its kind".into()),
             }
             if a.progress
                 .chat()
@@ -266,7 +339,21 @@ impl Record {
         Ok(())
     }
     pub fn outcome(&self, key: &str) -> Value {
-        let reference = ActionRef::new(self.original.id().unwrap(), key.into());
+        let mut value = self.outcome_inner(key);
+        if let Some(delivery) = self.actions.get(key).and_then(|a| a.delivery.as_ref()) {
+            value["delivery"] = delivery.summary();
+        }
+        value
+    }
+    pub fn outcome_for(&self, reference: &ActionRef) -> Value {
+        let mut value = self.outcome(&reference.key);
+        if value["status"] == "not-recorded" {
+            value["action"] = serde_json::to_value(reference).unwrap();
+        }
+        value
+    }
+    fn outcome_inner(&self, key: &str) -> Value {
+        let reference = self.reference(key);
         if let Some(rejected) = self.rejections.get(key) {
             if matches!(rejected.rejection.code, RejectionCode::AdmissionUnavailable) {
                 return serde_json::json!({"status":"not-dispatched", "action":reference,

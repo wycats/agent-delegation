@@ -97,6 +97,7 @@ async fn recovered_resource_connection_never_subscribes_or_claims_exact_turn_liv
     let action = ActionRecord {
         request: Request {
             kind: "start".into(),
+            predecessor: None,
             target: "fixture".into(),
             prompt: "original".into(),
         },
@@ -112,6 +113,7 @@ async fn recovered_resource_connection_never_subscribes_or_claims_exact_turn_liv
             chat: "ahp-chat:/original".into(),
         },
         terminal: None,
+        delivery: None,
     };
     let workspace = url::Url::from_directory_path(root.path())
         .unwrap()

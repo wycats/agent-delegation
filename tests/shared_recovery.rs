@@ -56,6 +56,8 @@ struct Session {
     replay_id: Option<String>,
     /// Later turns in the same chat.
     later: Vec<Value>,
+    /// Completed predecessors of the current turn in continuation cases.
+    earlier: Vec<Value>,
     /// Advances with every durable change to this chat's history.
     durable: u64,
 }
@@ -97,11 +99,19 @@ struct State {
     pending: BTreeMap<String, (String, String, String)>,
     requests: u64,
     subscriptions: Vec<String>,
+    /// Requester, session and owner observed in each full session snapshot.
+    session_observations: Vec<(String, String, String)>,
     initial_subscriptions: Vec<Value>,
     defer_saved_read: bool,
     deferred_saved_reply: Option<(mpsc::UnboundedSender<Value>, Value)>,
     complete_saved_submissions: bool,
     recovery_version: Option<u64>,
+    /// Continuation fixture controls. No change to ordinary start/recovery cases.
+    queued: BTreeMap<String, Value>,
+    queue_submissions: Vec<Value>,
+    hold_continuations: bool,
+    drop_consumption: bool,
+    race_external_on_queue: bool,
 }
 
 impl State {
@@ -121,7 +131,7 @@ impl State {
     }
 
     fn presented(session: &Session) -> Vec<Value> {
-        let mut turns = Vec::new();
+        let mut turns = session.earlier.clone();
         if let Some(turn) = &session.turn {
             let mut turn = turn.clone();
             if let Some(replay) = &session.replay_id {
@@ -171,7 +181,7 @@ impl State {
             .into_iter()
             .partition(|turn| turn.get("state").is_none());
         Some(
-            json!({"resource":channel,"activeTurn":active.first(),"queuedMessages":[],"workingDirectories":session.workspace,"turns":ended}),
+            json!({"resource":channel,"status":if active.is_empty(){1}else{8},"interactivity":"full","activeTurn":active.first(),"queuedMessages":self.queued.values().filter(|q| q["channel"] == channel).map(|q| q["action"].clone()).collect::<Vec<_>>(),"workingDirectories":session.workspace,"turns":ended}),
         )
     }
 
@@ -280,6 +290,13 @@ impl State {
             "subscribe" => {
                 let channel = params["channel"].as_str().unwrap();
                 self.subscriptions.push(channel.to_owned());
+                if let Some(session) = self.saved.sessions.get(channel) {
+                    self.session_observations.push((
+                        client.clone(),
+                        channel.to_owned(),
+                        session.owner.clone(),
+                    ));
+                }
                 match self.snapshot(channel) {
                     Some(state) => {
                         result(json!({"snapshot":{"resource":channel,"state":state},"serverSeq":1}))
@@ -321,6 +338,41 @@ impl State {
                 let action = &params["action"];
                 let channel = params["channel"].as_str().unwrap();
                 match action["type"].as_str().unwrap() {
+                    "chat/pendingMessageSet" => {
+                        assert_eq!(action["kind"], "queued");
+                        if self.race_external_on_queue {
+                            let session = self
+                                .saved
+                                .sessions
+                                .values_mut()
+                                .find(|s| s.chat == channel)
+                                .unwrap();
+                            if let Some(prior) = session.turn.take() {
+                                session.earlier.push(prior);
+                            }
+                            session.turn = Some(
+                                json!({"id":"outside-racing-turn","message":{"text":"Outside work","model":{"id":MODEL,"config":{"thinkingLevel":"high"}}},"responseParts":[]}),
+                            );
+                            session.others.push("outside-service".into());
+                            session.durable += 1;
+                            self.hold_continuations = true;
+                        }
+                        let id = action["id"].as_str().unwrap().to_owned();
+                        self.queue_submissions.push(params.clone());
+                        assert!(
+                            self.queued
+                                .insert(
+                                    id.clone(),
+                                    json!({"channel":channel,"action":action,"clientId":client})
+                                )
+                                .is_none(),
+                            "native must not resend pending messages"
+                        );
+                        let _ = sender.send(json!({"jsonrpc":"2.0","method":"action","params":{"channel":channel,"serverSeq":200+self.queue_submissions.len(),"origin":{"clientId":client,"clientSeq":params["clientSeq"]},"action":action}}));
+                        if !self.hold_continuations {
+                            self.consume_queued(&id);
+                        }
+                    }
                     "chat/turnStarted" => {
                         self.sends += 1;
                         let session = self
@@ -387,6 +439,46 @@ impl State {
         }
     }
 }
+
+impl State {
+    /// Models the documented queue's correlation event, not a fabricated
+    /// stable turn ID: each consumption gets a distinct host-generated ID.
+    fn consume_queued(&mut self, id: &str) {
+        let queued = self.queued.remove(id).unwrap();
+        let channel = queued["channel"].as_str().unwrap();
+        let session = self
+            .saved
+            .sessions
+            .values_mut()
+            .find(|s| s.chat == channel)
+            .unwrap();
+        assert!(
+            session
+                .turn
+                .as_ref()
+                .is_none_or(|turn| turn["state"].is_string()),
+            "queue cannot overwrite active work"
+        );
+        if let Some(prior) = session.turn.take() {
+            session.earlier.push(prior);
+        }
+        let turn_id = format!("host-{}", uuid::Uuid::new_v4());
+        session.turn =
+            Some(json!({"id":turn_id,"message":queued["action"]["message"],"responseParts":[]}));
+        session.recorded = None;
+        session.durable += 1;
+        self.sends += 1;
+        if !self.drop_consumption {
+            let event = json!({"jsonrpc":"2.0","method":"action","params":{"channel":channel,"serverSeq":300+self.sends,"action":{"type":"chat/turnStarted","queuedMessageId":id,"turnId":turn_id,"message":queued["action"]["message"]}}});
+            for connection in self.connections.values() {
+                let _ = connection.send(event.clone());
+            }
+        }
+    }
+}
+
+#[path = "support/continuation.rs"]
+mod continuation;
 
 struct Host {
     instance: String,

@@ -11,6 +11,10 @@ and observes the exact turn after its caller exits. Live qualification is
 recorded separately from the controlled acceptance tests.
 Existing `ahp submit/watch/result` commands and saved-chat targets are unchanged.
 
+Managed `launch` also accepts a journaled `continue` contribution, described
+below. It uses the host's queued-message operation. It never starts a direct
+turn over an existing conversation.
+
 ```
 agent-delegation action <prepare|start|launch|status|recover|reconcile|result> <store-directory> <request.json>
 ```
@@ -240,6 +244,90 @@ The server's exact turn is checked with the existing saved-result verifier;
 result does not discover an editor or consult a mutable target/configuration.
 An accepted active turn may have no retained terminal result yet. Call reconcile
 to observe its captured route, then result again; neither command sends a prompt.
+
+## Continuing a conversation
+
+Prepare a new operation/key, then launch a new contribution with the predecessor
+assignment's reference in the **same store**:
+
+```json
+{"original":{},"key":"revision","kind":"continue","target":"work-fable","predecessor":{"version":1,"operation":"<prior-operation>","key":"fable","kind":"start"},"prompt":"Revise the proposal for the user's changed requirement."}
+```
+
+The adapter's stable `requestKey` maps to `original` and `key`, exactly as for
+an independent start. It is not an additional native field. Repeat the same
+logical request to recover; use a new address to authorize new work. Changing
+the predecessor, prompt, target, kind or original input at an occupied address
+conflicts. `config` must be absent or null. Target must equal the predecessor's
+captured label. The continuation inherits the exact route, model, reasoning,
+plugin declaration and approval policy; it does not read today's route file.
+The shared runtime may supply a newer editor connection, without changing those
+semantic fields. Plugin manifest/required-skill bytes must still match the
+predecessor owner's recorded fingerprint; missing baselines or changed bytes
+refuse before enqueueing. This does not freeze resource files against later
+external edits during execution.
+
+Only managed `launch` supports continuation. Synchronous `start` records a
+`continuation-unavailable` rejection. The new assignment reference has
+`kind:"continue"`; status, wait, reconcile, result and a later predecessor all
+accept it. `recover.expectedStart.request` includes the same `kind:"continue"`
+and `predecessor`, alongside target and prompt. Even before a detached owner
+claims it, recovery with that expected request and status with that reference
+preserve the continuation kind.
+
+The predecessor's exact terminal must already be retained. Its original result
+and reference remain authoritative even when the editor later presents history
+with different turn IDs. A continuation never changes the predecessor's result.
+An OS conversation reservation spans the shared scope's registered stores and
+saved-pair operators. Prior native owners and recovered services must have
+released their lifetime locks, including owners that retained a terminal but
+have not exited. Active, uncertain and quarantined actions, or unresolved saved
+assignments in the session, block a new claim. An accepted or uncertain successor
+consumes its predecessor: continue that successor instead of branching from the
+old reference. A definitive closed/no-send or explicit refusal permits a new
+request key against the predecessor; the old rejected request still replays its
+original outcome.
+
+Setup verifies the exact live latest predecessor (or the host's explicit saved
+accepted-turn mapping if history was reidentified), writable idle chat state,
+empty queue, no pending input, requested approval policy, and no foreign client
+or colliding plugin service. It waits briefly for **only** the retired predecessor
+client's normal disconnect cleanup; it never removes another client. Its own
+new active client is registered additively. It rechecks before queueing and
+continues serving required skills while the contribution waits and runs.
+
+These checks do not constitute a host compare-and-swap. The AHP host's direct
+`chat/turnStarted` path can replace active-turn state, so continuation deliberately
+uses `chat/pendingMessageSet` with `kind:"queued"`. If an outside turn wins the
+race after the last check, that turn may run before the new contribution. Native
+does not overwrite it, steer it, cancel it, or claim the conversation stayed
+unchanged. Shared admission still fences the queue write and prevents dispatch
+while paused; it cannot retract a message already accepted by the host queue.
+
+A new durable pending-message ID exists before enqueueing. A queue acknowledgement
+is **not** acceptance of a turn:
+
+```json
+{"status":"uncertain","action":{"version":1,"operation":"<new-operation>","key":"revision","kind":"continue"},"delivery":{"state":"queued","pendingMessageId":"<pending-id>","turnId":null}}
+```
+
+`delivery.state` is `pending` before a verified acknowledgement, `queued` after
+that acknowledgement, and `consumed` after the exact host-origin
+`chat/turnStarted` event for the same chat and `queuedMessageId` is durably
+retained. The event supplies the host-generated turn ID. Prompt/model validation
+is an additional safeguard, never the source of correlation. Only that event
+changes submission to `accepted`; `delivery.turnId` then names the actual turn.
+The existing exact-terminal collection and saved-turn evidence rules apply.
+Delivery describes retained observations, not proof that an acknowledged message
+still occupies today's queue.
+
+If interruption loses the consumption event and the host's bounded reconnect
+replay no longer has it, the assignment remains uncertain. A missing queue item
+or a same-prompt transcript turn cannot resolve it. No command re-enqueues it.
+An owner lost while pending also cannot be recovered through the existing
+accepted-turn-only service recovery; the unresolved record stays visible and
+blocks further native continuation. This limitation is explicit rather than a
+claim of durable queue-to-turn lookup that the host does not provide.
 
 ## Local host settlement
 

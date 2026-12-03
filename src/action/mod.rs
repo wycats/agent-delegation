@@ -11,6 +11,7 @@ pub(crate) mod admission;
 mod backend;
 mod binding;
 mod checkpoint;
+mod continuation;
 mod evidence;
 mod migration;
 mod runtime;
@@ -53,6 +54,21 @@ struct Start {
     target: String,
     config: Option<PathBuf>,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor: Option<ActionRef>,
+}
+impl Start {
+    fn request(&self) -> Request {
+        Request {
+            kind: self.kind.clone(),
+            target: self.target.clone(),
+            prompt: self.prompt.clone(),
+            predecessor: self.predecessor.clone(),
+        }
+    }
+    fn reference(&self) -> Result<ActionRef> {
+        Ok(ActionRef::new(self.original.id()?, self.key.clone()).with_kind(&self.kind))
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -101,6 +117,9 @@ fn terminal_state(turn: &Value) -> bool {
 struct Owner {
     reference: ActionRef,
     token: String,
+    // Serializes the captured conversation while this original owner can send
+    // or serve. This grants no dispatch authority to a reopened reference.
+    _conversation: Option<continuation::Guard>,
 }
 /// One mutation, issued only after its typed intent has been durably published.
 struct SendPermit {
@@ -415,13 +434,19 @@ fn recover_record(record: &Record, expected: Option<&ExpectedStart>) -> Result<V
             return Err("action request differs at this address".into());
         }
     }
-    Ok(Value::Object(
+    let mut outcomes = Value::Object(
         record
             .keys
             .iter()
             .map(|key| (key.clone(), record.outcome(key)))
             .collect(),
-    ))
+    );
+    if let Some(expected) = expected
+        && outcomes[&expected.key]["status"] == "not-recorded"
+    {
+        outcomes[&expected.key]["action"]["kind"] = json!(expected.request.kind);
+    }
+    Ok(outcomes)
 }
 
 fn claim(store: &Store, req: &Start) -> Result<(Value, Option<(Owner, ActionRecord)>)> {
@@ -434,12 +459,13 @@ fn claim_with_runtime(
     managed: bool,
 ) -> Result<(Value, Option<(Owner, ActionRecord)>)> {
     let _migration_gate = store.migration_claim_guard()?;
-    let request = Request {
-        kind: req.kind.clone(),
-        target: req.target.clone(),
-        prompt: req.prompt.clone(),
-    };
+    let request = req.request();
     let request_digest = request.digest()?;
+    if req.kind == "continue" && req.config.is_some() {
+        return Err(
+            "continuation uses its predecessor's captured route; config must be absent".into(),
+        );
+    }
     let mut locked = store.lock(&req.original)?;
     if !locked.record.keys.contains(&req.key) {
         return Err("action key absent from operation manifest".into());
@@ -455,6 +481,10 @@ fn claim_with_runtime(
             return Err("action request differs at this address".into());
         }
         return Ok((locked.record.outcome(&req.key), None));
+    }
+    if req.kind == "continue" {
+        drop(locked);
+        return continuation::claim(store, req, request, request_digest, managed);
     }
     // A missing admission control can also prevent resolving the runtime.
     // Record the refusal before reading a route or granting an owner, so it
@@ -508,6 +538,7 @@ fn claim_with_runtime(
     let owner = Owner {
         reference: ActionRef::new(req.original.id()?, req.key.clone()),
         token: uuid::Uuid::new_v4().to_string(),
+        _conversation: None,
     };
     let a = ActionRecord {
         request,
@@ -521,6 +552,7 @@ fn claim_with_runtime(
         client_seq: 1,
         progress: Stage::Claimed,
         terminal: None,
+        delivery: None,
     };
     locked.record.actions.insert(req.key.clone(), a.clone());
     locked.save()?;
@@ -711,11 +743,13 @@ async fn reconcile(store: &Store, reference: &ActionRef) -> Result<Value> {
         let Some(action) = locked.record.actions.get(&reference.key) else {
             // A detached owner may not have claimed the prepared key yet.
             // Its address remains observable, but observation never claims it.
-            return Ok(locked.record.outcome(&reference.key));
+            return Ok(locked.record.outcome_for(reference));
         };
         action.clone()
     };
-    if a.terminal.is_some() || !matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. })
+    if a.turn_id.is_empty()
+        || a.terminal.is_some()
+        || !matches!(a.progress, Stage::Sending { .. } | Stage::Accepted { .. })
     {
         return outcome(store, reference);
     }

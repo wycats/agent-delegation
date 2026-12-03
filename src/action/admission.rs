@@ -107,12 +107,23 @@ pub(crate) struct SavedLease {
     pub generation: u64,
     pub provider: String,
     _gate: FileLease,
+    session: String,
+    _conversation: Option<FileLease>,
 }
 impl SavedLease {
     pub fn apply(&self, config: &mut crate::assignment::profile::Config) {
         config.target.cli = self.transport.cli.clone();
         config.target.profile = self.transport.profile.clone();
         config.target.instance_id = self.transport.instance_id.clone();
+    }
+
+    /// Service-bearing operations and sends reserve the captured session.
+    /// Fresh observers only retain the shared transport/admission lease.
+    pub fn reserve_conversation(&mut self) -> Result<()> {
+        if self._conversation.is_none() {
+            self._conversation = Some(super::continuation::lease(&self.control, &self.session)?);
+        }
+        Ok(())
     }
 }
 pub(crate) fn saved_operation(config: &Path, receipt: &Path) -> Result<Option<SavedLease>> {
@@ -138,6 +149,8 @@ pub(crate) fn saved_operation(config: &Path, receipt: &Path) -> Result<Option<Sa
     let runtime = state.runtime.ok_or("saved pair has no shared runtime")?;
     Ok(Some(SavedLease {
         control,
+        session: member.session().to_owned(),
+        _conversation: None,
         transport: runtime.transport,
         generation: runtime.generation,
         provider: member.provider.clone(),
@@ -563,6 +576,26 @@ pub(super) fn is_registered(root: &Path) -> Result<bool> {
 pub(super) struct Registered {
     pub scope_id: String,
     pub stores: Vec<PathBuf>,
+}
+/// Continuations share one conversation reservation across every declared
+/// caller and saved-pair operator. The admission lease protects this membership
+/// while a new claim is recorded; an existing action remains an ordinary
+/// member of migration and checkpoint inventories.
+pub(super) fn conversation_scope(
+    root: &Path,
+) -> Result<(PathBuf, Vec<PathBuf>, Vec<saved::Member>)> {
+    shared_runtime(root)?;
+    match artifact(root, BINDING)? {
+        None => {
+            let root = canonical(root)?;
+            Ok((root.clone(), vec![root], vec![]))
+        }
+        Some(binding) => {
+            let state = load(&binding.control)?;
+            coverage(&binding.control, &state)?;
+            Ok((binding.control, state.scope.stores, state.scope.saved_pairs))
+        }
+    }
 }
 pub(super) fn registered(control: &Path) -> Result<Registered> {
     let control = canonical(control)?;
