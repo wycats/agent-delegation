@@ -102,6 +102,10 @@ On Windows x64, extract `agent-delegation-windows-x64.zip` and use `.\agent-dele
 
 The original Windows client exchanged tasks and replies with a live editor session. The macOS CI test runs the CLI against a fixture over a real Unix socket and verifies the selected chat's status. Steps 2 and 3 above check the installed VS Code build and signed-in session on your Mac. [Build and test runs](https://github.com/wycats/agent-delegation/actions/workflows/build.yml)
 
+## Agent skill and Antigravity plugin
+
+This repository includes a native Antigravity plugin manifest ([`plugin.json`](plugin.json)) bundling the [`agent-delegation`](skills/agent-delegation/SKILL.md) skill. To load it live from a local checkout, add its absolute path to `~/.gemini/config/plugins.json`, or install a copy with `agy plugin install /path/to/agent-delegation`.
+
 ## Builds and releases
 
 Every pull request targeting `main` and every push to `main` tests, builds and runs the release executable on all four platforms. Download a specific commit's archive from its completed Actions run. For public downloads, use the versioned GitHub Release. Each release includes `SHA256SUMS` for checking the downloaded archives.

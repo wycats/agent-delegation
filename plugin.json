@@ -1,0 +1,8 @@
+{
+  "name": "agent-delegation",
+  "displayName": "Agent Delegation",
+  "version": "0.3.1",
+  "description": "Delegate user-authorized work across Claude Code, Google Antigravity CLI, and VS Code Agent Host Protocol through named targets with verified completion, steering, recovery, and independent review.",
+  "author": "Yehuda Katz",
+  "repository": "https://github.com/wycats/agent-delegation"
+}
