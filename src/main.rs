@@ -3,7 +3,9 @@
 mod action;
 mod assignment;
 mod capabilities;
+mod codex;
 mod deployment;
+mod doctor;
 mod invocation;
 mod lease;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
@@ -531,6 +533,25 @@ async fn main() {
         Invocation::Google(call) => {
             run_provider(include_bytes!("../providers/google/runner.mjs"), call)
         }
+        Invocation::Codex(call) => match codex::run(&call.args, call.model.as_deref()) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
+        Invocation::Doctor {
+            config,
+            target,
+            json,
+        } => match doctor::run(config.as_deref(), target.as_deref(), json) {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
+        Invocation::Version => println!("agent-delegation {}", env!("CARGO_PKG_VERSION")),
         Invocation::Assignment {
             config,
             receipt,
@@ -562,7 +583,7 @@ async fn main() {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "agent-delegation capabilities --json\nagent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google> <command> [arguments]\nagent-delegation action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help"
+            "agent-delegation --version\nagent-delegation capabilities --json\nagent-delegation [--config PATH] doctor [--target NAME] [--json]\nagent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google|codex> <command> [arguments]\nagent-delegation action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help\nagent-delegation codex --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {

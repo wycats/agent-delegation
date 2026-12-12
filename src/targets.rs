@@ -11,24 +11,31 @@ use std::{
 };
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
     targets: BTreeMap<String, Target>,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "backend", rename_all = "lowercase")]
 enum Target {
     Ahp(AhpTarget),
     Claude { model: String },
     Google { model: String },
+    Codex { model: String },
 }
 
 #[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(untagged)]
 enum AhpTarget {
     Saved { assignment: AssignmentFiles },
     Chat(ChatTarget),
+    Colleague(ColleagueAhpTarget),
+}
+
+#[derive(Deserialize)]
+struct ColleagueAhpTarget {
+    model: String,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +61,7 @@ impl Target {
             Self::Ahp(_) => "ahp",
             Self::Claude { .. } => "claude",
             Self::Google { .. } => "google",
+            Self::Codex { .. } => "codex",
         }
     }
 
@@ -61,7 +69,10 @@ impl Target {
         match self {
             Self::Ahp(AhpTarget::Saved { assignment }) => Ok(assignment.chat(directory)?.model),
             Self::Ahp(AhpTarget::Chat(chat)) => Ok(chat.model.clone()),
-            Self::Claude { model } | Self::Google { model } => Ok(model.clone()),
+            Self::Ahp(AhpTarget::Colleague(colleague)) => Ok(colleague.model.clone()),
+            Self::Claude { model } | Self::Google { model } | Self::Codex { model } => {
+                Ok(model.clone())
+            }
         }
     }
 
@@ -73,6 +84,7 @@ impl Target {
             Self::Ahp(target) => ahp(args, Some((target, directory))),
             Self::Claude { model } => Ok(Invocation::Claude(provider_args(args, Some(model))?)),
             Self::Google { model } => Ok(Invocation::Google(provider_args(args, Some(model))?)),
+            Self::Codex { model } => Ok(Invocation::Codex(provider_args(args, Some(model))?)),
         }
     }
 }
@@ -180,6 +192,9 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
     let saved_chat;
     let bound = match target {
         Some((AhpTarget::Chat(chat), _)) => Some(chat),
+        Some((AhpTarget::Colleague(_), _)) => {
+            return Err("colleague AHP targets are invoked through `action` commands or `glade-board`".into());
+        }
         Some((AhpTarget::Saved { assignment }, directory)) => {
             saved_chat = assignment.chat(directory)?;
             Some(&saved_chat)
@@ -200,7 +215,7 @@ fn assignment_call(
             directory.join(&assignment.receipt),
             operands,
         ),
-        Some((AhpTarget::Chat(_), _)) => {
+        Some((AhpTarget::Chat(_), _)) | Some((AhpTarget::Colleague(_), _)) => {
             return Err("this AHP target needs an assignment config and receipt".into());
         }
         None => {
@@ -311,8 +326,11 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
             Ok(Invocation::Capabilities)
         }
         "help" | "--help" | "-h" => Ok(Invocation::Help(HelpTopic::General)),
+        "--version" | "-V" | "version" => Ok(Invocation::Version),
         "claude" => Ok(Invocation::Claude(provider_args(rest, None)?)),
         "google" => Ok(Invocation::Google(provider_args(rest, None)?)),
+        "codex" => Ok(Invocation::Codex(provider_args(rest, None)?)),
+        "doctor" => parse_doctor(rest, None),
         "ahp" => ahp(rest, None),
         "action" => {
             let [command, store, request] = rest else {
@@ -343,6 +361,37 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         }
         _ => ahp(args, None), // Original unprefixed AHP commands.
     }
+}
+
+fn parse_doctor(args: &[String], initial_config: Option<PathBuf>) -> Result<Invocation, UsageError> {
+    let mut config = initial_config;
+    let mut target: Option<String> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--config" => {
+                let val = args.get(i + 1).ok_or("--config requires a value")?;
+                config = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--target" => {
+                let val = args.get(i + 1).ok_or("--target requires a value")?;
+                target = Some(val.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown doctor argument: {other}").into()),
+        }
+    }
+    Ok(Invocation::Doctor {
+        config,
+        target,
+        json,
+    })
 }
 
 fn config_path(explicit: Option<&str>) -> Result<PathBuf, String> {
@@ -385,6 +434,16 @@ pub fn invocation(args: Vec<String>) -> Result<Option<Invocation>, UsageError> {
             return Err(format!("supply {option} once with a value").into());
         }
         rest = remaining;
+    }
+    if rest.first().is_some_and(|arg| arg == "doctor") {
+        return parse_doctor(&rest[1..], config.map(PathBuf::from)).map(|mut inv| {
+            if let Invocation::Doctor { target, .. } = &mut inv
+                && target.is_none()
+            {
+                *target = name.map(str::to_owned);
+            }
+            Some(inv)
+        });
     }
     if name.is_none() && rest != ["targets"] {
         if config.is_some() || rest.first().is_some_and(|arg| arg == "targets") {

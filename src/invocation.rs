@@ -39,6 +39,13 @@ pub enum Invocation {
     },
     Claude(ProviderArgs),
     Google(ProviderArgs),
+    Codex(ProviderArgs),
+    Doctor {
+        config: Option<PathBuf>,
+        target: Option<String>,
+        json: bool,
+    },
+    Version,
 }
 
 #[derive(Debug, PartialEq)]
