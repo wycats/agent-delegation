@@ -11,31 +11,119 @@ use std::{
 };
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     targets: BTreeMap<String, Target>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    aliases: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    projects: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "backend", rename_all = "lowercase")]
+#[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 enum Target {
     Ahp(AhpTarget),
-    Claude { model: String },
-    Google { model: String },
-    Codex { model: String },
+    Claude {
+        model: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        domain: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        account: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        auth_method: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        profile: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        projects: Option<Vec<String>>,
+    },
+    Google {
+        model: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        domain: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        account: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        profile: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        projects: Option<Vec<String>>,
+    },
+    Codex {
+        model: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        domain: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        account: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        codex_home: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        profile: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        projects: Option<Vec<String>>,
+    },
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum AhpTarget {
-    Saved { assignment: AssignmentFiles },
+    Saved {
+        assignment: AssignmentFiles,
+        #[serde(default)]
+        #[allow(dead_code)]
+        domain: Option<String>,
+    },
     Chat(ChatTarget),
     Colleague(ColleagueAhpTarget),
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ColleagueAhpTarget {
     model: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    domain: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    account: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    profile: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    code: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    user_data_dir: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    provider: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    auto_approve: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    projects: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -67,10 +155,10 @@ impl Target {
 
     fn model(&self, directory: &Path) -> Result<String, String> {
         match self {
-            Self::Ahp(AhpTarget::Saved { assignment }) => Ok(assignment.chat(directory)?.model),
+            Self::Ahp(AhpTarget::Saved { assignment, .. }) => Ok(assignment.chat(directory)?.model),
             Self::Ahp(AhpTarget::Chat(chat)) => Ok(chat.model.clone()),
             Self::Ahp(AhpTarget::Colleague(colleague)) => Ok(colleague.model.clone()),
-            Self::Claude { model } | Self::Google { model } | Self::Codex { model } => {
+            Self::Claude { model, .. } | Self::Google { model, .. } | Self::Codex { model, .. } => {
                 Ok(model.clone())
             }
         }
@@ -82,9 +170,9 @@ impl Target {
         }
         match self {
             Self::Ahp(target) => ahp(args, Some((target, directory))),
-            Self::Claude { model } => Ok(Invocation::Claude(provider_args(args, Some(model))?)),
-            Self::Google { model } => Ok(Invocation::Google(provider_args(args, Some(model))?)),
-            Self::Codex { model } => Ok(Invocation::Codex(provider_args(args, Some(model))?)),
+            Self::Claude { model, .. } => Ok(Invocation::Claude(provider_args(args, Some(model))?)),
+            Self::Google { model, .. } => Ok(Invocation::Google(provider_args(args, Some(model))?)),
+            Self::Codex { model, .. } => Ok(Invocation::Codex(provider_args(args, Some(model))?)),
         }
     }
 }
@@ -164,7 +252,7 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
     if verb == "result" {
         let receipt = match (target, operands) {
             (None, [receipt]) => PathBuf::from(receipt),
-            (Some((AhpTarget::Saved { assignment }, directory)), []) => {
+            (Some((AhpTarget::Saved { assignment, .. }, directory)), []) => {
                 directory.join(&assignment.receipt)
             }
             _ => {
@@ -182,7 +270,7 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
     ) {
         return assignment_call(verb, operands, target);
     }
-    if let Some((AhpTarget::Saved { assignment }, directory)) = target {
+    if let Some((AhpTarget::Saved { assignment, .. }, directory)) = target {
         return Ok(Invocation::SavedChat {
             config: directory.join(&assignment.config),
             receipt: directory.join(&assignment.receipt),
@@ -195,7 +283,7 @@ fn ahp(args: &[String], target: Option<(&AhpTarget, &Path)>) -> Result<Invocatio
         Some((AhpTarget::Colleague(_), _)) => {
             return Err("colleague AHP targets are invoked through `action` commands or `glade-board`".into());
         }
-        Some((AhpTarget::Saved { assignment }, directory)) => {
+        Some((AhpTarget::Saved { assignment, .. }, directory)) => {
             saved_chat = assignment.chat(directory)?;
             Some(&saved_chat)
         }
@@ -210,7 +298,7 @@ fn assignment_call(
     target: Option<(&AhpTarget, &Path)>,
 ) -> Result<Invocation, UsageError> {
     let (config, receipt, remaining) = match target {
-        Some((AhpTarget::Saved { assignment }, directory)) => (
+        Some((AhpTarget::Saved { assignment, .. }, directory)) => (
             directory.join(&assignment.config),
             directory.join(&assignment.receipt),
             operands,
