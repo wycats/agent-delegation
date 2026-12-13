@@ -3,14 +3,17 @@
 mod action;
 mod assignment;
 mod capabilities;
+mod claude;
 mod codex;
 mod doctor;
+mod google;
 mod invocation;
 mod lease;
+mod provider_io;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
 use ahp_types::state::PendingMessageKind;
 use invocation::{
-    ChatAction, ChatCommand, Editor, HelpTopic, Invocation, ProviderArgs, UsageError,
+    ChatAction, ChatCommand, Editor, HelpTopic, Invocation, UsageError,
 };
 mod targets;
 use futures_util::{SinkExt, StreamExt};
@@ -517,12 +520,20 @@ async fn main() {
             Ok(result) => println!("{result}"),
             Err(error) => assignment_error(error),
         },
-        Invocation::Claude(call) => {
-            run_provider(include_bytes!("../providers/claude/runner.mjs"), call)
-        }
-        Invocation::Google(call) => {
-            run_provider(include_bytes!("../providers/google/runner.mjs"), call)
-        }
+        Invocation::Claude(call) => match claude::run(&call.args, call.model.as_deref()) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
+        Invocation::Google(call) => match google::run(&call.args, call.model.as_deref()) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
         Invocation::Codex(call) => {
             match codex::run(&call.args, call.model.as_deref(), call.codex_home.as_deref()) {
                 Ok(code) => std::process::exit(code),
@@ -594,34 +605,6 @@ fn print_help(topic: HelpTopic) {
 fn assignment_error(message: &str) -> ! {
     eprintln!("{}", json!({"outcome":"uncertain", "diagnostic":message}));
     std::process::exit(2);
-}
-
-fn run_provider(script: &[u8], call: ProviderArgs) -> ! {
-    std::process::exit(
-        run_node(script, &call.args, call.model.as_deref()).unwrap_or_else(|error| {
-            eprintln!("Provider runner requires Node.js 22+ on PATH: {error}");
-            1
-        }),
-    )
-}
-
-fn run_node(script: &[u8], args: &[String], model: Option<&str>) -> std::io::Result<i32> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut node = Command::new("node");
-    node.env_remove("AGENT_DELEGATION_TARGET_MODEL");
-    if let Some(id) = model {
-        node.env("AGENT_DELEGATION_TARGET_MODEL", id);
-    }
-    let mut child = node
-        .args(["--input-type=module", "-"])
-        .args(args)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let sent = child.stdin.take().expect("piped stdin").write_all(script);
-    let status = child.wait()?;
-    sent?;
-    Ok(status.code().unwrap_or(1))
 }
 
 #[cfg(test)]
