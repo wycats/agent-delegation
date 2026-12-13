@@ -101,7 +101,7 @@ mod tests {
                 target: "review".into(),
                 prompt: "private fixture prompt".into(),
             };
-            let route = json!({"cli":"/never-run/code","profile":base,"instanceId":"saved","workspace":base,"provider":"copilotcli","model":{"id":"test/model","thinkingLevel":"high"}});
+            let route = json!({"cli":base.join("code"),"profile":base,"instanceId":"saved","workspace":base,"provider":"copilotcli","model":{"id":"test/model","thinkingLevel":"high"}});
             let terminal = json!({"id":"accepted","state":"complete","message":{"text":"private fixture prompt","model":{"id":"test/model","config":{"thinkingLevel":"high"}}},"responseParts":[{"kind":"markdown","content":"retained original"}]});
             let action = ActionRecord {
                 request_digest: action_request.digest().unwrap(),
