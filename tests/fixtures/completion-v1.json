@@ -1,0 +1,837 @@
+{
+  "version": 1,
+  "scope": "Derived terminal response evidence; never task acceptance or retry permission.",
+  "legacyDiagnostic": "\n\n_Response interrupted: the model stopped before finishing. Try again._",
+  "provenance": {
+    "source": "Minimized structural fixture from retained Neon terminal; no prompts, reasoning, tool arguments or result text copied beyond the public bridge diagnostic.",
+    "terminalSha256": "f25d524906ede84834cfdf183c61ee01833b3e3ac06723f427d418f36d880f7b"
+  },
+  "cases": [
+    {
+      "name": "retained-neon-shape-diagnostic-only",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "reasoning",
+            "content": "synthetic omitted reasoning"
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed",
+              "success": true
+            }
+          },
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "interrupted",
+          "evidence": {
+            "source": "legacy-bridge-diagnostic",
+            "code": "byok-stream-interrupted",
+            "partIndex": 46
+          }
+        },
+        "answerText": "",
+        "hasAnswerText": false,
+        "diagnosticCount": 1
+      }
+    },
+    {
+      "name": "partial-answer",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "Partial review\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "interrupted",
+          "evidence": {
+            "source": "legacy-bridge-diagnostic",
+            "code": "byok-stream-interrupted",
+            "partIndex": 0
+          }
+        },
+        "answerText": "Partial review",
+        "hasAnswerText": true,
+        "diagnosticCount": 1
+      }
+    },
+    {
+      "name": "prior-markdown-preserved",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "First section"
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view",
+              "status": "completed"
+            }
+          },
+          {
+            "kind": "markdown",
+            "content": "Second section\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "interrupted",
+          "evidence": {
+            "source": "legacy-bridge-diagnostic",
+            "code": "byok-stream-interrupted",
+            "partIndex": 2
+          }
+        },
+        "answerText": "First section\n\nSecond section",
+        "hasAnswerText": true,
+        "diagnosticCount": 1
+      }
+    },
+    {
+      "name": "unicode-prefix",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "Résumé 🔎\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "interrupted",
+          "evidence": {
+            "source": "legacy-bridge-diagnostic",
+            "code": "byok-stream-interrupted",
+            "partIndex": 0
+          }
+        },
+        "answerText": "Résumé 🔎",
+        "hasAnswerText": true,
+        "diagnosticCount": 1
+      }
+    },
+    {
+      "name": "ordinary-complete",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "A completed review."
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "A completed review.",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "complete-with-no-written-answer",
+      "turn": {
+        "state": "complete",
+        "responseParts": []
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "",
+        "hasAnswerText": false,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "host-error-takes-precedence",
+      "turn": {
+        "state": "error",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "error",
+          "evidence": {
+            "source": "host-state",
+            "state": "error"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "host-cancelled-takes-precedence",
+      "turn": {
+        "state": "cancelled",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "cancelled",
+          "evidence": {
+            "source": "host-state",
+            "state": "cancelled"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "active-is-unavailable",
+      "turn": {
+        "state": "running",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "unknown",
+          "evidence": {
+            "source": "unavailable"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "missing-state-is-unavailable",
+      "turn": {
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "unknown",
+          "evidence": {
+            "source": "unavailable"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "prompt-is-not-output",
+      "turn": {
+        "state": "complete",
+        "message": {
+          "text": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+        },
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "Review complete."
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "Review complete.",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "tool-output-is-not-diagnostic",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+            }
+          },
+          {
+            "kind": "markdown",
+            "content": "Review complete."
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "Review complete.",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "quoted-mention",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "The bridge says:\n\n> _Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "The bridge says:\n\n> _Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "closed-code-fence",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "```text\n\n_Response interrupted: the model stopped before finishing. Try again._\n```"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "```text\n\n_Response interrupted: the model stopped before finishing. Try again._\n```",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "note-followed-by-answer",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._\nReview complete."
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._\nReview complete.",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "non-final-note",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          },
+          {
+            "kind": "toolCall",
+            "toolCall": {
+              "toolName": "view"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "phrase-without-exact-wrapper",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "_Response interrupted: the model stopped before finishing. Try again._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "changed-note",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Please retry._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Please retry._",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "trailing-newline-is-not-exact",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "markdown",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._\n"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "\n\n_Response interrupted: the model stopped before finishing. Try again._\n",
+        "hasAnswerText": true,
+        "diagnosticCount": 0
+      }
+    },
+    {
+      "name": "marker-inside-final-reasoning",
+      "turn": {
+        "state": "complete",
+        "responseParts": [
+          {
+            "kind": "reasoning",
+            "content": "\n\n_Response interrupted: the model stopped before finishing. Try again._"
+          }
+        ]
+      },
+      "expected": {
+        "completion": {
+          "status": "complete",
+          "evidence": {
+            "source": "host-state",
+            "state": "complete"
+          }
+        },
+        "answerText": "",
+        "hasAnswerText": false,
+        "diagnosticCount": 0
+      }
+    }
+  ]
+}

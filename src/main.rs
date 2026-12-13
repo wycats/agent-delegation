@@ -1,7 +1,12 @@
 //! Attach to a chat on the local VS Code Agent Host.
 //! Discovers credentials in memory through VS Code; never writes or prints them.
+mod action;
 mod assignment;
+mod capabilities;
+mod codex;
+mod doctor;
 mod invocation;
+mod lease;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
 use ahp_types::state::PendingMessageKind;
 use invocation::{
@@ -20,7 +25,7 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-const USAGE: &str = "agent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>";
+const USAGE: &str = "agent-delegation ahp admission configure|pause|resume <control> <request.json>\nagent-delegation ahp admission enroll|checkpoint|switch|recover <control> <request.json>\nagent-delegation ahp admission status <control>\nagent-delegation ahp models|chats <session-uri>\nagent-delegation ahp status <session-uri> <chat-uri>\nagent-delegation ahp send|steer <session-uri> <chat-uri> <model-id> <prompt-file>\nagent-delegation ahp check|reconnect|inspect|watch <config> <receipt>\nagent-delegation ahp submit <config> <receipt> <prompt-file>\nagent-delegation ahp new-receipt <config> <prior-receipt> <new-receipt>\nagent-delegation ahp result <receipt>\nagent-delegation ahp migration capture <request.json> <snapshot.json>\nagent-delegation ahp migration plan <request.json> <plan-directory>\nagent-delegation ahp migration verify|apply|status|rollback <plan-directory>\nagent-delegation ahp migration reconnect <plan-directory> <expected-instance>";
 
 fn matches_ack(value: &Value, chat: &str, id: &str, client_seq: i64) -> bool {
     value["action"]["id"] == id
@@ -151,6 +156,53 @@ async fn local_stream(path: &str) -> Result<LocalStream, &'static str> {
     Ok(stream)
 }
 
+const MAX_HOST_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum InventoryKind {
+    Sessions,
+    Endpoints,
+}
+
+fn parse_editor_inventory(bytes: &[u8], kind: InventoryKind) -> Result<Value, &'static str> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        let empty = bytes.iter().all(u8::is_ascii_whitespace);
+        let incomplete = error.classify() == serde_json::error::Category::Eof;
+        match (kind, empty, incomplete) {
+            (InventoryKind::Sessions, true, _) => "invalid editor session inventory: empty stdout",
+            (InventoryKind::Endpoints, true, _) => {
+                "invalid editor endpoint inventory: empty stdout"
+            }
+            (InventoryKind::Sessions, _, true) => {
+                "invalid editor session inventory: incomplete JSON on stdout"
+            }
+            (InventoryKind::Endpoints, _, true) => {
+                "invalid editor endpoint inventory: incomplete JSON on stdout"
+            }
+            (InventoryKind::Sessions, _, _) => {
+                "invalid editor session inventory: malformed JSON on stdout"
+            }
+            (InventoryKind::Endpoints, _, _) => {
+                "invalid editor endpoint inventory: malformed JSON on stdout"
+            }
+        }
+    })
+}
+
+fn websocket_receive_error(error: tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::{Error, error::CapacityError};
+    match error {
+        Error::Capacity(CapacityError::MessageTooLong { .. }) => {
+            "host message exceeds the 64 MiB receive limit"
+        }
+        Error::Capacity(_) => "host websocket capacity limit exceeded",
+        Error::ConnectionClosed | Error::AlreadyClosed | Error::Io(_) => "host disconnected",
+        Error::Protocol(_) => "host websocket protocol error",
+        Error::Utf8(_) => "host sent invalid UTF-8",
+        _ => "host websocket receive failed",
+    }
+}
+
 async fn connect_endpoint(ep: &Value) -> Result<WebSocketStream<LocalStream>, &'static str> {
     if ep["endpoint"]["type"] != "socket" {
         return Err("expected a local socket endpoint");
@@ -169,9 +221,19 @@ async fn connect_endpoint(ep: &Value) -> Result<WebSocketStream<LocalStream>, &'
         return Err("unexpected token encoding");
     }
     let stream = local_stream(path).await?;
-    let (ws, _) = tokio_tungstenite::client_async(format!("ws://localhost/?tkn={token}"), stream)
-        .await
-        .map_err(|_| "authenticated local handshake failed")?;
+    // AHP sends whole chat snapshots in single frames. Keep the existing
+    // bounded message budget, but do not apply tungstenite's smaller default
+    // 16 MiB frame limit to otherwise valid snapshots within that budget.
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_HOST_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_HOST_MESSAGE_BYTES));
+    let (ws, _) = tokio_tungstenite::client_async_with_config(
+        format!("ws://localhost/?tkn={token}"),
+        stream,
+        Some(config),
+    )
+    .await
+    .map_err(|_| "authenticated local handshake failed")?;
     Ok(ws)
 }
 
@@ -194,7 +256,10 @@ impl Transport for LocalWs {
     }
     async fn recv(&mut self) -> Result<Option<TransportMessage>, TransportError> {
         while let Some(m) = self.0.next().await {
-            match m.map_err(|_| TransportError::Closed)? {
+            match m.map_err(|error| match websocket_receive_error(error) {
+                "host disconnected" => TransportError::Closed,
+                reason => TransportError::Protocol(reason.into()),
+            })? {
                 Message::Text(t) => return Ok(Some(TransportMessage::Text(t.to_string()))),
                 Message::Binary(b) => return Ok(Some(TransportMessage::Binary(b.to_vec()))),
                 Message::Close(_) => return Ok(None),
@@ -219,6 +284,7 @@ async fn run_chat(
     editor: Editor,
     session_uri: &str,
     command: ChatCommand,
+    expected_instance: Option<&str>,
 ) -> Result<(), &'static str> {
     let Editor { code: cli, profile } = editor;
     let hosts = code_agent(&cli, &["ps", "--all", "--json"], profile.as_deref())?
@@ -229,8 +295,7 @@ async fn run_chat(
         return Err("host discovery failed");
     }
     let host_pid = session_host(
-        &serde_json::from_slice(&hosts.stdout)
-            .map_err(|_| "no host inventory; check code agent ps --all --json")?,
+        &parse_editor_inventory(&hosts.stdout, InventoryKind::Sessions)?,
         session_uri,
     )?;
     let output = code_agent(&cli, &["endpoints"], profile.as_deref())?
@@ -240,9 +305,11 @@ async fn run_chat(
     if !output.status.success() {
         return Err("endpoint discovery failed");
     }
-    let endpoints: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|_| "invalid endpoint discovery response")?;
+    let endpoints = parse_editor_inventory(&output.stdout, InventoryKind::Endpoints)?;
     let ep = editor_endpoint(&endpoints, host_pid)?;
+    if expected_instance.is_some_and(|expected| ep["instanceId"] != expected) {
+        return Err("saved editor instance differs; use the explicit reconnect path");
+    }
     let ws = connect_endpoint(ep).await?;
     let client = Client::connect(LocalWs(ws), ClientConfig::default())
         .await
@@ -397,7 +464,8 @@ async fn run_chat(
 
 #[tokio::main]
 async fn main() {
-    let call = match targets::invocation(std::env::args().skip(1).collect()) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let call = match targets::invocation(args) {
         Ok(Some(call)) => call,
         Ok(None) => return,
         Err(UsageError::Arguments(error)) => {
@@ -411,13 +479,71 @@ async fn main() {
         Err(UsageError::Assignment) => assignment_error(USAGE),
     };
     match call {
+        Invocation::Capabilities => println!("{}", capabilities::describe()),
+        Invocation::Admission { command, control } => {
+            match action::coordinate(command, &control).await {
+                Ok(value) => println!("{value}"),
+                Err(error) => assignment_error(&error),
+            }
+        }
+        Invocation::SavedChat {
+            config,
+            receipt,
+            args,
+        } => {
+            if let Err(error) = assignment::run_saved_chat(&config, &receipt, &args).await {
+                assignment_error(error);
+            }
+        }
+        Invocation::Migration { command, plan } => {
+            match assignment::migration::run(command, &plan).await {
+                Ok(value) => println!("{value}"),
+                Err(error) => assignment_error(error),
+            }
+        }
+        Invocation::Action {
+            command,
+            store,
+            request,
+        } => match action::run(command, &store, &request).await {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        },
         Invocation::Help(topic) => print_help(topic),
+        Invocation::SavedResult { receipt } => match assignment::saved_result(&receipt) {
+            Ok(result) => println!("{result}"),
+            Err(error) => assignment_error(error),
+        },
         Invocation::Claude(call) => {
             run_provider(include_bytes!("../providers/claude/runner.mjs"), call)
         }
         Invocation::Google(call) => {
             run_provider(include_bytes!("../providers/google/runner.mjs"), call)
         }
+        Invocation::Codex(call) => {
+            match codex::run(&call.args, call.model.as_deref(), call.codex_home.as_deref()) {
+                Ok(code) => std::process::exit(code),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Invocation::Doctor {
+            config,
+            target,
+            json,
+        } => match doctor::run(config.as_deref(), target.as_deref(), json) {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
+        Invocation::Version => println!("agent-delegation {}", env!("CARGO_PKG_VERSION")),
         Invocation::Assignment {
             config,
             receipt,
@@ -432,10 +558,12 @@ async fn main() {
             session,
             command,
         } => {
-            if let Err(error) =
-                timeout(Duration::from_secs(45), run_chat(editor, &session, command))
-                    .await
-                    .unwrap_or(Err("operation timed out; reconcile before retry"))
+            if let Err(error) = timeout(
+                Duration::from_secs(45),
+                run_chat(editor, &session, command, None),
+            )
+            .await
+            .unwrap_or(Err("operation timed out; reconcile before retry"))
             {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -447,7 +575,7 @@ async fn main() {
 fn print_help(topic: HelpTopic) {
     match topic {
         HelpTopic::General => println!(
-            "agent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google> <command> [arguments]\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help"
+            "agent-delegation --version\nagent-delegation capabilities --json\nagent-delegation [--config PATH] doctor [--target NAME] [--json]\nagent-delegation [--config PATH] targets\nagent-delegation [--config PATH] --target NAME <command> [arguments]\nagent-delegation <ahp|claude|google|codex> <command> [arguments]\nagent-delegation action <prepare|start|launch|status|wait|recover|reconcile|result> <store> <request.json>\n\n{USAGE}\nagent-delegation claude --help\nagent-delegation google --help\nagent-delegation codex --help"
         ),
         HelpTopic::Ahp => println!("{USAGE}"),
         HelpTopic::NamedAhp { assignments } => {
@@ -455,7 +583,9 @@ fn print_help(topic: HelpTopic) {
                 "Named AHP commands: models, chats, status, send <prompt-file>, steer <prompt-file>"
             );
             if assignments {
-                println!("Assignment commands: check, submit <prompt-file>, watch, inspect");
+                println!(
+                    "Assignment commands: check, reconnect, new-receipt <new-receipt>, submit <prompt-file>, watch, inspect, result"
+                );
             }
         }
     }
@@ -499,6 +629,33 @@ mod tests {
     use super::*;
     const CHAT: &str = "ahp-chat:/a";
     const SESSION: &str = "ahp-session:/s";
+
+    #[test]
+    fn inventory_failures_report_only_command_and_bounded_json_category() {
+        assert!(parse_editor_inventory(b"[]", InventoryKind::Sessions).is_ok());
+        assert!(parse_editor_inventory(b"{\"endpoints\":[]}", InventoryKind::Endpoints).is_ok());
+        for (bytes, kind, expected) in [
+            (
+                &b" \n"[..],
+                InventoryKind::Sessions,
+                "invalid editor session inventory: empty stdout",
+            ),
+            (
+                &b"[{\"token\":\"fixture-secret"[..],
+                InventoryKind::Sessions,
+                "invalid editor session inventory: incomplete JSON on stdout",
+            ),
+            (
+                &b"private fixture-secret warning\n{}"[..],
+                InventoryKind::Endpoints,
+                "invalid editor endpoint inventory: malformed JSON on stdout",
+            ),
+        ] {
+            let error = parse_editor_inventory(bytes, kind).unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!error.contains("fixture-secret"));
+        }
+    }
 
     #[test]
     fn endpoint_requires_one_editor_for_selected_pid() {

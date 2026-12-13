@@ -20,10 +20,16 @@ pub(super) fn file_path(uri: &str) -> Result<PathBuf, &'static str> {
     url.to_file_path().map_err(|_| "invalid local file path")
 }
 
-pub(super) struct Plugin {
+pub(crate) struct Plugin {
     directory: Dir,
     root: PathBuf,
     pub uri: String,
+}
+
+/// Stable across reconnects, but distinct from the pre-encoding resource
+/// service. The host must rematerialize caches produced by that older format.
+pub(crate) fn nonce(revision: Option<&str>, client_id: &str) -> String {
+    format!("{}:{client_id}:resource-base64-v1", revision.unwrap_or(""))
 }
 
 impl Plugin {
@@ -70,7 +76,8 @@ impl Plugin {
                     .take(LIMIT + 1)
                     .read_to_end(&mut bytes)
                     .ok()?;
-                (bytes.len() as u64 <= LIMIT).then(|| json!({"data": STANDARD.encode(bytes)}))
+                (bytes.len() as u64 <= LIMIT)
+                    .then(|| json!({"data": STANDARD.encode(bytes), "encoding": "base64"}))
             }
             "resourceList" if stat.is_dir() => {
                 let mut entries = Vec::new();
@@ -114,6 +121,16 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn service_format_nonce_invalidates_old_cache_and_stays_stable_per_owner() {
+        let current = nonce(Some("revision"), "owner");
+        assert_ne!(current, "revision");
+        assert_ne!(current, "revision:owner");
+        assert_eq!(current, nonce(Some("revision"), "owner"));
+        assert_ne!(current, nonce(Some("revision"), "another-owner"));
+        assert_ne!(current, nonce(Some("new-revision"), "owner"));
+    }
+
+    #[test]
     fn serves_the_selected_root_and_rejects_other_resources() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("skills");
@@ -125,6 +142,14 @@ mod tests {
         assert_eq!(
             plugin.resource("resourceRead", &params).unwrap()["data"],
             "Zml4dHVyZQ=="
+        );
+        let response = plugin.resource("resourceRead", &params).unwrap();
+        // AHP consumers interpret omitted encoding as UTF-8. Check the wire
+        // contract, not just whether the payload happens to look like base64.
+        assert_eq!(response["encoding"], "base64");
+        assert_eq!(
+            STANDARD.decode(response["data"].as_str().unwrap()).unwrap(),
+            b"fixture"
         );
         let root_params = json!({"uri":plugin.uri});
         assert_eq!(
