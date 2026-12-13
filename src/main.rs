@@ -5,6 +5,7 @@ mod assignment;
 mod capabilities;
 mod codex;
 mod doctor;
+mod google;
 mod invocation;
 mod lease;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
@@ -520,9 +521,13 @@ async fn main() {
         Invocation::Claude(call) => {
             run_provider(include_bytes!("../providers/claude/runner.mjs"), call)
         }
-        Invocation::Google(call) => {
-            run_provider(include_bytes!("../providers/google/runner.mjs"), call)
-        }
+        Invocation::Google(call) => match google::run(&call.args, call.model.as_deref()) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
         Invocation::Codex(call) => {
             match codex::run(&call.args, call.model.as_deref(), call.codex_home.as_deref()) {
                 Ok(code) => std::process::exit(code),

@@ -89,6 +89,22 @@ pub fn run(
     }
 
     let final_path = run_dir.join("final.txt");
+    let intent_path = run_dir.join("intent.json");
+    let _ = fs::write(
+        &intent_path,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "provider": "codex",
+                "model": model,
+                "codexHome": effective_home,
+                "cwd": cwd,
+                "sandbox": sandbox,
+                "requestedAt": chrono::Utc::now().to_rfc3339(),
+            })
+        ),
+    );
+
     let mut cmd = Command::new("codex");
     cmd.env("CODEX_HOME", &effective_home);
     cmd.args(["exec", "--sandbox", &sandbox, "-o"]);
@@ -104,7 +120,28 @@ pub fn run(
     let status = cmd
         .status()
         .map_err(|e| format!("failed to launch `codex exec`: {e}"))?;
-    Ok(status.code().unwrap_or(1))
+    let exit_code = status.code().unwrap_or(1);
+    let has_written_reply = fs::read_to_string(&final_path)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let ok = exit_code == 0 && has_written_reply;
+    let completion = serde_json::json!({
+        "provider": "codex",
+        "model": model,
+        "codexHome": effective_home,
+        "cwd": cwd,
+        "ok": ok,
+        "resumable": false,
+        "hasWrittenReply": has_written_reply,
+        "exitCode": exit_code,
+        "final": "final.txt",
+        "completedAt": chrono::Utc::now().to_rfc3339(),
+    });
+    let _ = fs::write(
+        run_dir.join("completion.json"),
+        format!("{}\n", completion),
+    );
+    Ok(exit_code)
 }
 
 fn default_codex_home() -> Option<PathBuf> {
