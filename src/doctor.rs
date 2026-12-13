@@ -242,10 +242,60 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
         .as_deref()
         .is_some_and(|m| m.starts_with("vscode-vercel/"));
     if uses_vscode_vercel {
-        if let Some(status_path) = vscode_vercel_status_path(target.user_data_dir.as_deref()) {
-            if let Ok(raw) = fs::read_to_string(&status_path)
-                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-            {
+        let Some(status_path) = vscode_vercel_status_path(target.user_data_dir.as_deref()) else {
+            return TargetHealth {
+                name: name.to_string(),
+                backend: "ahp".into(),
+                domain: target.domain.clone(),
+                model: effective_model,
+                ready: false,
+                status: "unknown".into(),
+                reason: Some("provider_status_path_unknown".into()),
+                remediation: Some(
+                    "Set user_data_dir on the target or ensure VS Code globalStorage is accessible.".into(),
+                ),
+                details: json!({ "instanceId": instance_id }),
+            };
+        };
+        match fs::read_to_string(&status_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            None => {
+                return TargetHealth {
+                    name: name.to_string(),
+                    backend: "ahp".into(),
+                    domain: target.domain.clone(),
+                    model: effective_model,
+                    ready: false,
+                    status: "unknown".into(),
+                    reason: Some("provider_status_missing".into()),
+                    remediation: Some(
+                        "Reload VS Code with the updated vscode-vercel extension so it writes status.json.".into(),
+                    ),
+                    details: json!({
+                        "instanceId": instance_id,
+                        "statusPath": status_path.display().to_string(),
+                    }),
+                };
+            }
+            Some(parsed) => {
+                if parsed["schemaVersion"].as_u64() != Some(1) {
+                    return TargetHealth {
+                        name: name.to_string(),
+                        backend: "ahp".into(),
+                        domain: target.domain.clone(),
+                        model: effective_model,
+                        ready: false,
+                        status: "unknown".into(),
+                        reason: Some("provider_status_schema_unsupported".into()),
+                        remediation: Some("Update agent-delegation or vscode-vercel to matching status.json v1.".into()),
+                        details: json!({
+                            "instanceId": instance_id,
+                            "statusPath": status_path.display().to_string(),
+                        }),
+                    };
+                }
                 let ready = parsed["ready"].as_bool().unwrap_or(false);
                 if !ready {
                     let action = parsed["requiredAction"]
@@ -261,7 +311,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                         status: "degraded".into(),
                         reason: Some(format!("provider_unconfigured:{action}")),
                         remediation: Some(
-                            "Run 'Vercel: Configure' in VS Code to finish account and workspace setup.".into(),
+                            "Run 'Vercel: Configure' in VS Code (and set vscode-vercel.defaultBillingTeamId for unlinked workspaces).".into(),
                         ),
                         details: json!({
                             "instanceId": instance_id,
@@ -320,7 +370,19 @@ fn vscode_vercel_status_path(user_data_dir: Option<&str>) -> Option<PathBuf> {
 }
 
 fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
-    let output = match Command::new("claude").args(["auth", "status"]).output() {
+    // Sanitize billing env vars identically to execution so auth status reflects execution auth.
+    let mut cmd = Command::new("claude");
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        cmd.env_remove(key);
+    }
+    let output = match cmd.args(["auth", "status"]).output() {
         Ok(out) => out,
         Err(err) => {
             return TargetHealth {
@@ -356,9 +418,8 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
         };
     }
 
-    if let Some(expected) = &target.auth_method
-        && expected != auth_method
-    {
+    let expected_auth = target.auth_method.as_deref().unwrap_or("claude.ai");
+    if expected_auth != auth_method || api_provider != "firstParty" {
         return TargetHealth {
             name: name.to_string(),
             backend: "claude".into(),
@@ -366,9 +427,11 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
             model: target.model.clone(),
             ready: false,
             status: "degraded".into(),
-            reason: Some(format!("auth_method_mismatch:expected={expected},actual={auth_method}")),
+            reason: Some(format!(
+                "auth_method_mismatch:expected={expected_auth}/firstParty,actual={auth_method}/{api_provider}"
+            )),
             remediation: Some(format!(
-                "Target {name:?} requires Claude auth_method = {expected:?}, but `claude auth status` reports {auth_method:?}."
+                "Target {name:?} requires Claude auth_method={expected_auth:?} (firstParty), but `claude auth status` reports {auth_method:?}/{api_provider:?}. Set `auth_method = {auth_method:?}` in targets.toml if intentional."
             )),
             details: parsed,
         };
@@ -443,9 +506,46 @@ pub fn check_codex_target_paths(
     codex_home: &Path,
 ) -> TargetHealth {
     let config_file = codex_home.join("config.toml");
-    let config = fs::read_to_string(&config_file)
-        .ok()
-        .and_then(|raw| toml::from_str::<CodexConfig>(&raw).ok());
+    let config = if config_file.exists() {
+        let raw = match fs::read_to_string(&config_file) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return TargetHealth {
+                    name: name.to_string(),
+                    backend: "codex".into(),
+                    domain: domain.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    ready: false,
+                    status: "degraded".into(),
+                    reason: Some("codex_config_unreadable".into()),
+                    remediation: Some(format!("Cannot read {}: {err}", config_file.display())),
+                    details: json!({ "codexHome": codex_home.display().to_string() }),
+                };
+            }
+        };
+        match toml::from_str::<CodexConfig>(&raw) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return TargetHealth {
+                    name: name.to_string(),
+                    backend: "codex".into(),
+                    domain: domain.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    ready: false,
+                    status: "degraded".into(),
+                    reason: Some("codex_config_invalid".into()),
+                    remediation: Some(format!(
+                        "Fix invalid TOML in {}: {}",
+                        config_file.display(),
+                        err.message()
+                    )),
+                    details: json!({ "codexHome": codex_home.display().to_string() }),
+                };
+            }
+        }
+    } else {
+        None
+    };
 
     if let Some(cfg) = &config
         && let Some(provider_name) = &cfg.model_provider

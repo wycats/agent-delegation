@@ -4,7 +4,6 @@ mod action;
 mod assignment;
 mod capabilities;
 mod codex;
-mod deployment;
 mod doctor;
 mod invocation;
 mod lease;
@@ -466,15 +465,6 @@ async fn run_chat(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(result) = deployment::entry(&args).await {
-        match result {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(2);
-            }
-        }
-    }
     let call = match targets::invocation(args) {
         Ok(Some(call)) => call,
         Ok(None) => return,
