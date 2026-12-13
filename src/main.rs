@@ -9,6 +9,7 @@ mod doctor;
 mod google;
 mod invocation;
 mod lease;
+mod provider_io;
 use ahp::{Client, ClientConfig, Transport, TransportError, TransportMessage};
 use ahp_types::state::PendingMessageKind;
 use invocation::{

@@ -1,3 +1,7 @@
+use crate::provider_io::{
+    create_json_exclusive, now_iso, now_ms, process_alive, read_json_opt, wait_with_timeout,
+    write_atomic, write_json_atomic,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,7 +11,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -44,17 +48,6 @@ const HELP: &str = "Usage: agent-delegation claude <command> [options]\n\n\
   reconcile --run-dir ABS --note TEXT [--assume-owner-dead]\n\n\
 Exit codes: 0 ok, 1 delegate failed/rejected, 2 usage/refused, 3 wait timeout, 4 owner dead/unknown (reconcile).\n\
 See docs/claude.md in the agent-delegation repository.\n";
-
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339()
-}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -131,103 +124,6 @@ fn same_workspace(a: &str, b: &str) -> bool {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(pid, 0) checks existence without sending a signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
-        }
-        matches!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EPERM)
-        )
-    }
-    #[cfg(windows)]
-    {
-        // Fail closed: if liveness cannot be established, treat the owner as alive.
-        let Ok(out) = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return true;
-        };
-        if !out.status.success() {
-            return true;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout.contains(&format!("\"{pid}\""))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
-        std::process::id(),
-        Uuid::new_v4()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot rename {} -> {}: {e}", tmp.display(), path.display())
-    })
-}
-
-fn create_exclusive(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
-}
-
-fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    write_atomic(path, format!("{text}\n").as_bytes())
-}
-
-fn create_json_exclusive(path: &Path, value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    create_exclusive(path, format!("{text}\n").as_bytes())
-}
-
-fn read_json_opt(path: &Path) -> Option<Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-}
-
 fn default_lock_dir() -> PathBuf {
     if let Some(d) = env::var_os("CLAUDE_DELEGATE_LOCK_DIR") {
         return PathBuf::from(d);
@@ -293,7 +189,7 @@ fn liveness(intent: &Value, state: Option<&Value>, completion: Option<&Value>) -
         .and_then(|s| s["ownerPid"].as_u64())
         .or_else(|| intent["ownerPid"].as_u64())
         .unwrap_or(0) as u32;
-    if !pid_alive(pid) {
+    if !process_alive(pid) {
         return "owner-dead";
     }
     let beat = state
@@ -389,12 +285,25 @@ fn check_claude_auth(
         .current_dir(cwd)
         .env_clear()
         .envs(env_map)
-        .stdin(Stdio::null());
-    let output = cmd
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("auth status spawn failed: {e}"))?;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let parsed: Value = serde_json::from_slice(&output.stdout)
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        }
+        buf
+    });
+    let status = wait_with_timeout(&mut child, Duration::from_secs(60))
+        .map_err(|_| "auth status timed out after 60s".to_string())?;
+    let stdout_bytes = reader.join().unwrap_or_default();
+    let exit_code = status.code().unwrap_or(-1);
+    let parsed: Value = serde_json::from_slice(&stdout_bytes)
         .map_err(|_| format!("auth status exit {exit_code}; output was not JSON"))?;
     let filtered = json!({
         "loggedIn": parsed["loggedIn"],
@@ -413,7 +322,7 @@ fn check_claude_auth(
             "subscriptionType": filtered["subscriptionType"],
         }),
     );
-    if !output.status.success() {
+    if !status.success() {
         return Err(format!("auth status exited {exit_code}"));
     }
     if filtered["loggedIn"].as_bool() != Some(true)
@@ -831,9 +740,18 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
         drop(stdin);
     }
 
+    let run_deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line_res in reader.lines() {
+            if Instant::now() >= run_deadline {
+                failures.push(json!({
+                    "code": "timeout",
+                    "detail": format!("whole-run deadline of {timeout_seconds}s elapsed")
+                }));
+                let _ = child.kill();
+                break;
+            }
             let line = match line_res {
                 Ok(l) => l,
                 Err(e) => {
@@ -932,7 +850,14 @@ fn cmd_run(o: &ParsedArgs) -> Result<i32, String> {
         }
     }
 
-    let exit_status = child.wait().ok();
+    let remaining_shutdown = Duration::from_secs(shutdown_seconds.max(1));
+    let exit_status = match wait_with_timeout(&mut child, remaining_shutdown) {
+        Ok(st) => Some(st),
+        Err(msg) => {
+            failures.push(json!({ "code": "shutdown-timeout", "detail": msg }));
+            None
+        }
+    };
     if init_info.is_none() {
         failures.push(json!({ "code": "missing-init", "detail": "no init event observed" }));
     }
@@ -1164,34 +1089,13 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             Ok(0)
         }
         "steer" => {
-            let run_dir = abs_path(need(&o, "run-dir")?, "--run-dir")?;
-            let id = o
-                .singles
-                .get("id")
-                .cloned()
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let priority = o
-                .singles
-                .get("priority")
-                .cloned()
-                .unwrap_or_else(|| "next".to_string());
-            let task_text = fs::read_to_string(need(&o, "task")?)
-                .map_err(|e| format!("cannot read steer task: {e}"))?;
-            let req_file = run_dir.join("mailbox").join(format!("{id}.json"));
-            create_json_exclusive(
-                &req_file,
-                &json!({
-                    "id": id,
-                    "priority": priority,
-                    "text": task_text,
-                    "enqueuedAt": now_iso(),
-                }),
-            )?;
-            println!(
-                "{}",
-                json!({ "id": id, "status": "queued", "priority": priority, "runDir": run_dir, "note": DELIVERY_NOTE })
-            );
-            Ok(0)
+            // Bounded single-turn native runner closes stdin after sending the initial prompt;
+            // fail closed rather than silently writing an unconsumed mailbox file.
+            let _ = abs_path(need(&o, "run-dir")?, "--run-dir")?;
+            let _ = need(&o, "task")?;
+            Err(format!(
+                "live mid-turn steer is not supported by the bounded native claude runner; use --resume-from for a follow-up turn ({DELIVERY_NOTE})"
+            ))
         }
         _ => Err(format!("unknown claude command {cmd:?}; see --help")),
     }

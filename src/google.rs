@@ -1,3 +1,6 @@
+use crate::provider_io::{
+    create_exclusive, create_json_exclusive, process_alive, wait_with_timeout,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -5,8 +8,8 @@ use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    process::{Command, Stdio},
+    time::Duration,
 };
 
 const HELP: &str = "agent-delegation google run --cwd DIR --model GEMINI_SLUG --task FILE --run-dir NEW_DIR\n\
@@ -57,25 +60,8 @@ fn is_valid_gemini_model(s: &str) -> bool {
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
 }
 
-fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
-}
-
 fn write_json_exclusive(dir: &Path, name: &str, value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("failed to serialize {name}: {e}"))?;
-    write_exclusive(&dir.join(name), format!("{text}\n").as_bytes())
+    create_json_exclusive(&dir.join(name), value)
 }
 
 fn read_json(dir: &Path, name: &str) -> Result<Value, String> {
@@ -177,60 +163,6 @@ fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Resu
     })
 }
 
-fn wait_with_timeout(child: &mut Child, limit: Duration) -> Result<ExitStatus, String> {
-    let deadline = Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("process timed out after {}s", limit.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(format!("failed waiting for process: {e}")),
-        }
-    }
-}
-
-fn process_exists(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(pid, 0) only checks process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
-    #[cfg(windows)]
-    {
-        // Fail closed: if liveness cannot be established, treat the owner as alive.
-        let Ok(out) = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return true;
-        };
-        if !out.status.success() {
-            return true;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout.contains(&format!("\"{pid}\""))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
 pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     let Some((cmd, rest)) = args.split_first() else {
         println!("{HELP}");
@@ -298,7 +230,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
                 return Err("Lock belongs to a different run".into());
             }
             if let Some(pid) = owner["pid"].as_u64()
-                && process_exists(pid as u32)
+                && process_alive(pid as u32)
             {
                 return Err("Owner process is still present".into());
             }
@@ -504,7 +436,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             return Err("Antigravity usage report indicates a different account route".into());
         }
 
-        write_exclusive(&dir.join("prompt.txt"), prompt.as_bytes())?;
+        create_exclusive(&dir.join("prompt.txt"), prompt.as_bytes())?;
 
         let settings = json!({ "toolPermission": "request-review" }).to_string();
         let timeout_arg = format!("{timeout_seconds}s");
@@ -586,7 +518,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             .as_ref()
             .and_then(|p| p["conversationId"].as_str());
         let turn = read_turn(&events_path, &model, prev_id)?;
-        write_exclusive(&dir.join("final.txt"), turn.response.as_bytes())?;
+        create_exclusive(&dir.join("final.txt"), turn.response.as_bytes())?;
 
         let missing: Vec<PathBuf> = expected
             .iter()

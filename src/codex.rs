@@ -1,3 +1,4 @@
+use crate::provider_io::{now_iso, write_json_atomic};
 use std::{fs, path::PathBuf, process::Command};
 
 pub fn run(
@@ -90,19 +91,16 @@ pub fn run(
 
     let final_path = run_dir.join("final.txt");
     let intent_path = run_dir.join("intent.json");
-    let _ = fs::write(
+    let _ = write_json_atomic(
         &intent_path,
-        format!(
-            "{}\n",
-            serde_json::json!({
-                "provider": "codex",
-                "model": model,
-                "codexHome": effective_home,
-                "cwd": cwd,
-                "sandbox": sandbox,
-                "requestedAt": chrono::Utc::now().to_rfc3339(),
-            })
-        ),
+        &serde_json::json!({
+            "provider": "codex",
+            "model": model,
+            "codexHome": effective_home,
+            "cwd": cwd,
+            "sandbox": sandbox,
+            "requestedAt": now_iso(),
+        }),
     );
 
     let mut cmd = Command::new("codex");
@@ -135,12 +133,9 @@ pub fn run(
         "hasWrittenReply": has_written_reply,
         "exitCode": exit_code,
         "final": "final.txt",
-        "completedAt": chrono::Utc::now().to_rfc3339(),
+        "completedAt": now_iso(),
     });
-    let _ = fs::write(
-        run_dir.join("completion.json"),
-        format!("{}\n", completion),
-    );
+    let _ = write_json_atomic(&run_dir.join("completion.json"), &completion);
     Ok(exit_code)
 }
 
