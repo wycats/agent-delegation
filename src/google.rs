@@ -5,7 +5,8 @@ use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
 
 const HELP: &str = "agent-delegation google run --cwd DIR --model GEMINI_SLUG --task FILE --run-dir NEW_DIR\n\
@@ -176,7 +177,28 @@ fn read_turn(events_path: &Path, model: &str, previous_id: Option<&str>) -> Resu
     })
 }
 
+fn wait_with_timeout(child: &mut Child, limit: Duration) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("process timed out after {}s", limit.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("failed waiting for process: {e}")),
+        }
+    }
+}
+
 fn process_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         // SAFETY: kill(pid, 0) only checks process existence without sending a signal.
@@ -186,10 +208,26 @@ fn process_exists(pid: u32) -> bool {
         }
         std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Fail closed: if liveness cannot be established, treat the owner as alive.
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout.contains(&format!("\"{pid}\""))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        false
+        true
     }
 }
 
@@ -252,7 +290,11 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
                     .ok_or("missing lineage in intent.json")?,
             );
             let owner = read_json(&lineage, "owner.json")?;
-            if owner["dir"].as_str() != abs_dir.to_str() {
+            let owner_dir = owner["dir"]
+                .as_str()
+                .map(PathBuf::from)
+                .map(|p| fs::canonicalize(&p).unwrap_or(p));
+            if owner_dir.as_ref() != Some(&abs_dir) {
                 return Err("Lock belongs to a different run".into());
             }
             if let Some(pid) = owner["pid"].as_u64()
@@ -376,14 +418,15 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     }
 
     let expected: Vec<PathBuf> = expect_args.iter().map(|p| cwd.join(p)).collect();
-    let dir = if run_dir_raw.is_absolute() {
+    let dir_raw = if run_dir_raw.is_absolute() {
         run_dir_raw
     } else {
         env::current_dir()
             .map_err(|e| format!("cannot resolve cwd: {e}"))?
             .join(run_dir_raw)
     };
-    fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::create_dir(&dir_raw).map_err(|e| format!("cannot create {}: {e}", dir_raw.display()))?;
+    let dir = fs::canonicalize(&dir_raw).unwrap_or(dir_raw);
 
     let lineage = previous
         .as_ref()
@@ -425,16 +468,29 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         for k in &stripped {
             auth_cmd.env_remove(k);
         }
-        let auth_out = auth_cmd
+        let mut auth_child = auth_cmd
             .args(["-p", "/usage", "--output-format", "text"])
             .current_dir(&cwd)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|_| {
                 "Google account preflight failed; sign in with personal Google in agy and verify agy -p /usage"
             })?;
-        let auth_stdout = String::from_utf8_lossy(&auth_out.stdout);
-        if !auth_out.status.success() || auth_stdout.trim().is_empty() {
+        let auth_stdout_pipe = auth_child.stdout.take();
+        let auth_reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut pipe) = auth_stdout_pipe {
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+            }
+            buf
+        });
+        let auth_status = wait_with_timeout(&mut auth_child, Duration::from_secs(45)).map_err(|_| {
+            "Google account preflight timed out after 45s; sign in with personal Google in agy and verify agy -p /usage"
+        })?;
+        let auth_stdout = auth_reader.join().unwrap_or_default();
+        if !auth_status.success() || auth_stdout.trim().is_empty() {
             return Err(
                 "Google account preflight failed; sign in with personal Google in agy and verify agy -p /usage"
                     .into(),
@@ -515,9 +571,11 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
                 .write_all(line.as_bytes())
                 .map_err(|e| format!("failed writing prompt to agy stdin: {e}"))?;
         }
-        let status = child
-            .wait()
-            .map_err(|e| format!("Cannot complete agy process: {e}"))?;
+        let status = wait_with_timeout(
+            &mut child,
+            Duration::from_secs(timeout_seconds.saturating_add(5)),
+        )
+        .map_err(|e| format!("Cannot complete agy process: {e}"))?;
         if !status.success() {
             return Err(
                 "Antigravity exited unsuccessfully; inspect private run diagnostics".into(),

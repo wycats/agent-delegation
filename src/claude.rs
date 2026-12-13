@@ -147,10 +147,26 @@ fn pid_alive(pid: u32) -> bool {
             Some(libc::EPERM)
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Fail closed: if liveness cannot be established, treat the owner as alive.
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout.contains(&format!("\"{pid}\""))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        false
+        true
     }
 }
 
