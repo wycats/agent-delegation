@@ -523,13 +523,15 @@ async fn main() {
         Invocation::Google(call) => {
             run_provider(include_bytes!("../providers/google/runner.mjs"), call)
         }
-        Invocation::Codex(call) => match codex::run(&call.args, call.model.as_deref()) {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+        Invocation::Codex(call) => {
+            match codex::run(&call.args, call.model.as_deref(), call.codex_home.as_deref()) {
+                Ok(code) => std::process::exit(code),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         Invocation::Doctor {
             config,
             target,

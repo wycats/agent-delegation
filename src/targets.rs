@@ -170,20 +170,31 @@ impl Target {
         }
         match self {
             Self::Ahp(target) => ahp(args, Some((target, directory))),
-            Self::Claude { model, .. } => Ok(Invocation::Claude(provider_args(args, Some(model))?)),
-            Self::Google { model, .. } => Ok(Invocation::Google(provider_args(args, Some(model))?)),
-            Self::Codex { model, .. } => Ok(Invocation::Codex(provider_args(args, Some(model))?)),
+            Self::Claude { model, .. } => Ok(Invocation::Claude(provider_args(args, Some(model), None)?)),
+            Self::Google { model, .. } => Ok(Invocation::Google(provider_args(args, Some(model), None)?)),
+            Self::Codex {
+                model, codex_home, ..
+            } => Ok(Invocation::Codex(provider_args(
+                args,
+                Some(model),
+                codex_home.as_ref(),
+            )?)),
         }
     }
 }
 
-fn provider_args(args: &[String], model: Option<&String>) -> Result<ProviderArgs, UsageError> {
+fn provider_args(
+    args: &[String],
+    model: Option<&String>,
+    codex_home: Option<&String>,
+) -> Result<ProviderArgs, UsageError> {
     if model.is_some_and(|id| id.trim().is_empty()) {
         return Err("target model must be nonempty".into());
     }
     Ok(ProviderArgs {
         args: args.to_vec(),
         model: model.cloned(),
+        codex_home: codex_home.cloned(),
     })
 }
 
@@ -415,9 +426,9 @@ fn direct(args: &[String]) -> Result<Invocation, UsageError> {
         }
         "help" | "--help" | "-h" => Ok(Invocation::Help(HelpTopic::General)),
         "--version" | "-V" | "version" => Ok(Invocation::Version),
-        "claude" => Ok(Invocation::Claude(provider_args(rest, None)?)),
-        "google" => Ok(Invocation::Google(provider_args(rest, None)?)),
-        "codex" => Ok(Invocation::Codex(provider_args(rest, None)?)),
+        "claude" => Ok(Invocation::Claude(provider_args(rest, None, None)?)),
+        "google" => Ok(Invocation::Google(provider_args(rest, None, None)?)),
+        "codex" => Ok(Invocation::Codex(provider_args(rest, None, None)?)),
         "doctor" => parse_doctor(rest, None),
         "ahp" => ahp(rest, None),
         "action" => {
@@ -633,6 +644,7 @@ mod tests {
                 config: "config.json".into(),
                 receipt: "receipt.json".into(),
             },
+            domain: None,
         });
         let config = registry.join("config.json");
         let receipt = registry.join("receipt.json");

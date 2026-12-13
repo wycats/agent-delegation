@@ -650,7 +650,12 @@ function validateResponse(verb: string, value: unknown): void {
     }
     case "result": {
       if (response.status === "unknown") {
-        exactly(response, "response", ["status", "reason"], ["savedReplay"]);
+        exactly(
+          response,
+          "response",
+          ["status", "reason"],
+          ["savedReplay", "completion"],
+        );
         text(response.reason, "response.reason");
         if (response.savedReplay !== undefined) {
           // An observation of the saved replay, never a result: it exists

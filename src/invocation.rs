@@ -105,6 +105,7 @@ pub struct ProviderArgs {
     // Each runner owns its subcommand grammar.
     pub args: Vec<String>,
     pub model: Option<String>,
+    pub codex_home: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]

@@ -168,10 +168,22 @@ fn check_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) ->
 }
 
 fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) -> TargetHealth {
-    let code_bin = target.code.as_deref().unwrap_or("code");
+    let saved_chat = target.assignment.as_ref().and_then(|saved| {
+        let dir = config_path.and_then(Path::parent)?;
+        crate::assignment::saved_chat(&dir.join(&saved.config), &dir.join(&saved.receipt)).ok()
+    });
+    let code_bin = saved_chat
+        .as_ref()
+        .and_then(|c| c.code.as_deref())
+        .or(target.code.as_deref())
+        .unwrap_or("code");
+    let effective_user_data_dir = saved_chat
+        .as_ref()
+        .and_then(|c| c.user_data_dir.as_deref())
+        .or(target.user_data_dir.as_deref());
     let mut cmd = Command::new(code_bin);
     cmd.args(["agent", "ps", "--all", "--json"]);
-    if let Some(profile) = &target.user_data_dir {
+    if let Some(profile) = effective_user_data_dir {
         cmd.args(["--user-data-dir", profile]);
     }
     let output = match cmd.output() {
@@ -229,20 +241,17 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
         };
     };
 
-    let effective_model = target.model.clone().or_else(|| {
-        let dir = config_path.and_then(Path::parent)?;
-        let saved = target.assignment.as_ref()?;
-        crate::assignment::saved_chat(&dir.join(&saved.config), &dir.join(&saved.receipt))
-            .ok()
-            .map(|c| c.model)
-    });
+    let effective_model = target
+        .model
+        .clone()
+        .or_else(|| saved_chat.as_ref().map(|c| c.model.clone()));
 
     // Check first-party vscode-vercel status.json if this target uses a vscode-vercel model.
     let uses_vscode_vercel = effective_model
         .as_deref()
         .is_some_and(|m| m.starts_with("vscode-vercel/"));
     if uses_vscode_vercel {
-        let Some(status_path) = vscode_vercel_status_path(target.user_data_dir.as_deref()) else {
+        let Some(status_path) = vscode_vercel_status_path(effective_user_data_dir) else {
             return TargetHealth {
                 name: name.to_string(),
                 backend: "ahp".into(),

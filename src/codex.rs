@@ -1,12 +1,16 @@
 use std::{fs, path::PathBuf, process::Command};
 
-pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
+pub fn run(
+    args: &[String],
+    bound_model: Option<&str>,
+    bound_codex_home: Option<&str>,
+) -> Result<i32, String> {
     let mut subcmd = None;
     let mut task_path: Option<PathBuf> = None;
     let mut run_dir: Option<PathBuf> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut model: Option<String> = bound_model.map(str::to_owned);
-    let mut codex_home: Option<PathBuf> = None;
+    let mut codex_home: Option<PathBuf> = bound_codex_home.map(PathBuf::from);
     let mut sandbox = "workspace-write".to_string();
 
     let mut i = 0;
@@ -32,7 +36,16 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
                     "--task" => task_path = Some(PathBuf::from(val)),
                     "--run-dir" => run_dir = Some(PathBuf::from(val)),
                     "--cwd" => cwd = Some(PathBuf::from(val)),
-                    "--model" => model = Some(val.clone()),
+                    "--model" => {
+                        if let Some(bound) = bound_model
+                            && bound != val
+                        {
+                            return Err(format!(
+                                "target model is bound to {bound:?}; refusing conflicting --model {val:?}"
+                            ));
+                        }
+                        model = Some(val.clone());
+                    }
                     "--codex-home" => codex_home = Some(PathBuf::from(val)),
                     "--sandbox" => sandbox = val.clone(),
                     _ => unreachable!(),
