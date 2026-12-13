@@ -633,7 +633,18 @@ fn check_codex_target(name: &str, target: &LooseTarget) -> TargetHealth {
         .as_ref()
         .map(PathBuf::from)
         .or_else(|| env::var_os("CODEX_HOME").map(PathBuf::from))
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                env::var_os("USERPROFILE")
+                    .or_else(|| env::var_os("HOME"))
+                    .map(|h| PathBuf::from(h).join(".codex"))
+            }
+            #[cfg(not(windows))]
+            {
+                env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+            }
+        })
         .unwrap_or_else(|| PathBuf::from(".codex"));
 
     check_codex_target_paths(
@@ -692,7 +703,11 @@ fn format_human_report(report: &DoctorReport) -> String {
         out.push_str("Targets: (none)\n");
     } else {
         for t in &report.targets {
-            let badge = if t.ready { "READY" } else { "DEGRADED" };
+            let badge = match t.status.as_str() {
+                "ready" => "READY",
+                "unknown" => "UNKNOWN",
+                _ => "DEGRADED",
+            };
             let model = t.model.as_deref().unwrap_or("-");
             out.push_str(&format!("  [{badge}] {} ({}, model={model})\n", t.name, t.backend));
             if let Some(reason) = &t.reason {

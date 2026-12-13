@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::PathBuf, process::Command};
 
 pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     let mut subcmd = None;
@@ -61,7 +57,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
 
     let effective_home = codex_home
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .or_else(default_codex_home)
         .unwrap_or_else(|| PathBuf::from(".codex"));
 
     // Fail-closed preflight check before launching codex exec
@@ -98,7 +94,15 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-#[allow(dead_code)]
-fn _is_nonempty(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.len() > 0)
+fn default_codex_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join(".codex"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+    }
 }
