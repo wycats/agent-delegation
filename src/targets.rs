@@ -14,6 +14,9 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
+    #[allow(dead_code)]
+    board: Option<toml::Value>,
+    #[serde(default)]
     targets: BTreeMap<String, Target>,
     #[serde(default)]
     #[allow(dead_code)]

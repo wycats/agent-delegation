@@ -55,7 +55,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
-fn is_valid_claude_model(s: &str) -> bool {
+pub(crate) fn is_valid_claude_model(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("claude-") else {
         return false;
     };
@@ -135,7 +135,7 @@ fn default_lock_dir() -> PathBuf {
         .join("session-locks")
 }
 
-fn default_claude_bin() -> String {
+pub(crate) fn default_claude_bin() -> String {
     let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
     if let Some(h) = home {
         let bin_name = if cfg!(windows) { "claude.exe" } else { "claude" };

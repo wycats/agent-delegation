@@ -46,7 +46,7 @@ fn is_uuid(s: &str) -> bool {
     true
 }
 
-fn is_valid_gemini_model(s: &str) -> bool {
+pub(crate) fn is_valid_gemini_model(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("gemini-") else {
         return false;
     };
