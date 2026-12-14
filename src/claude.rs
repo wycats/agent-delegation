@@ -55,7 +55,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
-fn is_valid_claude_model(s: &str) -> bool {
+pub(crate) fn is_valid_claude_model(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("claude-") else {
         return false;
     };

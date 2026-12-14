@@ -413,6 +413,25 @@ fn vscode_vercel_status_path(user_data_dir: Option<&str>) -> Option<PathBuf> {
 }
 
 fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
+    if let Some(m) = target.model.as_deref()
+        && !crate::claude::is_valid_claude_model(m)
+    {
+        return TargetHealth {
+            name: name.to_string(),
+            backend: "claude".into(),
+            domain: target.domain.clone(),
+            model: target.model.clone(),
+            ready: false,
+            status: "degraded".into(),
+            reason: Some(format!("invalid_model_slug:{m}")),
+            remediation: Some(format!(
+                "Target {name:?} uses model {m:?}, which is not an explicit `claude-*` slug."
+            )),
+            usage: None,
+            details: json!({ "model": m }),
+        };
+    }
+
     // Sanitize billing env vars identically to execution so auth status reflects execution auth.
     let mut cmd = Command::new("claude");
     for key in [
@@ -502,6 +521,24 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
 }
 
 fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
+    if let Some(m) = target.model.as_deref()
+        && !crate::google::is_valid_gemini_model(m)
+    {
+        return TargetHealth {
+            name: name.to_string(),
+            backend: "google".into(),
+            domain: target.domain.clone(),
+            model: target.model.clone(),
+            ready: false,
+            status: "degraded".into(),
+            reason: Some(format!("invalid_model_slug:{m}")),
+            remediation: Some(format!(
+                "Target {name:?} uses model {m:?}, which is not an explicit `gemini-*` slug (run `agy models`)."
+            )),
+            usage: None,
+            details: json!({ "model": m }),
+        };
+    }
     let output = match Command::new("agy").arg("--version").output() {
         Ok(out) => out,
         Err(err) => {

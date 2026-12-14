@@ -4,11 +4,12 @@ Choose the host that owns the conversation and the account you want to use. The 
 
 | Channel | Where the work runs | Following up |
 | --- | --- | --- |
-| `ahp` | An existing VS Code Agent Host chat, using its registered provider and model catalog | Read status, queue or steer a message, or run and recover a full assignment |
-| `claude` | A local Claude Code subprocess with first-party Claude sign-in | Steer the running process or resume its exact session |
-| `google` (experimental) | A local Antigravity CLI subprocess using your configured personal Google sign-in | Read its result or send another turn to the exact conversation |
+| `ahp` | A VS Code Agent Host chat (fresh action or saved assignment), using its registered provider and model catalog | Read status, queue or steer a message, or run and continue a journaled assignment |
+| `claude` | A local Claude Code subprocess with first-party Claude sign-in | Resume its exact session (`--resume-from`) |
+| `google` | A local Antigravity CLI (`agy`) subprocess using your configured personal Google sign-in | Read its result or send another turn to the exact conversation |
+| `codex` | A local Codex CLI subprocess (`codex exec`) with preflighted `CODEX_HOME` and model metadata | Inspect structured `events.jsonl` and `completion.json` receipts |
 
-On Windows, a named Google target completed a live text assignment and resumed the same conversation using personal Google sign-in. The AHP client runs natively. The Claude and Google runners are embedded in the executable and use Node.js 22+ plus the respective vendor CLI on your PATH. Each channel keeps its own account, tool permissions and conversation identity. [Claude Code usage](docs/claude.md) · [Google usage and evidence](docs/google.md)
+All four channels (`ahp`, `claude`, `google`, and `codex`) run natively inside the single Rust executable with no Node.js runtime dependency—only the respective vendor CLI on your PATH. Each channel keeps its own account, tool permissions and conversation identity. [Claude Code usage](docs/claude.md) · [Google usage and evidence](docs/google.md)
 
 ## Name your targets
 
