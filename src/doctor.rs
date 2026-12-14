@@ -627,18 +627,29 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
 
 fn probe_agy_usage() -> Option<TargetUsage> {
     let mut cmd = Command::new("agy");
+    for key in [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.args(["-p", "/usage", "--output-format", "text"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(mut p) = pipe {
             let _ = std::io::Read::read_to_string(&mut p, &mut buf);
         }
-        buf
+        let _ = tx.send(buf);
     });
     let status = crate::provider_io::wait_with_timeout(
         &mut child,
@@ -648,7 +659,7 @@ fn probe_agy_usage() -> Option<TargetUsage> {
     if !status.success() {
         return None;
     }
-    let text = reader.join().ok()?;
+    let text = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
     parse_usage_text("agy /usage", &text)
 }
 
@@ -661,14 +672,29 @@ pub fn parse_usage_text(source: &str, text: &str) -> Option<TargetUsage> {
         if line.is_empty() {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        let label = if lower.contains("5h") || lower.contains("5-hour") || lower.contains("5 hour") {
+        // Only inspect the prefix before any "resets ..." clause when classifying window labels,
+        // so "5h quota ... resets in 1 day" is never misclassified as daily.
+        let lower_full = line.to_ascii_lowercase();
+        let label_region = match lower_full.find("resets ") {
+            Some(idx) => &lower_full[..idx],
+            None => lower_full.as_str(),
+        };
+        let label = if label_region.contains("5h")
+            || label_region.contains("5-hour")
+            || label_region.contains("5 hour")
+        {
             Some("5h")
-        } else if lower.contains("week") || lower.contains("7d") || lower.contains("7-day") {
+        } else if label_region.contains("week")
+            || label_region.contains("7d")
+            || label_region.contains("7-day")
+        {
             Some("weekly")
-        } else if lower.contains("day") || lower.contains("24h") || lower.contains("daily") {
+        } else if label_region.contains("day")
+            || label_region.contains("24h")
+            || label_region.contains("daily")
+        {
             Some("daily")
-        } else if lower.contains("month") || lower.contains("30d") {
+        } else if label_region.contains("month") || label_region.contains("30d") {
             Some("monthly")
         } else {
             None
@@ -677,14 +703,7 @@ pub fn parse_usage_text(source: &str, text: &str) -> Option<TargetUsage> {
             continue;
         };
 
-        let percent = extract_first_percent(line);
-        let (used_percent, remaining_percent) = match percent {
-            Some(p) if lower.contains("remaining") || lower.contains("left") => {
-                (Some(100u8.saturating_sub(p)), Some(p))
-            }
-            Some(p) => (Some(p), Some(100u8.saturating_sub(p))),
-            None => (None, None),
-        };
+        let (used_percent, remaining_percent) = extract_percent_with_direction(line);
         let (resets_at, resets_in) = extract_reset_info(line);
         if used_percent.is_some() || resets_at.is_some() || resets_in.is_some() {
             windows.push(UsageWindow {
@@ -706,23 +725,38 @@ pub fn parse_usage_text(source: &str, text: &str) -> Option<TargetUsage> {
     })
 }
 
-fn extract_first_percent(line: &str) -> Option<u8> {
+fn extract_percent_with_direction(line: &str) -> (Option<u8>, Option<u8>) {
     let bytes = line.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b'%' {
             let mut start = i;
-            while start > 0 && bytes[start - 1].is_ascii_digit() {
-                start -= 1;
+            let mut seen_dot = false;
+            while start > 0 {
+                let prev = bytes[start - 1];
+                if prev.is_ascii_digit() {
+                    start -= 1;
+                } else if prev == b'.' && !seen_dot && start >= 2 && bytes[start - 2].is_ascii_digit() {
+                    seen_dot = true;
+                    start -= 1;
+                } else {
+                    break;
+                }
             }
             if start < i
-                && let Ok(val) = line[start..i].parse::<u8>()
-                && val <= 100
+                && let Ok(val_f) = line[start..i].parse::<f64>()
+                && (0.0..=100.0).contains(&val_f)
             {
-                return Some(val);
+                let p = val_f.round() as u8;
+                // Check the immediate token after `%` to bind direction to THIS number.
+                let after = line[i + 1..].trim_start().to_ascii_lowercase();
+                if after.starts_with("remaining") || after.starts_with("left") {
+                    return (Some(100u8.saturating_sub(p)), Some(p));
+                }
+                return (Some(p), Some(100u8.saturating_sub(p)));
             }
         }
     }
-    None
+    (None, None)
 }
 
 fn extract_reset_info(line: &str) -> (Option<String>, Option<String>) {
