@@ -94,6 +94,15 @@ pub fn run(
         ));
     }
 
+    if !matches!(
+        sandbox.as_str(),
+        "read-only" | "workspace-write" | "danger-full-access"
+    ) {
+        return Err(format!(
+            "invalid --sandbox {sandbox:?}; expected read-only, workspace-write, or danger-full-access"
+        ));
+    }
+
     let final_path = run_dir.join("final.txt");
     let events_path = run_dir.join("events.jsonl");
     let stderr_path = run_dir.join("stderr.txt");
@@ -125,13 +134,13 @@ pub fn run(
 
     let mut cmd = Command::new("codex");
     cmd.env("CODEX_HOME", &effective_home);
-    // Pass prompt over stdin (`-`) so Windows `.cmd` shims never mangle multiline prompts
-    // and non-TTY invocations never hang waiting for stdin.
+    // `-a never` is a top-level codex flag (must precede `exec`), and passing the
+    // prompt over stdin (`-`) avoids Windows `.cmd` newline mangling and non-TTY hangs.
     cmd.args([
-        "exec",
-        "--json",
         "-a",
         "never",
+        "exec",
+        "--json",
         "--skip-git-repo-check",
         "--sandbox",
         &sandbox,

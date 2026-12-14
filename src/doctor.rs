@@ -433,7 +433,8 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
     }
 
     // Sanitize billing env vars identically to execution so auth status reflects execution auth.
-    let mut cmd = Command::new("claude");
+    let claude_bin = crate::claude::default_claude_bin();
+    let mut cmd = Command::new(&claude_bin);
     for key in [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -455,12 +456,29 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 ready: false,
                 status: "degraded".into(),
                 reason: Some("claude_cli_missing".into()),
-                remediation: Some(format!("Install Claude Code CLI (`claude`) on PATH ({err}).")),
+                remediation: Some(format!(
+                    "Install Claude Code CLI ({claude_bin}) on PATH ({err})."
+                )),
                 usage: None,
                 details: json!({}),
             };
         }
     };
+
+    if !output.status.success() {
+        return TargetHealth {
+            name: name.to_string(),
+            backend: "claude".into(),
+            domain: target.domain.clone(),
+            model: target.model.clone(),
+            ready: false,
+            status: "degraded".into(),
+            reason: Some("claude_auth_status_failed".into()),
+            remediation: Some("Run `claude auth login` to sign in with first-party Claude.ai.".into()),
+            usage: None,
+            details: json!({ "exitCode": output.status.code() }),
+        };
+    }
 
     let parsed: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
     let logged_in = parsed["loggedIn"].as_bool().unwrap_or(false);
@@ -482,8 +500,28 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
         };
     }
 
-    let expected_auth = target.auth_method.as_deref().unwrap_or("claude.ai");
-    if expected_auth != auth_method || api_provider != "firstParty" {
+    // Match claude.rs unconditionally: only first-party claude.ai subscription auth is supported.
+    if let Some(configured) = target.auth_method.as_deref()
+        && configured != "claude.ai"
+    {
+        return TargetHealth {
+            name: name.to_string(),
+            backend: "claude".into(),
+            domain: target.domain.clone(),
+            model: target.model.clone(),
+            ready: false,
+            status: "degraded".into(),
+            reason: Some(format!("unsupported_auth_method:{configured}")),
+            remediation: Some(
+                "Claude runner only supports first-party `claude.ai` subscription auth; remove unsupported `auth_method` override."
+                    .into(),
+            ),
+            usage: None,
+            details: parsed,
+        };
+    }
+
+    if auth_method != "claude.ai" || api_provider != "firstParty" {
         return TargetHealth {
             name: name.to_string(),
             backend: "claude".into(),
@@ -492,10 +530,10 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
             ready: false,
             status: "degraded".into(),
             reason: Some(format!(
-                "auth_method_mismatch:expected={expected_auth}/firstParty,actual={auth_method}/{api_provider}"
+                "auth_method_mismatch:expected=claude.ai/firstParty,actual={auth_method}/{api_provider}"
             )),
             remediation: Some(format!(
-                "Target {name:?} requires Claude auth_method={expected_auth:?} (firstParty), but `claude auth status` reports {auth_method:?}/{api_provider:?}. Set `auth_method = {auth_method:?}` in targets.toml if intentional."
+                "Target {name:?} requires first-party `claude.ai` subscription auth, but `claude auth status` reports {auth_method:?}/{api_provider:?}. Sign in with `claude auth login`."
             )),
             usage: None,
             details: parsed,
@@ -762,7 +800,7 @@ pub fn check_codex_target_paths(
         && let Some(provider_name) = &cfg.model_provider
         && let Some(provider) = cfg.model_providers.get(provider_name)
         && let Some(env_key) = &provider.env_key
-        && env::var_os(env_key).is_none()
+        && env::var(env_key).map(|v| v.trim().is_empty()).unwrap_or(true)
     {
         return TargetHealth {
             name: name.to_string(),

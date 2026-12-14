@@ -135,7 +135,7 @@ fn default_lock_dir() -> PathBuf {
         .join("session-locks")
 }
 
-fn default_claude_bin() -> String {
+pub(crate) fn default_claude_bin() -> String {
     let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
     if let Some(h) = home {
         let bin_name = if cfg!(windows) { "claude.exe" } else { "claude" };
