@@ -637,7 +637,9 @@ fn probe_agy_usage() -> Option<TargetUsage> {
     ] {
         cmd.env_remove(key);
     }
-    cmd.args(["-p", "/usage", "--output-format", "text"])
+    // Use the dedicated non-inference `agy usage --json` subcommand (never `-p /usage`,
+    // which sends "/usage" to the model as a prompt).
+    cmd.args(["usage", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -660,7 +662,69 @@ fn probe_agy_usage() -> Option<TargetUsage> {
         return None;
     }
     let text = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
-    parse_usage_text("agy /usage", &text)
+    parse_usage_json("agy usage", &text).or_else(|| parse_usage_text("agy usage", &text))
+}
+
+/// Parse structured JSON from `agy usage --json` when an account exposes quota windows.
+fn parse_usage_json(source: &str, text: &str) -> Option<TargetUsage> {
+    let parsed: Value = serde_json::from_str(text.trim()).ok()?;
+    let mut windows = Vec::new();
+    let items = parsed
+        .get("windows")
+        .and_then(Value::as_array)
+        .or_else(|| parsed.get("quotas").and_then(Value::as_array))
+        .or_else(|| parsed.as_array())?;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let label = obj
+            .get("label")
+            .or_else(|| obj.get("window"))
+            .or_else(|| obj.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)?;
+        let used_percent = obj
+            .get("usedPercent")
+            .or_else(|| obj.get("used_percent"))
+            .and_then(Value::as_f64)
+            .map(|v| v.round().clamp(0.0, 100.0) as u8);
+        let remaining_percent = obj
+            .get("remainingPercent")
+            .or_else(|| obj.get("remaining_percent"))
+            .and_then(Value::as_f64)
+            .map(|v| v.round().clamp(0.0, 100.0) as u8)
+            .or_else(|| used_percent.map(|u| 100u8.saturating_sub(u)));
+        let used_percent = used_percent
+            .or_else(|| remaining_percent.map(|r| 100u8.saturating_sub(r)));
+        let resets_at = obj
+            .get("resetsAt")
+            .or_else(|| obj.get("resets_at"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let resets_in = obj
+            .get("resetsIn")
+            .or_else(|| obj.get("resets_in"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if used_percent.is_some() || resets_at.is_some() || resets_in.is_some() {
+            windows.push(UsageWindow {
+                label,
+                used_percent,
+                remaining_percent,
+                resets_at,
+                resets_in,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(TargetUsage {
+        source: source.to_string(),
+        windows,
+        observed_at: Some(crate::provider_io::now_iso()),
+    })
 }
 
 /// Best-effort parser for CLI usage/quota text lines (e.g. `5h: 78% used (resets at 2026-12-13T18:00:00Z)`
