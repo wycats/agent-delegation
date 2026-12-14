@@ -17,6 +17,29 @@ pub struct DoctorReport {
     pub targets: Vec<TargetHealth>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_in: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetUsage {
+    pub source: String,
+    pub windows: Vec<UsageWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetHealth {
@@ -32,6 +55,8 @@ pub struct TargetHealth {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TargetUsage>,
     pub details: Value,
 }
 
@@ -162,6 +187,7 @@ fn check_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) ->
             status: "degraded".into(),
             reason: Some(format!("unsupported_backend:{other}")),
             remediation: Some("Use backend = \"ahp\" | \"claude\" | \"google\" | \"codex\"".into()),
+            usage: None,
             details: json!({}),
         },
     }
@@ -198,6 +224,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                 status: "degraded".into(),
                 reason: Some("vscode_cli_missing".into()),
                 remediation: Some(format!("Ensure `{code_bin}` is on PATH and VS Code is installed ({err}).")),
+                usage: None,
                 details: json!({ "code": code_bin }),
             };
         }
@@ -213,6 +240,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
             status: "degraded".into(),
             reason: Some("vscode_ps_failed".into()),
             remediation: Some("Open VS Code so an Agent Host editor instance is running.".into()),
+            usage: None,
             details: json!({
                 "code": code_bin,
                 "exitCode": output.status.code(),
@@ -237,6 +265,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
             status: "degraded".into(),
             reason: Some("no_live_editor".into()),
             remediation: Some("Open a VS Code window so the Agent Host is active.".into()),
+            usage: None,
             details: json!({ "code": code_bin }),
         };
     };
@@ -263,6 +292,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                 remediation: Some(
                     "Set user_data_dir on the target or ensure VS Code globalStorage is accessible.".into(),
                 ),
+                usage: None,
                 details: json!({ "instanceId": instance_id }),
             };
         };
@@ -282,6 +312,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                     remediation: Some(
                         "Reload VS Code with the updated vscode-vercel extension so it writes status.json.".into(),
                     ),
+                    usage: None,
                     details: json!({
                         "instanceId": instance_id,
                         "statusPath": status_path.display().to_string(),
@@ -299,6 +330,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                         status: "unknown".into(),
                         reason: Some("provider_status_schema_unsupported".into()),
                         remediation: Some("Update agent-delegation or vscode-vercel to matching status.json v1.".into()),
+                        usage: None,
                         details: json!({
                             "instanceId": instance_id,
                             "statusPath": status_path.display().to_string(),
@@ -322,6 +354,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
                         remediation: Some(
                             "Run 'Vercel: Configure' in VS Code (and set vscode-vercel.defaultBillingTeamId for unlinked workspaces).".into(),
                         ),
+                        usage: None,
                         details: json!({
                             "instanceId": instance_id,
                             "statusPath": status_path.display().to_string(),
@@ -342,6 +375,7 @@ fn check_ahp_target(name: &str, target: &LooseTarget, config_path: Option<&Path>
         status: "ready".into(),
         reason: None,
         remediation: None,
+        usage: None,
         details: json!({
             "code": code_bin,
             "instanceId": instance_id,
@@ -403,6 +437,7 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 status: "degraded".into(),
                 reason: Some("claude_cli_missing".into()),
                 remediation: Some(format!("Install Claude Code CLI (`claude`) on PATH ({err}).")),
+                usage: None,
                 details: json!({}),
             };
         }
@@ -423,6 +458,7 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
             status: "degraded".into(),
             reason: Some("claude_not_logged_in".into()),
             remediation: Some("Run `claude auth login` to sign in.".into()),
+            usage: None,
             details: parsed,
         };
     }
@@ -442,6 +478,7 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
             remediation: Some(format!(
                 "Target {name:?} requires Claude auth_method={expected_auth:?} (firstParty), but `claude auth status` reports {auth_method:?}/{api_provider:?}. Set `auth_method = {auth_method:?}` in targets.toml if intentional."
             )),
+            usage: None,
             details: parsed,
         };
     }
@@ -455,6 +492,7 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
         status: "ready".into(),
         reason: None,
         remediation: None,
+        usage: None,
         details: json!({
             "loggedIn": logged_in,
             "authMethod": auth_method,
@@ -476,6 +514,7 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
                 status: "degraded".into(),
                 reason: Some("agy_cli_missing".into()),
                 remediation: Some(format!("Install Antigravity CLI (`agy`) on PATH ({err}).")),
+                usage: None,
                 details: json!({}),
             };
         }
@@ -490,11 +529,13 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
             status: "degraded".into(),
             reason: Some("agy_cli_error".into()),
             remediation: Some("Verify `agy --version` succeeds on PATH.".into()),
+            usage: None,
             details: json!({ "exitCode": output.status.code() }),
         };
     }
 
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let usage = probe_agy_usage();
     TargetHealth {
         name: name.to_string(),
         backend: "google".into(),
@@ -504,8 +545,130 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
         status: "ready".into(),
         reason: None,
         remediation: None,
+        usage,
         details: json!({ "agyVersion": version }),
     }
+}
+
+fn probe_agy_usage() -> Option<TargetUsage> {
+    let mut cmd = Command::new("agy");
+    cmd.args(["-p", "/usage", "--output-format", "text"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut p) = pipe {
+            let _ = std::io::Read::read_to_string(&mut p, &mut buf);
+        }
+        buf
+    });
+    let status = crate::provider_io::wait_with_timeout(
+        &mut child,
+        std::time::Duration::from_secs(6),
+    )
+    .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let text = reader.join().ok()?;
+    parse_usage_text("agy /usage", &text)
+}
+
+/// Best-effort parser for CLI usage/quota text lines (e.g. `5h: 78% used (resets at 2026-12-13T18:00:00Z)`
+/// or `Weekly quota: 41% used, resets in 3d 4h`). Returns `None` if no window lines are present.
+pub fn parse_usage_text(source: &str, text: &str) -> Option<TargetUsage> {
+    let mut windows = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let label = if lower.contains("5h") || lower.contains("5-hour") || lower.contains("5 hour") {
+            Some("5h")
+        } else if lower.contains("week") || lower.contains("7d") || lower.contains("7-day") {
+            Some("weekly")
+        } else if lower.contains("day") || lower.contains("24h") || lower.contains("daily") {
+            Some("daily")
+        } else if lower.contains("month") || lower.contains("30d") {
+            Some("monthly")
+        } else {
+            None
+        };
+        let Some(label) = label else {
+            continue;
+        };
+
+        let percent = extract_first_percent(line);
+        let (used_percent, remaining_percent) = match percent {
+            Some(p) if lower.contains("remaining") || lower.contains("left") => {
+                (Some(100u8.saturating_sub(p)), Some(p))
+            }
+            Some(p) => (Some(p), Some(100u8.saturating_sub(p))),
+            None => (None, None),
+        };
+        let (resets_at, resets_in) = extract_reset_info(line);
+        if used_percent.is_some() || resets_at.is_some() || resets_in.is_some() {
+            windows.push(UsageWindow {
+                label: label.to_string(),
+                used_percent,
+                remaining_percent,
+                resets_at,
+                resets_in,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(TargetUsage {
+        source: source.to_string(),
+        windows,
+        observed_at: Some(crate::provider_io::now_iso()),
+    })
+}
+
+fn extract_first_percent(line: &str) -> Option<u8> {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%' {
+            let mut start = i;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < i
+                && let Ok(val) = line[start..i].parse::<u8>()
+                && val <= 100
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn extract_reset_info(line: &str) -> (Option<String>, Option<String>) {
+    let lower = line.to_ascii_lowercase();
+    if let Some(idx) = lower.find("resets at ") {
+        let rest = line[idx + "resets at ".len()..]
+            .trim()
+            .trim_end_matches([')', '.', ',']);
+        if !rest.is_empty() {
+            return (Some(rest.to_string()), None);
+        }
+    }
+    if let Some(idx) = lower.find("resets in ") {
+        let rest = line[idx + "resets in ".len()..]
+            .trim()
+            .trim_end_matches([')', '.', ',']);
+        if !rest.is_empty() {
+            return (None, Some(rest.to_string()));
+        }
+    }
+    (None, None)
 }
 
 pub fn check_codex_target_paths(
@@ -528,6 +691,7 @@ pub fn check_codex_target_paths(
                     status: "degraded".into(),
                     reason: Some("codex_config_unreadable".into()),
                     remediation: Some(format!("Cannot read {}: {err}", config_file.display())),
+                    usage: None,
                     details: json!({ "codexHome": codex_home.display().to_string() }),
                 };
             }
@@ -548,6 +712,7 @@ pub fn check_codex_target_paths(
                         config_file.display(),
                         err.message()
                     )),
+                    usage: None,
                     details: json!({ "codexHome": codex_home.display().to_string() }),
                 };
             }
@@ -573,6 +738,7 @@ pub fn check_codex_target_paths(
             remediation: Some(format!(
                 "Provider {provider_name:?} requires environment variable {env_key}, which is not set in this shell (prefer VS Code AHP for Gateway targets)."
             )),
+            usage: None,
             details: json!({
                 "codexHome": codex_home.display().to_string(),
                 "provider": provider_name,
@@ -598,6 +764,7 @@ pub fn check_codex_target_paths(
                 remediation: Some(format!(
                     "{reason} Use a cached model slug or route through VS Code AHP to avoid context-window compaction loops."
                 )),
+                usage: None,
                 details: json!({
                     "codexHome": codex_home.display().to_string(),
                     "modelsCache": cache_file.display().to_string(),
@@ -615,6 +782,7 @@ pub fn check_codex_target_paths(
         status: "ready".into(),
         reason: None,
         remediation: None,
+        usage: None,
         details: json!({
             "codexHome": codex_home.display().to_string(),
         }),
@@ -633,6 +801,7 @@ fn check_codex_target(name: &str, target: &LooseTarget) -> TargetHealth {
             status: "degraded".into(),
             reason: Some("codex_cli_missing".into()),
             remediation: Some("Install `codex` CLI on PATH.".into()),
+            usage: None,
             details: json!({}),
         };
     }
@@ -719,6 +888,28 @@ fn format_human_report(report: &DoctorReport) -> String {
             };
             let model = t.model.as_deref().unwrap_or("-");
             out.push_str(&format!("  [{badge}] {} ({}, model={model})\n", t.name, t.backend));
+            if let Some(usage) = &t.usage {
+                let summary: Vec<String> = usage
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        let pct = w
+                            .used_percent
+                            .map(|p| format!("{p}% used"))
+                            .unwrap_or_else(|| "-".into());
+                        let reset = w
+                            .resets_at
+                            .as_ref()
+                            .map(|r| format!(" resets {r}"))
+                            .or_else(|| w.resets_in.as_ref().map(|r| format!(" resets in {r}")))
+                            .unwrap_or_default();
+                        format!("{}: {pct}{reset}", w.label)
+                    })
+                    .collect();
+                if !summary.is_empty() {
+                    out.push_str(&format!("          usage:  {}\n", summary.join(" · ")));
+                }
+            }
             if let Some(reason) = &t.reason {
                 out.push_str(&format!("          reason: {reason}\n"));
             }
@@ -788,5 +979,27 @@ base_url = "https://ai-gateway.vercel.sh/codex/v1"
             dir.path(),
         );
         assert!(ready_model.ready);
+    }
+
+    #[test]
+    fn parses_optional_usage_windows_and_reset_timestamps() {
+        let sample = "\
+5-hour quota: 78% used (resets at 2026-12-13T18:00:00Z)
+Weekly quota: 59% remaining, resets in 3d 4h
+";
+        let usage = parse_usage_text("agy /usage", sample).unwrap();
+        assert_eq!(usage.source, "agy /usage");
+        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows[0].label, "5h");
+        assert_eq!(usage.windows[0].used_percent, Some(78));
+        assert_eq!(usage.windows[0].remaining_percent, Some(22));
+        assert_eq!(
+            usage.windows[0].resets_at.as_deref(),
+            Some("2026-12-13T18:00:00Z")
+        );
+        assert_eq!(usage.windows[1].label, "weekly");
+        assert_eq!(usage.windows[1].used_percent, Some(41));
+        assert_eq!(usage.windows[1].remaining_percent, Some(59));
+        assert_eq!(usage.windows[1].resets_in.as_deref(), Some("3d 4h"));
     }
 }
