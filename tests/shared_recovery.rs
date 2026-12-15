@@ -891,7 +891,7 @@ async fn eventually<T, F: Future<Output = Result<T, String>>>(
 }
 
 async fn owner_state(fixture: &Fixture, work: &Work, wanted: &str) -> Value {
-    eventually(wanted, || async move {
+    let status = eventually(wanted, || async move {
         let status = fixture.status(&work.store, &work.reference).await;
         if status["owner"]["state"] == wanted {
             Ok(status)
@@ -899,7 +899,32 @@ async fn owner_state(fixture: &Fixture, work: &Work, wanted: &str) -> Value {
             Err(status.to_string())
         }
     })
-    .await
+    .await;
+    if wanted == "stopped" {
+        // `action status` reports "stopped" as soon as a terminal result is
+        // recorded, even while the owner process is still tearing down and
+        // holding its lifetime lock file. Wait for the OS lock to actually
+        // release so follow-up continuations never race owner exit.
+        let op_dir = work.record.parent().unwrap();
+        eventually("owner lock released", || async move {
+            for entry in fs::read_dir(op_dir).map_err(|e| e.to_string())? {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("owner-") && name.ends_with(".lock") {
+                    let file = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .map_err(|e| e.to_string())?;
+                    file.try_lock_shared()
+                        .map_err(|_| format!("owner lock still held: {}", path.display()))?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+    status
 }
 
 async fn collected(fixture: &Fixture, work: &Work) -> Value {
