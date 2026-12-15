@@ -106,7 +106,8 @@ fi
     fn run(&self, dir: &Path, resume: bool, emitted: &str, extra: &[&str]) -> Output {
         let root = self.tmp.path();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-delegation"));
-        cmd.env_clear()
+        cmd.current_dir(if resume { &self.home } else { root })
+            .env_clear()
             .env("PATH", root)
             .env("HOME", root)
             .env("LOG", root.join("argv"))
@@ -138,6 +139,40 @@ fi
         assert_eq!(fs::read_to_string(log).unwrap(), "uninvoked");
         assert!(!self.tmp.path().join("new/runner").exists());
     }
+}
+
+#[test]
+fn relative_workspace_and_home_remain_bound_after_the_caller_moves() {
+    let f = Fixture::new();
+    let root = fs::canonicalize(f.tmp.path()).unwrap();
+    let home = root.join("home");
+    assert!(
+        f.run(&f.prior, false, ID, &["--cwd", ".", "--codex-home", "home"])
+            .status
+            .success()
+    );
+    for name in ["intent.json", "completion.json"] {
+        let record: Value = serde_json::from_slice(&fs::read(f.prior.join(name)).unwrap()).unwrap();
+        assert_eq!(record["cwd"], json!(root));
+        assert_eq!(record["codexHome"], json!(home));
+    }
+    assert_eq!(f.read_completion()["resumable"], true);
+    let output = f.run(
+        &root.join("followup"),
+        true,
+        ID,
+        &[
+            "--cwd",
+            root.to_str().unwrap(),
+            "--codex-home",
+            home.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

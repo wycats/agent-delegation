@@ -103,6 +103,13 @@ pub fn run(
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
         .or_else(default_codex_home)
         .unwrap_or_else(|| PathBuf::from(".codex"));
+    // Persist the caller's interpretation of relative paths before Codex changes workspace.
+    let absolute = |path: PathBuf| {
+        std::path::absolute(&path)
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+    };
+    let cwd = cwd.map(absolute).transpose()?;
+    let effective_home = absolute(effective_home)?;
 
     // Fail-closed preflight check before launching codex exec
     let health =
