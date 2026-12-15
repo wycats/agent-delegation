@@ -234,18 +234,20 @@ pub fn run(
         failures: vec![EventFailure {
             detail: error,
             search_miss: false,
+            probe_miss: false,
+            legacy_pr21_miss: false,
         }],
         ..Events::default()
     });
     let thread_id = &events.thread_id;
     let mut tool_errors = events.tool_errors(exit_code == 0 && has_written_reply);
-    if !events.completed && !events.turn_failed {
+    if let Some(expected) = &resume_id {
+        if thread_id.as_ref() != Some(expected) || !events.completed {
+            tool_errors
+                .push("resumed turn did not confirm the original Codex thread and completion");
+        }
+    } else if !events.completed && !events.turn_failed {
         tool_errors.push("codex turn did not emit turn.completed");
-    }
-    if let Some(expected) = &resume_id
-        && (thread_id.as_ref() != Some(expected) || !events.completed)
-    {
-        tool_errors.push("resumed turn did not confirm the original Codex thread and completion");
     }
     let ok = exit_code == 0 && has_written_reply && events.completed && tool_errors.is_empty();
     let completion = serde_json::json!({
@@ -375,8 +377,12 @@ fn predecessor_thread(
         .as_deref()
         .ok_or("missing predecessor thread.started UUID")?;
     let current_errors = events.tool_errors(true);
-    // Older runners included every failed item, even a search with no matches.
-    // Board may explicitly review that failed receipt. Require the entire list in order.
+    let legacy_v045_errors = events.legacy_v045_tool_errors(true);
+    let legacy_pr21_errors = events.legacy_pr21_tool_errors(true);
+    // Older runners included every failed item (v0.4.3), only discounted
+    // grep/rg misses (v0.4.4/v0.4.5), or discounted grep/rg + wrapped/chained
+    // probes (PR #21). Board may explicitly review that failed receipt. Require
+    // the entire list in order against any supported epoch.
     let matches_receipt = |errors: &[&str]| {
         reviewed_failure != errors.is_empty() && completion["toolErrors"] == json!(errors)
     };
@@ -384,6 +390,8 @@ fn predecessor_thread(
         || !events.completed
         || events.turn_failed
         || !(matches_receipt(&current_errors)
+            || (reviewed_failure && matches_receipt(&legacy_pr21_errors))
+            || (reviewed_failure && matches_receipt(&legacy_v045_errors))
             || (reviewed_failure && matches_receipt(&events.tool_errors(false))))
         || (!intent["resumedThreadId"].is_null() && intent["resumedThreadId"] != id)
     {
@@ -533,6 +541,8 @@ fn message_text(message: &Value, kind: &str) -> Option<String> {
 struct EventFailure {
     detail: String,
     search_miss: bool,
+    probe_miss: bool,
+    legacy_pr21_miss: bool,
 }
 
 #[derive(Default)]
@@ -548,7 +558,25 @@ impl Events {
         let completed = successful_process_and_reply && self.completed && !self.turn_failed;
         self.failures
             .iter()
+            .filter(|failure| !(completed && (failure.search_miss || failure.probe_miss)))
+            .map(|failure| failure.detail.as_str())
+            .collect()
+    }
+
+    fn legacy_v045_tool_errors(&self, successful_process_and_reply: bool) -> Vec<&str> {
+        let completed = successful_process_and_reply && self.completed && !self.turn_failed;
+        self.failures
+            .iter()
             .filter(|failure| !(completed && failure.search_miss))
+            .map(|failure| failure.detail.as_str())
+            .collect()
+    }
+
+    fn legacy_pr21_tool_errors(&self, successful_process_and_reply: bool) -> Vec<&str> {
+        let completed = successful_process_and_reply && self.completed && !self.turn_failed;
+        self.failures
+            .iter()
+            .filter(|failure| !(completed && failure.legacy_pr21_miss))
             .map(|failure| failure.detail.as_str())
             .collect()
     }
@@ -589,6 +617,8 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
                 failures.push(EventFailure {
                     detail: msg.to_owned(),
                     search_miss: false,
+                    probe_miss: false,
+                    legacy_pr21_miss: false,
                 });
             }
             Some("item.completed") => {
@@ -602,6 +632,8 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
                         .unwrap_or("tool execution rejected");
                     failures.push(EventFailure {
                         search_miss: search_no_match(item),
+                        probe_miss: command_probe_miss(item),
+                        legacy_pr21_miss: legacy_pr21_search_or_probe_miss(item),
                         detail: format!(
                             "item {}: {detail}",
                             item["status"].as_str().unwrap_or("failed")
@@ -620,21 +652,35 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
     })
 }
 
-fn search_no_match(item: &Value) -> bool {
-    if item["type"] != "command_execution"
-        || item["status"] != "failed"
-        || item["exit_code"] != 1
-        || !item["error"].is_null()
-        || item["aggregated_output"] != ""
+fn is_empty_exit1_command(item: &Value) -> bool {
+    item["type"] == "command_execution"
+        && item["status"] == "failed"
+        && item["exit_code"] == 1
+        && item["error"].is_null()
+        && item["aggregated_output"] == ""
+}
+
+fn unwrap_shell_script(command: &str) -> &str {
+    if let Some(argv) = literal_argv(command)
+        && let [shell, flag, script] = argv.as_slice()
+        && matches!(
+            shell.as_str(),
+            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
+        )
+        && matches!(flag.as_str(), "-c" | "-lc")
+        && let Some(pos) = command.find(script.as_str())
     {
+        return &command[pos..pos + script.len()];
+    }
+    command
+}
+
+fn search_no_match(item: &Value) -> bool {
+    if !is_empty_exit1_command(item) {
         return false;
     }
     let Some(mut argv) = item["command"].as_str().and_then(literal_argv) else {
-        // Also allow simple `command -v <name> || command -v <name>` probes
-        // inside a shell `-c`/`-lc` invocation when exit_code == 1 and output is empty.
-        return item["command"]
-            .as_str()
-            .is_some_and(is_empty_command_existence_probe);
+        return false;
     };
     // Codex renders the shell and its script as argv, e.g. /bin/zsh -lc "rg ...".
     if let [shell, flag, script] = argv.as_slice()
@@ -644,7 +690,70 @@ fn search_no_match(item: &Value) -> bool {
         )
         && matches!(flag.as_str(), "-c" | "-lc")
     {
-        if is_empty_command_existence_probe(script) {
+        let Some(inner) = literal_argv(script) else {
+            return false;
+        };
+        argv = inner;
+    }
+    matches!(argv.split_first(), Some((program, args)) if !args.is_empty()
+        && matches!(program.as_str(), "grep" | "/usr/bin/grep" | "/bin/grep" |
+            "rg" | "/usr/bin/rg" | "/usr/local/bin/rg" | "/opt/homebrew/bin/rg"))
+}
+
+fn command_probe_miss(item: &Value) -> bool {
+    if !is_empty_exit1_command(item) {
+        return false;
+    }
+    let Some(command) = item["command"].as_str() else {
+        return false;
+    };
+    let script = if let Some(argv) = literal_argv(command)
+        && let [shell, flag, inner] = argv.as_slice()
+        && matches!(
+            shell.as_str(),
+            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
+        )
+        && matches!(flag.as_str(), "-c" | "-lc")
+    {
+        inner.clone()
+    } else {
+        unwrap_shell_script(command).to_owned()
+    };
+    is_empty_command_existence_probe(&script)
+}
+
+fn legacy_pr21_search_or_probe_miss(item: &Value) -> bool {
+    if !is_empty_exit1_command(item) {
+        return false;
+    }
+    let is_pr21_probe = |script: &str| {
+        let parts: Vec<&str> = script.split("||").map(str::trim).collect();
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                let Some(argv) = literal_argv(part) else {
+                    return false;
+                };
+                matches!(
+                    argv.as_slice(),
+                    [cmd, flag, name] if cmd == "command" && flag == "-v" && !name.is_empty()
+                ) || matches!(
+                    argv.as_slice(),
+                    [cmd, name]
+                        if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !name.is_empty()
+                )
+            })
+    };
+    let Some(mut argv) = item["command"].as_str().and_then(literal_argv) else {
+        return item["command"].as_str().is_some_and(is_pr21_probe);
+    };
+    if let [shell, flag, script] = argv.as_slice()
+        && matches!(
+            shell.as_str(),
+            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
+        )
+        && matches!(flag.as_str(), "-c" | "-lc")
+    {
+        if is_pr21_probe(script) {
             return true;
         }
         let Some(inner) = literal_argv(script) else {
@@ -665,15 +774,17 @@ fn is_empty_command_existence_probe(script: &str) -> bool {
             let Some(argv) = literal_argv(part) else {
                 return false;
             };
-            matches!(
-                argv.as_slice(),
-                [cmd, flag, name]
-                    if cmd == "command" && flag == "-v" && !name.is_empty()
-            ) || matches!(
-                argv.as_slice(),
-                [cmd, name]
-                    if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !name.is_empty()
-            )
+            match argv.as_slice() {
+                [cmd, flag, rest @ ..] if cmd == "command" && flag == "-v" && !rest.is_empty() => {
+                    true
+                }
+                [cmd, rest @ ..]
+                    if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !rest.is_empty() =>
+                {
+                    true
+                }
+                _ => false,
+            }
         })
 }
 

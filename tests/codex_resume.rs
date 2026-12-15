@@ -549,4 +549,75 @@ fn fresh_turn_requires_turn_completed_and_discounts_empty_command_v_probes() {
         serde_json::from_slice(&fs::read(probe_dir.join("completion.json")).unwrap()).unwrap();
     assert_eq!(completion["ok"], json!(true));
     assert_eq!(completion["toolErrors"], json!([]));
+
+    // Unwrapped `command -v missing` (no shell wrapper, no ||) is also discounted.
+    let direct_events = concat!(
+        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"command -v missing"}}"#,
+        "\n",
+        r#"{"type":"turn.completed"}"#,
+        "\n",
+    );
+    fs::write(f.tmp.path().join("events"), direct_events).unwrap();
+    let direct_dir = f.tmp.path().join("direct-probe-ok");
+    let out = f.run(&direct_dir, false, ID, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn reviewed_tool_failure_accepts_legacy_v045_and_pr21_mixed_probe_receipts() {
+    let f = Fixture::new();
+    let path = f.prior.join("events.jsonl");
+    let mixed = concat!(
+        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"/bin/zsh -lc 'rg nope src'"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"/bin/zsh -lc 'command -v magick'"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"command -v missing"}}"#,
+        "\n",
+        r#"{"type":"turn.completed"}"#,
+    );
+    let updated = fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#"{"type":"turn.completed"}"#, mixed);
+    fs::write(&path, updated).unwrap();
+
+    // PR #21 (5eb4aec) recorded only the unwrapped probe (1 toolError).
+    let mut receipt = f.read_completion();
+    receipt["ok"] = json!(false);
+    receipt["resumable"] = json!(false);
+    receipt["toolErrors"] = json!(["item failed: command_execution"]);
+    fs::write(f.prior.join("completion.json"), receipt.to_string()).unwrap();
+    let out = f.run(
+        &f.tmp.path().join("reviewed-pr21"),
+        true,
+        ID,
+        &["--reviewed-tool-failure"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // v0.4.5 recorded both command -v probes (2 toolErrors).
+    receipt["toolErrors"] = json!([
+        "item failed: command_execution",
+        "item failed: command_execution"
+    ]);
+    fs::write(f.prior.join("completion.json"), receipt.to_string()).unwrap();
+    let out = f.run(
+        &f.tmp.path().join("reviewed-v045"),
+        true,
+        ID,
+        &["--reviewed-tool-failure"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
