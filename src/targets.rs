@@ -496,12 +496,9 @@ fn parse_doctor(args: &[String], initial_config: Option<PathBuf>) -> Result<Invo
     })
 }
 
-fn config_path(explicit: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("AGENT_DELEGATION_CONFIG").map(PathBuf::from))
-    {
-        return Ok(path);
+pub(crate) fn default_config_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("AGENT_DELEGATION_CONFIG") {
+        return Some(PathBuf::from(path));
     }
     #[cfg(windows)]
     let root = env::var_os("APPDATA").map(PathBuf::from);
@@ -510,10 +507,14 @@ fn config_path(explicit: Option<&str>) -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")));
-    Ok(root
-        .ok_or("supply --config PATH to locate targets.toml")?
-        .join("agent-delegation")
-        .join("targets.toml"))
+    root.map(|r| r.join("agent-delegation").join("targets.toml"))
+}
+
+fn config_path(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit.map(PathBuf::from) {
+        return Ok(path);
+    }
+    default_config_path().ok_or_else(|| "supply --config PATH to locate targets.toml".to_string())
 }
 
 pub fn invocation(args: Vec<String>) -> Result<Option<Invocation>, UsageError> {

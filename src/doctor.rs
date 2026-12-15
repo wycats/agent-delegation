@@ -159,17 +159,7 @@ pub fn run(config_path: Option<&Path>, target_filter: Option<&str>, json_output:
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("AGENT_DELEGATION_CONFIG") {
-        return Some(PathBuf::from(path));
-    }
-    #[cfg(windows)]
-    let root = env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let root = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")));
-    root.map(|r| r.join("agent-delegation").join("targets.toml"))
+    crate::targets::default_config_path()
 }
 
 fn check_target(name: &str, target: &LooseTarget, config_path: Option<&Path>) -> TargetHealth {
@@ -435,14 +425,7 @@ fn check_claude_target(name: &str, target: &LooseTarget) -> TargetHealth {
     // Sanitize billing env vars identically to execution so auth status reflects execution auth.
     let claude_bin = crate::claude::default_claude_bin();
     let mut cmd = Command::new(&claude_bin);
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ] {
+    for key in crate::claude::BILLING_ENV {
         cmd.env_remove(key);
     }
     let output = match cmd.args(["auth", "status"]).output() {
@@ -626,43 +609,12 @@ fn check_google_target(name: &str, target: &LooseTarget) -> TargetHealth {
 }
 
 fn probe_agy_usage() -> Option<TargetUsage> {
-    let mut cmd = Command::new("agy");
-    for key in [
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_GEMINI_BASE_URL",
-        "AGY_ADC_AUTH",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-    ] {
-        cmd.env_remove(key);
-    }
-    // Use the dedicated non-inference `agy usage --json` subcommand (never `-p /usage`,
-    // which sends "/usage" to the model as a prompt).
-    cmd.args(["usage", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let pipe = child.stdout.take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut p) = pipe {
-            let _ = std::io::Read::read_to_string(&mut p, &mut buf);
-        }
-        let _ = tx.send(buf);
-    });
-    let status = crate::provider_io::wait_with_timeout(
-        &mut child,
-        std::time::Duration::from_secs(6),
-    )
-    .ok()?;
-    if !status.success() {
+    let probe = crate::google::run_agy_usage_probe(None, std::time::Duration::from_secs(6)).ok()?;
+    if !probe.success {
         return None;
     }
-    let text = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
-    parse_usage_json("agy usage", &text).or_else(|| parse_usage_text("agy usage", &text))
+    parse_usage_json("agy usage", &probe.stdout)
+        .or_else(|| parse_usage_text("agy usage", &probe.stdout))
 }
 
 /// Parse structured JSON from `agy usage --json` when an account exposes quota windows.
@@ -984,18 +936,7 @@ fn check_codex_target(name: &str, target: &LooseTarget) -> TargetHealth {
         .as_ref()
         .map(PathBuf::from)
         .or_else(|| env::var_os("CODEX_HOME").map(PathBuf::from))
-        .or_else(|| {
-            #[cfg(windows)]
-            {
-                env::var_os("USERPROFILE")
-                    .or_else(|| env::var_os("HOME"))
-                    .map(|h| PathBuf::from(h).join(".codex"))
-            }
-            #[cfg(not(windows))]
-            {
-                env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
-            }
-        })
+        .or_else(crate::codex::default_codex_home)
         .unwrap_or_else(|| PathBuf::from(".codex"));
 
     check_codex_target_paths(

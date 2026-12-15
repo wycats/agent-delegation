@@ -20,7 +20,7 @@ Optional: --expect FILE (repeatable), --timeout-seconds N (default 600)\n\n\
 Uses the signed-in Antigravity CLI (agy). Run agy models to see available slugs.\n\
 Review final.txt, stderr.txt and any requested files before accepting the work.";
 
-const ROUTE_OVERRIDES: &[&str] = &[
+pub(crate) const ROUTE_OVERRIDES: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_GEMINI_BASE_URL",
@@ -28,6 +28,70 @@ const ROUTE_OVERRIDES: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_GENAI_USE_VERTEXAI",
 ];
+
+pub(crate) struct AgyUsageProbeOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run the dedicated non-inference `agy usage --json` subcommand with all
+/// API-key / Vertex / ADC route overrides stripped. Never uses `-p /usage`,
+/// which would send "/usage" to the model as a prompt.
+pub(crate) fn run_agy_usage_probe(
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<AgyUsageProbeOutput, String> {
+    let override_set: HashSet<&str> = ROUTE_OVERRIDES.iter().copied().collect();
+    let mut cmd = Command::new("agy");
+    // Use `vars_os()` so unrelated non-UTF-8 environment values never panic.
+    for (k, _) in env::vars_os() {
+        if let Some(key_str) = k.to_str()
+            && override_set.contains(key_str.to_ascii_uppercase().as_str())
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn agy usage --json: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+        }
+        let _ = stdout_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+    let status = wait_with_timeout(&mut child, timeout)?;
+    // Bound pipe collection so a descendant inheriting stdout/stderr can never
+    // stall doctor or preflight indefinitely after the child exits.
+    let collect_timeout = timeout.min(Duration::from_secs(2));
+    let stdout = stdout_rx.recv_timeout(collect_timeout).unwrap_or_default();
+    let stderr = stderr_rx.recv_timeout(collect_timeout).unwrap_or_default();
+    Ok(AgyUsageProbeOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
 
 fn is_uuid(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -396,44 +460,26 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
         intent["requestedAt"] = json!(chrono::Utc::now().to_rfc3339());
         write_json_exclusive(&dir, "intent.json", &intent)?;
 
-        let mut auth_cmd = Command::new("agy");
-        for k in &stripped {
-            auth_cmd.env_remove(k);
-        }
-        let mut auth_child = auth_cmd
-            .args(["-p", "/usage", "--output-format", "text"])
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                "Google account preflight failed; sign in with personal Google in agy and verify agy -p /usage"
-            })?;
-        let auth_stdout_pipe = auth_child.stdout.take();
-        let auth_reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut pipe) = auth_stdout_pipe {
-                let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
-            }
-            buf
-        });
-        let auth_status = wait_with_timeout(&mut auth_child, Duration::from_secs(45)).map_err(|_| {
-            "Google account preflight timed out after 45s; sign in with personal Google in agy and verify agy -p /usage"
+        let probe = run_agy_usage_probe(Some(&cwd), Duration::from_secs(15)).map_err(|_| {
+            "Google account preflight failed; sign in with personal Google in agy and verify `agy usage`"
         })?;
-        let auth_stdout = auth_reader.join().unwrap_or_default();
-        if !auth_status.success() || auth_stdout.trim().is_empty() {
-            return Err(
-                "Google account preflight failed; sign in with personal Google in agy and verify agy -p /usage"
-                    .into(),
-            );
-        }
-        let lower = auth_stdout.to_ascii_lowercase();
+        let combined = format!("{}\n{}", probe.stdout, probe.stderr);
+        let lower = combined.to_ascii_lowercase();
         if lower.contains("gemini api key")
             || lower.contains("gemini enterprise")
             || lower.contains("application default credentials")
         {
             return Err("Antigravity usage report indicates a different account route".into());
+        }
+        // Accounts without a consumer quota summary return exit 1 with
+        // "no quota summary is available for this account" — treat that as
+        // authenticated rather than failing preflight, while still failing on
+        // auth/login errors.
+        if !probe.success && !lower.contains("no quota summary is available") {
+            return Err(
+                "Google account preflight failed; sign in with personal Google in agy and verify `agy usage`"
+                    .into(),
+            );
         }
 
         create_exclusive(&dir.join("prompt.txt"), prompt.as_bytes())?;

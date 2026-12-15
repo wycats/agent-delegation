@@ -672,7 +672,7 @@ fn literal_argv(command: &str) -> Option<Vec<String>> {
     shlex::split(command)
 }
 
-fn default_codex_home() -> Option<PathBuf> {
+pub(crate) fn default_codex_home() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("USERPROFILE")

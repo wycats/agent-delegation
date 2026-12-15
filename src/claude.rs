@@ -23,7 +23,7 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
 const DEFAULT_SHUTDOWN_SECONDS: u64 = 20;
 const STALE_MS: u128 = 10_000;
 
-const BILLING_ENV: &[&str] = &[
+pub(crate) const BILLING_ENV: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
