@@ -549,4 +549,20 @@ fn fresh_turn_requires_turn_completed_and_discounts_empty_command_v_probes() {
         serde_json::from_slice(&fs::read(probe_dir.join("completion.json")).unwrap()).unwrap();
     assert_eq!(completion["ok"], json!(true));
     assert_eq!(completion["toolErrors"], json!([]));
+
+    // Unwrapped `command -v missing` (no shell wrapper, no ||) is also discounted.
+    let direct_events = concat!(
+        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"command -v missing"}}"#,
+        "\n",
+        r#"{"type":"turn.completed"}"#,
+        "\n",
+    );
+    fs::write(f.tmp.path().join("events"), direct_events).unwrap();
+    let direct_dir = f.tmp.path().join("direct-probe-ok");
+    let out = f.run(&direct_dir, false, ID, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
