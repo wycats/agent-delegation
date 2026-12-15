@@ -239,12 +239,15 @@ pub fn run(
     });
     let thread_id = &events.thread_id;
     let mut tool_errors = events.tool_errors(exit_code == 0 && has_written_reply);
+    if !events.completed && !events.turn_failed {
+        tool_errors.push("codex turn did not emit turn.completed");
+    }
     if let Some(expected) = &resume_id
         && (thread_id.as_ref() != Some(expected) || !events.completed)
     {
         tool_errors.push("resumed turn did not confirm the original Codex thread and completion");
     }
-    let ok = exit_code == 0 && has_written_reply && tool_errors.is_empty();
+    let ok = exit_code == 0 && has_written_reply && events.completed && tool_errors.is_empty();
     let completion = serde_json::json!({
         "provider": "codex",
         "model": model,
@@ -627,7 +630,11 @@ fn search_no_match(item: &Value) -> bool {
         return false;
     }
     let Some(mut argv) = item["command"].as_str().and_then(literal_argv) else {
-        return false;
+        // Also allow simple `command -v <name> || command -v <name>` probes
+        // inside a shell `-c`/`-lc` invocation when exit_code == 1 and output is empty.
+        return item["command"]
+            .as_str()
+            .is_some_and(is_empty_command_existence_probe);
     };
     // Codex renders the shell and its script as argv, e.g. /bin/zsh -lc "rg ...".
     if let [shell, flag, script] = argv.as_slice()
@@ -637,6 +644,9 @@ fn search_no_match(item: &Value) -> bool {
         )
         && matches!(flag.as_str(), "-c" | "-lc")
     {
+        if is_empty_command_existence_probe(script) {
+            return true;
+        }
         let Some(inner) = literal_argv(script) else {
             return false;
         };
@@ -644,7 +654,27 @@ fn search_no_match(item: &Value) -> bool {
     }
     matches!(argv.split_first(), Some((program, args)) if !args.is_empty()
         && matches!(program.as_str(), "grep" | "/usr/bin/grep" | "/bin/grep" |
-            "rg" | "/usr/bin/rg" | "/usr/local/bin/rg" | "/opt/homebrew/bin/rg"))
+            "rg" | "/usr/bin/rg" | "/usr/local/bin/rg" | "/opt/homebrew/bin/rg" |
+            "which" | "/usr/bin/which"))
+}
+
+fn is_empty_command_existence_probe(script: &str) -> bool {
+    let parts: Vec<&str> = script.split("||").map(str::trim).collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            let Some(argv) = literal_argv(part) else {
+                return false;
+            };
+            matches!(
+                argv.as_slice(),
+                [cmd, flag, name]
+                    if cmd == "command" && flag == "-v" && !name.is_empty()
+            ) || matches!(
+                argv.as_slice(),
+                [cmd, name]
+                    if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !name.is_empty()
+            )
+        })
 }
 
 // shlex decodes quoted words, but does not parse pipelines, redirections or

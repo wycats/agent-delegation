@@ -516,3 +516,37 @@ fn workspace_independent_turns_move_only_between_attempt_scratch_directories() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn fresh_turn_requires_turn_completed_and_discounts_empty_command_v_probes() {
+    let f = Fixture::new();
+
+    // Missing turn.completed on a fresh turn must not report ok: true.
+    fs::write(f.tmp.path().join("events"), "").unwrap();
+    let missing_dir = f.tmp.path().join("missing-completed");
+    let out = f.run(&missing_dir, false, ID, &[]);
+    assert!(!out.status.success());
+    let completion: Value =
+        serde_json::from_slice(&fs::read(missing_dir.join("completion.json")).unwrap()).unwrap();
+    assert_eq!(completion["ok"], json!(false));
+
+    // Empty `command -v ... || command -v ...` exit 1 probe is discounted on a completed turn.
+    let probe_events = concat!(
+        r#"{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1,"error":null,"aggregated_output":"","command":"/bin/zsh -lc 'command -v magick || command -v convert'"}}"#,
+        "\n",
+        r#"{"type":"turn.completed"}"#,
+        "\n",
+    );
+    fs::write(f.tmp.path().join("events"), probe_events).unwrap();
+    let probe_dir = f.tmp.path().join("probe-ok");
+    let out = f.run(&probe_dir, false, ID, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let completion: Value =
+        serde_json::from_slice(&fs::read(probe_dir.join("completion.json")).unwrap()).unwrap();
+    assert_eq!(completion["ok"], json!(true));
+    assert_eq!(completion["toolErrors"], json!([]));
+}
