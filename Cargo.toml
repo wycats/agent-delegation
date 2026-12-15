@@ -1,6 +1,6 @@
 [package]
 name = "agent-delegation"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 description = "Delegate through VS Code Agent Host, Claude Code, Google Antigravity, or Codex"
 repository = "https://github.com/wycats/agent-delegation"
