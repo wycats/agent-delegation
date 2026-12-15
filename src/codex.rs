@@ -235,6 +235,7 @@ pub fn run(
             detail: error,
             search_miss: false,
             probe_miss: false,
+            legacy_pr21_miss: false,
         }],
         ..Events::default()
     });
@@ -377,9 +378,11 @@ fn predecessor_thread(
         .ok_or("missing predecessor thread.started UUID")?;
     let current_errors = events.tool_errors(true);
     let legacy_v045_errors = events.legacy_v045_tool_errors(true);
-    // Older runners included every failed item (v0.4.3) or only discounted
-    // grep/rg misses (v0.4.4/v0.4.5). Board may explicitly review that failed
-    // receipt. Require the entire list in order against any supported epoch.
+    let legacy_pr21_errors = events.legacy_pr21_tool_errors(true);
+    // Older runners included every failed item (v0.4.3), only discounted
+    // grep/rg misses (v0.4.4/v0.4.5), or discounted grep/rg + wrapped/chained
+    // probes (PR #21). Board may explicitly review that failed receipt. Require
+    // the entire list in order against any supported epoch.
     let matches_receipt = |errors: &[&str]| {
         reviewed_failure != errors.is_empty() && completion["toolErrors"] == json!(errors)
     };
@@ -387,6 +390,7 @@ fn predecessor_thread(
         || !events.completed
         || events.turn_failed
         || !(matches_receipt(&current_errors)
+            || (reviewed_failure && matches_receipt(&legacy_pr21_errors))
             || (reviewed_failure && matches_receipt(&legacy_v045_errors))
             || (reviewed_failure && matches_receipt(&events.tool_errors(false))))
         || (!intent["resumedThreadId"].is_null() && intent["resumedThreadId"] != id)
@@ -538,6 +542,7 @@ struct EventFailure {
     detail: String,
     search_miss: bool,
     probe_miss: bool,
+    legacy_pr21_miss: bool,
 }
 
 #[derive(Default)]
@@ -563,6 +568,15 @@ impl Events {
         self.failures
             .iter()
             .filter(|failure| !(completed && failure.search_miss))
+            .map(|failure| failure.detail.as_str())
+            .collect()
+    }
+
+    fn legacy_pr21_tool_errors(&self, successful_process_and_reply: bool) -> Vec<&str> {
+        let completed = successful_process_and_reply && self.completed && !self.turn_failed;
+        self.failures
+            .iter()
+            .filter(|failure| !(completed && failure.legacy_pr21_miss))
             .map(|failure| failure.detail.as_str())
             .collect()
     }
@@ -604,6 +618,7 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
                     detail: msg.to_owned(),
                     search_miss: false,
                     probe_miss: false,
+                    legacy_pr21_miss: false,
                 });
             }
             Some("item.completed") => {
@@ -618,6 +633,7 @@ fn parse_codex_events(events_path: &Path) -> Result<Events, String> {
                     failures.push(EventFailure {
                         search_miss: search_no_match(item),
                         probe_miss: command_probe_miss(item),
+                        legacy_pr21_miss: legacy_pr21_search_or_probe_miss(item),
                         detail: format!(
                             "item {}: {detail}",
                             item["status"].as_str().unwrap_or("failed")
@@ -704,6 +720,51 @@ fn command_probe_miss(item: &Value) -> bool {
         unwrap_shell_script(command).to_owned()
     };
     is_empty_command_existence_probe(&script)
+}
+
+fn legacy_pr21_search_or_probe_miss(item: &Value) -> bool {
+    if !is_empty_exit1_command(item) {
+        return false;
+    }
+    let is_pr21_probe = |script: &str| {
+        let parts: Vec<&str> = script.split("||").map(str::trim).collect();
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                let Some(argv) = literal_argv(part) else {
+                    return false;
+                };
+                matches!(
+                    argv.as_slice(),
+                    [cmd, flag, name] if cmd == "command" && flag == "-v" && !name.is_empty()
+                ) || matches!(
+                    argv.as_slice(),
+                    [cmd, name]
+                        if matches!(cmd.as_str(), "which" | "/usr/bin/which") && !name.is_empty()
+                )
+            })
+    };
+    let Some(mut argv) = item["command"].as_str().and_then(literal_argv) else {
+        return item["command"].as_str().is_some_and(is_pr21_probe);
+    };
+    if let [shell, flag, script] = argv.as_slice()
+        && matches!(
+            shell.as_str(),
+            "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh"
+        )
+        && matches!(flag.as_str(), "-c" | "-lc")
+    {
+        if is_pr21_probe(script) {
+            return true;
+        }
+        let Some(inner) = literal_argv(script) else {
+            return false;
+        };
+        argv = inner;
+    }
+    matches!(argv.split_first(), Some((program, args)) if !args.is_empty()
+        && matches!(program.as_str(), "grep" | "/usr/bin/grep" | "/bin/grep" |
+            "rg" | "/usr/bin/rg" | "/usr/local/bin/rg" | "/opt/homebrew/bin/rg" |
+            "which" | "/usr/bin/which"))
 }
 
 fn is_empty_command_existence_probe(script: &str) -> bool {
