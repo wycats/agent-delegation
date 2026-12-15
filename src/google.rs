@@ -44,8 +44,11 @@ pub(crate) fn run_agy_usage_probe(
 ) -> Result<AgyUsageProbeOutput, String> {
     let override_set: HashSet<&str> = ROUTE_OVERRIDES.iter().copied().collect();
     let mut cmd = Command::new("agy");
-    for (k, _) in env::vars() {
-        if override_set.contains(k.to_ascii_uppercase().as_str()) {
+    // Use `vars_os()` so unrelated non-UTF-8 environment values never panic.
+    for (k, _) in env::vars_os() {
+        if let Some(key_str) = k.to_str()
+            && override_set.contains(key_str.to_ascii_uppercase().as_str())
+        {
             cmd.env_remove(&k);
         }
     }
@@ -61,23 +64,28 @@ pub(crate) fn run_agy_usage_probe(
         .map_err(|e| format!("failed to spawn agy usage --json: {e}"))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(mut pipe) = stdout_pipe {
             let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(mut pipe) = stderr_pipe {
             let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
     let status = wait_with_timeout(&mut child, timeout)?;
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // Bound pipe collection so a descendant inheriting stdout/stderr can never
+    // stall doctor or preflight indefinitely after the child exits.
+    let collect_timeout = timeout.min(Duration::from_secs(2));
+    let stdout = stdout_rx.recv_timeout(collect_timeout).unwrap_or_default();
+    let stderr = stderr_rx.recv_timeout(collect_timeout).unwrap_or_default();
     Ok(AgyUsageProbeOutput {
         success: status.success(),
         stdout,
