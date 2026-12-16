@@ -3,8 +3,9 @@ use crate::provider_io::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     fs::OpenOptions,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -29,6 +30,26 @@ pub(crate) const ROUTE_OVERRIDES: &[&str] = &[
     "GOOGLE_GENAI_USE_VERTEXAI",
 ];
 
+pub(crate) const ROUTE_OVERRIDE_PREFIXES: &[&str] = &["AGY_LLM_GATEWAY_"];
+
+pub(crate) fn is_route_override_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ROUTE_OVERRIDES.contains(&upper.as_str())
+        || ROUTE_OVERRIDE_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+fn collect_route_override_keys() -> Vec<OsString> {
+    // Use `vars_os()` so unrelated non-UTF-8 environment values never panic.
+    env::vars_os()
+        .filter_map(|(k, _)| {
+            let key_str = k.to_str()?;
+            is_route_override_env_key(key_str).then_some(k)
+        })
+        .collect()
+}
+
 pub(crate) struct AgyUsageProbeOutput {
     pub success: bool,
     pub stdout: String,
@@ -36,21 +57,15 @@ pub(crate) struct AgyUsageProbeOutput {
 }
 
 /// Run the dedicated non-inference `agy usage --json` subcommand with all
-/// API-key / Vertex / ADC route overrides stripped. Never uses `-p /usage`,
-/// which would send "/usage" to the model as a prompt.
+/// API-key / Vertex / ADC / Enterprise Gateway route overrides stripped.
+/// Never uses `-p /usage`, which would send "/usage" to the model as a prompt.
 pub(crate) fn run_agy_usage_probe(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<AgyUsageProbeOutput, String> {
-    let override_set: HashSet<&str> = ROUTE_OVERRIDES.iter().copied().collect();
     let mut cmd = Command::new("agy");
-    // Use `vars_os()` so unrelated non-UTF-8 environment values never panic.
-    for (k, _) in env::vars_os() {
-        if let Some(key_str) = k.to_str()
-            && override_set.contains(key_str.to_ascii_uppercase().as_str())
-        {
-            cmd.env_remove(&k);
-        }
+    for k in collect_route_override_keys() {
+        cmd.env_remove(&k);
     }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -446,13 +461,11 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
     });
 
     let outcome = (|| -> Result<Value, String> {
-        let override_set: HashSet<&str> = ROUTE_OVERRIDES.iter().copied().collect();
-        let mut stripped = Vec::new();
-        for (k, _) in env::vars() {
-            if override_set.contains(k.to_ascii_uppercase().as_str()) {
-                stripped.push(k);
-            }
-        }
+        let stripped_os = collect_route_override_keys();
+        let stripped: Vec<String> = stripped_os
+            .iter()
+            .filter_map(|k| k.to_str().map(str::to_owned))
+            .collect();
 
         let mut intent = base.clone();
         intent["expected"] = json!(expected);
@@ -527,7 +540,7 @@ pub fn run(args: &[String], bound_model: Option<&str>) -> Result<i32, String> {
             .map_err(|e| format!("cannot create stderr.txt: {e}"))?;
 
         let mut run_cmd = Command::new("agy");
-        for k in &stripped {
+        for k in &stripped_os {
             run_cmd.env_remove(k);
         }
         attempted = true;
@@ -649,5 +662,24 @@ mod tests {
         assert_eq!(summary.id, conv);
         assert_eq!(summary.response, "Reviewed cleanly.");
         assert!(!summary.tool_failed);
+    }
+
+    #[test]
+    fn route_override_matcher_covers_direct_and_gateway_vars() {
+        for key in [
+            "GEMINI_API_KEY",
+            "google_api_key",
+            "AGY_ADC_AUTH",
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+            "agy_llm_gateway_models",
+            "AGY_LLM_GATEWAY_TIER_PRO",
+        ] {
+            assert!(is_route_override_env_key(key), "expected override match for {key}");
+        }
+        for key in ["PATH", "HOME", "AGY_ACCOUNT", "AGY_LLM_GATEWAY"] {
+            assert!(!is_route_override_env_key(key), "unexpected override match for {key}");
+        }
     }
 }
