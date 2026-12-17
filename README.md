@@ -1,5 +1,15 @@
 # agent-delegation
 
+> **Moved & Archived:** `agent-delegation` has been consolidated into [**`gladeai/glade-board`**](https://github.com/gladeai/glade-board) as [`crates/glade-worker/`](https://github.com/gladeai/glade-board/tree/main/crates/glade-worker), distributed in lockstep with the `@gladeai/glade-board` npm package via platform `optionalDependencies`.
+>
+> Install or upgrade with:
+> ```sh
+> npx -y @gladeai/glade-board@latest setup
+> ```
+> Documentation lives at https://glade-board.vercel.app/. This repository is archived for historical reference.
+
+---
+
 Choose the host that owns the conversation and the account you want to use. The model ID is a separate choice within that host.
 
 | Channel | Where the work runs | Following up |
